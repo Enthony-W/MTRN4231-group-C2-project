@@ -1,0 +1,18 @@
+# ROS 2 / colcon generated files
+build/
+install/
+log/
+
+# C++ build artifacts
+*.o
+*.a
+*.so
+*.out
+
+# IDE settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
