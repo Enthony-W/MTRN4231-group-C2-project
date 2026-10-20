@@ -1,10 +1,10 @@
-uint8 PURE_MOVE=0       # Used for homing, etc
+uint8 PURE_MOVE=0                       # Used for homing, etc
 uint8 MOVE_PICK=1
 uint8 MOVE_PLACE=2
 
 uint8 operation
-float32 retract_dist    # How far the EE should move linearly before reaching or leaving the target pose, in mm
-geometry_msgs/PoseStamped target_pose
+float32 retract_dist                    # How far the EE should move linearly before reaching or leaving the target pose, in m
+geometry_msgs/PoseStamped target_pose   # Position in m, rotation as unitless quaternions
 ---
 bool success
 string message

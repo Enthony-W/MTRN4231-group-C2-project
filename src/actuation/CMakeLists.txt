@@ -14,19 +14,29 @@ find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 
-add_executable(manipulator_server
-  src/manipulator_server.cpp
+add_executable(manipulator
+  src/manipulator.cpp
 )
 
-ament_target_dependencies(manipulator_server
+add_executable(gripper_bridge
+  src/gripper_bridge.cpp
+)
+
+ament_target_dependencies(manipulator
   rclcpp
   rclcpp_action
   custom_interfaces
   moveit_ros_planning_interface
 )
 
+ament_target_dependencies(gripper_bridge
+  rclcpp
+  custom_interfaces
+)
+
 install(TARGETS
-  manipulator_server
+  manipulator
+  gripper_bridge
   DESTINATION lib/${PROJECT_NAME}
 )
 

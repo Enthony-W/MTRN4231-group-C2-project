@@ -8,24 +8,25 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
+#include "geometry_msgs/msg/pose.hpp"
 
-class ManipulatorServer : public rclcpp::Node
+class Manipulator : public rclcpp::Node
 {
 public:
   using Manipulate = custom_interfaces::action::Manipulate;
   using GoalHandle = rclcpp_action::ServerGoalHandle<Manipulate>;
   using MoveGroup = moveit::planning_interface::MoveGroupInterface;
 
-  explicit ManipulatorServer()
+  explicit Manipulator()
   : Node(
-      "manipulator_server", 
+      "manipulator", 
       rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true))
   {
     action_server_ = rclcpp_action::create_server<Manipulate>(
       this, "manipulate",
-      std::bind(&ManipulatorServer::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
-      std::bind(&ManipulatorServer::handle_cancel, this, std::placeholders::_1),
-      std::bind(&ManipulatorServer::handle_accepted, this, std::placeholders::_1));
+      std::bind(&Manipulator::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
+      std::bind(&Manipulator::handle_cancel, this, std::placeholders::_1),
+      std::bind(&Manipulator::handle_accepted, this, std::placeholders::_1));
 
     RCLCPP_INFO(
       get_logger(), "Manipulator action server created; waiting for MoveIt initialisation");
@@ -49,7 +50,7 @@ public:
       get_logger(), "MoveIt interface initialised. Planning group: ur_manipulator");
   }
 
-  ~ManipulatorServer() override
+  ~Manipulator() override
   {
     ready_.store(false);
 
@@ -281,7 +282,7 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
 
-  auto node = std::make_shared<ManipulatorServer>();
+  auto node = std::make_shared<Manipulator>();
 
   rclcpp::executors::MultiThreadedExecutor executor;
   executor.add_node(node);
@@ -294,7 +295,7 @@ int main(int argc, char ** argv)
 
   try {
     node->initialise_move_group();
-    RCLCPP_INFO(node->get_logger(), "Manipulator server ready to accept goals");
+    RCLCPP_INFO(node->get_logger(), "Manipulator ready to accept goals");
   } catch (const std::exception & e) {
     RCLCPP_FATAL(node->get_logger(), "MoveIt initialisation failed: %s", e.what());
 

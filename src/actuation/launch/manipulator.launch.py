@@ -102,10 +102,10 @@ def generate_launch_description():
         "config", "kinematics.yaml"
     ])
 
-    manipulator_server = Node(
+    manipulator = Node(
         package="actuation",
-        executable="manipulator_server",
-        name="manipulator_server",
+        executable="manipulator",
+        name="manipulator",
         output="screen",
         parameters=[
             robot_description,
@@ -124,5 +124,5 @@ def generate_launch_description():
         DeclareLaunchArgument("safety_limits", default_value="true"),
         DeclareLaunchArgument("safety_pos_margin", default_value="0.15"),
         DeclareLaunchArgument("safety_k_position", default_value="20"),
-        manipulator_server,
+        manipulator,
     ])
