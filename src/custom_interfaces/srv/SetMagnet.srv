@@ -1,0 +1,4 @@
+float32 strength_percent
+---
+bool success
+string message
