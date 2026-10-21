@@ -13,6 +13,7 @@ find_package(custom_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
+find_package(moveit_msgs REQUIRED)
 
 add_executable(manipulator
   src/manipulator.cpp
@@ -27,6 +28,7 @@ ament_target_dependencies(manipulator
   rclcpp_action
   custom_interfaces
   moveit_ros_planning_interface
+  moveit_msgs
 )
 
 ament_target_dependencies(gripper_bridge
