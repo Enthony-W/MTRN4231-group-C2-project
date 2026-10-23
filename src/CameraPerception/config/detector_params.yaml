@@ -1,0 +1,108 @@
+# Default parameters. Everything under fastener_detector can also be changed
+# live:  ros2 param set /fastener_detector <name> <value>   (or rqt_reconfigure)
+# Keep floats written with a decimal point (600.0, not 600) - ROS 2 is strict
+# about parameter types.
+
+video_source:
+  ros__parameters:
+    loop: true
+    fps: 0.0          # 0 = native rate for files, 30 for cameras
+    width: 640        # requested webcam resolution (0 = driver default).
+    height: 480       # 640x480 is the sweet spot in a VM; raise it only if
+                      # threads aren't being detected and the rate allows
+    max_width: 960    # wider frames (e.g. 1080p video files) are scaled down
+    frame_id: camera
+
+fastener_detector:
+  ros__parameters:
+    backend: classical       # classical | yolo
+    yolo_conf: 0.4
+    yolo_device: ""          # "" = auto, "cpu", "0" for first GPU
+    publish_debug_mask: false
+    detect_every: 10         # look for parts on every Nth frame (1 = every frame)
+    # used by the GUI (it reads the camera/video itself):
+    width: 640               # requested webcam resolution
+    height: 480
+    max_width: 960           # wider frames are scaled down before detection
+                             # (also the "Max width" box in the GUI)
+    shrink_videos: true      # make a small cached copy of big video files first
+
+    smooth_checks: 5         # counts = most common result over this many checks
+
+    # ---- ArUco markers (also in the GUI) ----
+    aruco_enabled: true
+    aruco_dictionary: auto   # auto, or e.g. DICT_4X4_50, DICT_5X5_100,
+                             # DICT_6X6_250, DICT_ARUCO_ORIGINAL,
+                             # DICT_APRILTAG_36h11
+    aruco_marker_length_m: 0.0   # printed black-square side in metres
+                                 # (e.g. 0.05); 0 = no distance / 3D pose
+    # camera calibration in pixels for accurate pose (0 = rough guess)
+    camera_fx: 0.0
+    camera_fy: 0.0
+    camera_cx: 0.0
+    camera_cy: 0.0
+
+    # ---- how parts are told apart ----
+    # shape  : long & thin = hex_screw, compact with a solid middle = hex_bolt
+    #          (hex nut), compact ring you can see paper through = washer
+    # thread : the original rules for hex-HEAD bolts/screws (by thread length)
+    mode: shape
+
+    # ---- shape mode ----
+    diff_thresh: 18          # how different from the paper a pixel must be to
+                             # count as a part. Lower = picks up fainter parts
+                             # (and more noise); higher = only clear parts
+    bg_window: 0.10          # how far around the paper brightness is judged
+                             # (fraction of image size; > biggest part)
+    bg_ignore_bright: true   # also ignore parts brighter than the paper
+    line_erase: 5            # erase ruled lines / specks thinner than this
+    seam_width: 7            # also erase long straight lines up to this thick
+    min_area_frac: 0.0002    # ignore blobs smaller than this fraction of the image
+    screw_min_aspect: 3.0    # length / width needed to count as a screw
+    screw_max_aspect: 30.0
+    screw_min_contrast: 55.0 # screws are metal: paper edges/shadows are fainter
+    screw_min_width: 8.0     # px at 1280 px image size (thinner = seam/line)
+    screw_min_fill: 0.38     # screws are straight; washer arcs are curved
+    compact_max_aspect: 2.2  # nuts and washers are roughly round
+    washer_center_max: 15.0  # middle this close to paper colour -> washer, else nut
+    hole_max_diff: 14.0      # washer hole: this close to paper colour
+    hole_max_aspect: 3.0     # tilted washers have oval holes
+    split_touching: true     # split parts that touch (by the neck between them)
+    split_neck: 0.35         # how deep that neck must be (0-1)
+    merge_max_growth: 1.2    # broken pieces of one shiny part are re-joined only
+                             # if together they're at most this much bigger
+    split_neck_screw: 0.6    # cutting a nut off a screw needs a deeper neck
+    screw_min_length: 0.05   # screws are at least this long (fraction of image)
+    shadow_screws: true      # find screws whose shadow joins them to other
+                             # parts / makes them look too wide
+    paper_only: true         # ignore anything off the sheet of paper
+    find_pale_washers: true  # extra search for paper-coloured washers by their
+                             # rims (also a tick box in the GUI; ~1/3 of the time)
+    pale_resolution: 800
+
+    # ---- thread mode: segmentation ----
+    threshold_mode: otsu     # otsu | adaptive | fixed
+    fixed_threshold: 100
+    polarity: auto           # auto | dark_parts | light_parts
+    blur_ksize: 1             # >1 smooths noise but blurs fine threads
+    morph_kernel: 0           # >0 cleans the mask but erodes thread crests
+    min_area: 600.0          # px^2 - raise this if you get specks
+    max_area_frac: 0.6
+    ignore_border: true      # skip parts cut off by the image edge
+
+    # ---- washers ----
+    washer_min_hole_ratio: 0.04
+    washer_min_roundness: 0.90
+    washer_max_aspect: 1.6
+
+    # ---- bolts / screws (side view) ----
+    elongated_min_aspect: 1.8
+    head_min_ratio: 1.2
+    edge_smooth: 3
+    thread_ripple_thresh: 0.009   # main knob: lower = more sensitive to threads
+    screw_min_thread_frac: 0.80   # >= this much of the shank threaded -> screw
+    bolt_min_thread_frac: 0.10
+
+    min_score: 0.0                # min confidence: hide detections scoring below this
+                                  # (also the "Min confidence" box in the GUI)
+    show_other: false
