@@ -78,6 +78,9 @@ class ClassifierParams:
                                       # Must be bigger than the biggest part
     shadow_screws: bool = True        # find screws whose shadow joins them
                                       # to other parts (by their metal core)
+    paper_blank: bool = False         # blank very dark off-paper areas first
+    nested_parts: bool = True         # also find parts inside a frame
+    parts_off_frame: bool = False     # recover parts stuck to such a frame
     paper_only: bool = True           # ignore anything off the paper
                                       # (desk, cloth around the sheet)
     find_pale_washers: bool = True    # extra search for washers almost the
@@ -93,6 +96,8 @@ class ClassifierParams:
                                       # paper a pixel must be to be a part
     line_erase: int = 5               # erase lines thinner than this (px at
                                       # 1280 px image size; scales with size)
+    thin_keep_diff: float = 90.0      # thinner than line_erase but this
+                                      # dark: kept (thin screws)
     seam_width: int = 7               # also erase long straight lines up to
                                       # this thick (paper seams / sheet edges)
     min_area_frac: float = 0.0002     # parts smaller than this * image area
@@ -109,6 +114,10 @@ class ClassifierParams:
     hole_max_diff: float = 14.0       # a washer's hole shows paper: pixels
                                       # this close to the paper colour
     hole_max_aspect: float = 3.0      # tilted washers have oval holes
+    short_screw_min_aspect: float = 1.35  # stubby screws: this elongated,
+    short_screw_min_end_ratio: float = 1.6  # and head this much wider
+    nut_min_hexness: float = 0.02     # outline this hexagonal -> nut, even
+                                      # with light through its hole
     hole_close: int = 5               # bridge ruled lines crossing a hole
     compact_max_aspect: float = 2.2   # nuts / washers are roughly round
     washer_center_max: float = 15.0   # middle no more different from the
@@ -250,6 +259,13 @@ class FastenerClassifier:
             dets = self._detect_thread(bgr)
         else:
             dets = self._detect_shape(bgr)
+        if self.params.mode == 'thread':
+            for d in dets:
+                if d.label in (HEX_SCREW, HEX_BOLT) and \
+                        d.rotated_box is not None and 'head' not in d.info:
+                    head = self._screw_head(d.contour, metal_only=False)
+                    if head is not None:
+                        d.info['head'] = head
         if exclude is not None and exclude.any():
             h, w = exclude.shape[:2]
             def outside(d):
@@ -312,10 +328,23 @@ class FastenerClassifier:
 
         mask = (diff > p.diff_thresh).astype(np.uint8) * 255
         er = _odd(round(p.line_erase * size / 1280.0))
-        if er > 1:   # erase ruled lines and specks
+        if er > 1:   # erase ruled lines and specks...
+            raw = mask
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
                                     cv2.getStructuringElement(
                                         cv2.MORPH_ELLIPSE, (er, er)))
+            # ...but keep thin things that are very dark (a thin screw on a
+            # light pad); ruled lines are faint
+            dark = ((diff > p.thin_keep_diff) & (raw > 0)).astype(np.uint8)
+            dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN,
+                                    np.ones((2, 2), np.uint8)) * 255
+            thin = cv2.subtract(dark, mask)       # what the erasing removed
+            n, lab, st, _ = cv2.connectedComponentsWithStats(thin, 8)
+            long_len = p.screw_min_length * size  # only screw-long pieces
+            for i in range(1, n):
+                if max(st[i, cv2.CC_STAT_WIDTH],
+                       st[i, cv2.CC_STAT_HEIGHT]) >= long_len:
+                    mask[lab == i] = 255
         # erase long thin lines (paper seams, sheet edges) so a part lying
         # on one isn't joined to it
         kt = _odd(round(p.seam_width * size / 1280.0))
@@ -331,14 +360,21 @@ class FastenerClassifier:
                 if ext >= long_len and \
                         st[i, cv2.CC_STAT_AREA] / ext <= kt:
                     mask[lab == i] = 0
+        # anything off the paper (desk, the dark surround of a light pad)
+        # is blanked first, so it can't swallow parts lying near the edge
+        if p.paper_only and p.paper_blank:
+            dark = self._dark_surround(bgr)
+            if dark is not None:
+                mask[dark > 0] = 0
         ck = _odd(size / 140.0)   # glue broken pieces of one part together
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
                                 cv2.getStructuringElement(
                                     cv2.MORPH_ELLIPSE, (ck, ck)))
         self.last_mask = mask
 
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_NONE)
+        contours = self._outer_contours(mask) if p.nested_parts else \
+            cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                             cv2.CHAIN_APPROX_NONE)[0]
         min_area = p.min_area_frac * h_img * w_img
         max_area = p.max_area_frac * h_img * w_img
         blobs = []
@@ -347,6 +383,18 @@ class FastenerClassifier:
             if area < min_area * 0.3 or area > max_area:
                 continue
             x, y, w, h = cv2.boundingRect(cnt)
+            if w * h > 0.15 * h_img * w_img and \
+                    area < 0.3 * cv2.contourArea(cv2.convexHull(cnt)):
+                # a frame/edge round the paper, not a part - but a part may
+                # be stuck to it: erase the thin frame, keep solid pieces
+                for pc in (self._parts_off_frame(cnt, mask, size)
+                           if p.parts_off_frame else []):
+                    blobs.append({'cnt': pc, 'area': cv2.contourArea(pc),
+                                  'box': cv2.boundingRect(pc),
+                                  'border': False,
+                                  'aspect': self._aspect(pc),
+                                  'solidity': self._solidity(pc)})
+                continue
             on_border = (x <= 1 or y <= 1 or x + w >= w_img - 1 or
                          y + h >= h_img - 1)
             if on_border:
@@ -428,14 +476,45 @@ class FastenerClassifier:
         if p.paper_only:
             paper = self.paper_region(bgr, self._exclude)
             if paper is not None:
+                # pale washers (found by their rims only) must sit well
+                # inside the sheet: patterned cloth can fake their rims
+                k = _odd(0.08 * max(h_img, w_img))
+                inner = cv2.erode(paper, cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (k, k)))
                 def on_paper(d):
                     cx, cy = d.center
-                    return paper[min(h_img - 1, max(0, int(cy))),
-                                 min(w_img - 1, max(0, int(cx)))] > 0
+                    m = inner if d.info.get('pale') else paper
+                    return m[min(h_img - 1, max(0, int(cy))),
+                             min(w_img - 1, max(0, int(cx)))] > 0
                 detections = [d for d in detections if on_paper(d)]
         return detections
 
-    def paper_region(self, bgr, exclude=None):
+    def _dark_surround(self, bgr):
+        """Areas far darker than the paper, e.g. round a light pad (a
+        shadow is never this dark), excluding the parts themselves."""
+        h, w = bgr.shape[:2]
+        sc = 160.0 / max(h, w)
+        small = cv2.resize(bgr, None, fx=sc, fy=sc,
+                           interpolation=cv2.INTER_AREA)
+        v = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 2]
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        vb = cv2.morphologyEx(v, cv2.MORPH_CLOSE, k)      # ignore parts
+        level = float(np.percentile(vb, 70))
+        dark = (vb < 0.45 * level).astype(np.uint8)
+        dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, k)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(dark, 4)
+        keep = np.zeros_like(dark)
+        for i in range(1, n):          # only big areas joined to the edge
+            x, y, ww, hh, a = st[i]
+            if a > 0.03 * dark.size and (x == 0 or y == 0 or
+                                         x + ww >= dark.shape[1] or
+                                         y + hh >= dark.shape[0]):
+                keep[lab == i] = 1
+        if not keep.any():
+            return None
+        return cv2.resize(keep * 255, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    def paper_region(self, bgr, exclude=None, margin=True):
         """The sheet(s) of paper: the big bright, colourless area (holes
         filled in, so parts and markers lying on it count as inside).
         None if no clear sheet is found - then nothing is filtered."""
@@ -470,8 +549,9 @@ class FastenerClassifier:
         if filled.sum() < 0.2 * filled.size:
             return None
         # a small margin, so parts right at the paper's edge still count
-        filled = cv2.dilate(filled, cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (9, 9)))
+        if margin:
+            filled = cv2.dilate(filled, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (9, 9)))
         return cv2.resize(filled * 255, (w, h),
                           interpolation=cv2.INTER_NEAREST)
 
@@ -578,9 +658,66 @@ class FastenerClassifier:
             cnt = cv2.ellipse2Poly((int(X), int(Y)), (int(R), int(R)), 0,
                                    0, 360, 10).reshape(-1, 1, 2)
             score = float(np.clip(0.5 + 0.25 * outer + 0.25 * inner, 0, 1))
+            # a nut lit from behind also shows two rims: check its outline
+            if self._hexness(cnt) >= self.params.nut_min_hexness:
+                out.append(Detection(HEX_BOLT, score, cv2.boundingRect(cnt),
+                                     cnt, info={'area': float(area),
+                                                'reason': 'hexagonal outline'}))
+                continue
             out.append(Detection(WASHER, score, cv2.boundingRect(cnt), cnt,
                                  info={'area': float(area), 'pale': 1.0,
                                        'rim': outer, 'hole_rim': inner}))
+        return out
+
+    def _parts_off_frame(self, cnt, mask, size):
+        h_img, w_img = mask.shape[:2]
+        x, y, w, h = cv2.boundingRect(cnt)
+        sub = mask[y:y + h, x:x + w]
+        n, lab = cv2.connectedComponents(sub, 8)
+        px, py = cnt[0][0]
+        L = lab[py - y, px - x]
+        if L == 0:
+            return []
+        frame = (lab == L).astype(np.uint8) * 255
+        k = _odd(0.012 * size)
+        solid = cv2.morphologyEx(frame, cv2.MORPH_OPEN,
+                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                                           (k, k)))
+        out = []
+        cs, _ = cv2.findContours(solid, cv2.RETR_EXTERNAL,
+                                 cv2.CHAIN_APPROX_NONE)
+        mg = 0.02 * size
+        min_a = self.params.min_area_frac * h_img * w_img
+        for c in cs:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            gx, gy = bx + x, by + y
+            if gx <= mg or gy <= mg or gx + bw >= w_img - mg or \
+                    gy + bh >= h_img - mg:
+                continue
+            if cv2.contourArea(c) >= min_a and \
+                    bw * bh < 0.02 * h_img * w_img:
+                out.append(c + (x, y))
+        return out
+
+    @staticmethod
+    def _outer_contours(mask):
+        """Outlines of every separate shape, including shapes lying inside
+        another one's hole - e.g. parts on a light pad, where the dark
+        surround forms a frame round the whole picture. (Shapes at even
+        depth in the outline tree: frame=0, its hole=1, parts=2, ...)"""
+        cs, hier = cv2.findContours(mask, cv2.RETR_TREE,
+                                    cv2.CHAIN_APPROX_NONE)
+        if hier is None:
+            return []
+        hier = hier[0]
+        out = []
+        for i, c in enumerate(cs):
+            depth, j = 0, hier[i][3]
+            while j != -1:
+                depth += 1
+                j = hier[j][3]
+            if depth % 2 == 0:
+                out.append(c)
         return out
 
     def _rescue_from_border(self, cnt, diff, shape, er, size):
@@ -991,11 +1128,40 @@ class FastenerClassifier:
             score = float(np.clip(0.6 + 0.4 * (aspect - p.screw_min_aspect)
                                   / 3.0, 0.0, 1.0))
             box = cv2.boxPoints(cv2.minAreaRect(cnt)).astype(np.int32)
+            head = self._screw_head(cnt)
+            if head is not None:
+                info['head'] = head
             return Detection(HEX_SCREW, score, bbox, draw, box, info)
+
+        # a short screw (pan head, short wood screw) is too stubby for the
+        # length test, but one end (head) is clearly wider than the other
+        # (tip); a nut or washer is the same at both ends
+        if b.get('hole') is None and \
+                p.short_screw_min_aspect <= aspect < p.screw_min_aspect:
+            ratio, head = self._end_ratio(cnt)
+            info['end_ratio'] = ratio
+            # the stubbier it is, the clearer the head must be
+            need = p.short_screw_min_end_ratio if aspect >= 1.7 else \
+                p.short_screw_min_end_ratio + 0.3
+            if ratio >= need and \
+                    self._hexness(cnt) < p.nut_min_hexness:
+                info['reason'] = 'short screw (head wider than tip)'
+                if head is not None:
+                    info['head'] = head
+                box = cv2.boxPoints(cv2.minAreaRect(cnt)).astype(np.int32)
+                return Detection(HEX_SCREW, 0.65, bbox, draw, box, info)
 
         if b.get('hole') is not None:
             info['hole'] = 1.0
             info['center_diff'] = self._center_difference(diff, hull)
+            # lit from behind (light pad), a nut's hole shows light too.
+            # A nut's outline is a hexagon, a washer's is round
+            h6 = self._hexness(cnt)
+            info['hexness'] = h6
+            if h6 >= p.nut_min_hexness and self._solidity(cnt) >= 0.88:
+                info['reason'] = 'hexagonal outline'
+                return Detection(HEX_BOLT, float(np.clip(0.5 + 8 * h6, 0, 1)),
+                                 bbox, draw, info=info)
             return Detection(WASHER, 0.95, bbox, draw, info=info)
 
         if aspect <= p.compact_max_aspect:
@@ -1003,6 +1169,13 @@ class FastenerClassifier:
             info['center_diff'] = c
             thr = max(1e-6, p.washer_center_max)
             if c <= thr:
+                h6 = self._hexness(cnt)
+                info['hexness'] = h6
+                if h6 >= p.nut_min_hexness and self._solidity(cnt) >= 0.88:
+                    info['reason'] = 'hexagonal outline'
+                    return Detection(HEX_BOLT,
+                                     float(np.clip(0.5 + 8 * h6, 0, 1)),
+                                     bbox, draw, info=info)
                 score = float(np.clip(1.0 - 0.5 * c / thr, 0.0, 1.0))
                 return Detection(WASHER, score, bbox, draw, info=info)
             score = float(np.clip(0.5 + 0.5 * (c - thr) / (3 * thr),
@@ -1023,6 +1196,12 @@ class FastenerClassifier:
                     info['reason'] = 'screw found inside its shadow'
                     box = cv2.boxPoints(cv2.minAreaRect(core)) \
                         .astype(np.int32)
+                    # (threads are full of detail, so the core alone can
+                    # look widest at the thread end; measure the whole blob
+                    # with the smooth shadow left out instead)
+                    head = self._screw_head(cnt)
+                    if head is not None:
+                        info['head'] = head
                     return Detection(HEX_SCREW, 0.7,
                                      cv2.boundingRect(core),
                                      cv2.convexHull(core), box, info)
@@ -1111,6 +1290,144 @@ class FastenerClassifier:
         cs, _ = cv2.findContours(core, cv2.RETR_EXTERNAL,
                                  cv2.CHAIN_APPROX_NONE)
         return [c + (x, y) for c in cs]
+
+    def _end_ratio(self, cnt):
+        """Width of the wider end / width of the narrower end, and the
+        wider end's middle point (the head of a screw)."""
+        F, (x, y) = self._filled(cnt)
+        ys, xs = np.nonzero(F)
+        if len(xs) < 30:
+            return 1.0, None
+        pts = np.stack([xs, ys], 1).astype(np.float64)
+        c = pts - pts.mean(axis=0)
+        evals, evecs = np.linalg.eigh(c.T @ c)
+        axis = evecs[:, np.argmax(evals)]
+        perp = np.array([-axis[1], axis[0]])
+        u, v = c @ axis, c @ perp
+        lo, hi = u.min(), u.max()
+        if hi - lo < 10:
+            return 1.0, None
+        nb = 10
+        bins = np.clip(((u - lo) / (hi - lo) * nb).astype(int), 0, nb - 1)
+        width = np.zeros(nb)
+        for b in range(nb):
+            vb = v[bins == b]
+            if vb.size:
+                width[b] = np.percentile(vb, 95) - np.percentile(vb, 5)
+        a, b_ = width[:2].mean(), width[-2:].mean()
+        ratio = float(max(a, b_) / max(1.0, min(a, b_)))
+        end = (u <= lo + 0.15 * (hi - lo)) if a > b_ else \
+            (u >= hi - 0.15 * (hi - lo))
+        hx, hy = pts[end].mean(axis=0)
+        return ratio, [float(hx + x), float(hy + y)]
+
+    def _screw_head(self, cnt, metal_only=True):
+        """Where the screw's head is: the wider end. Width is measured
+        across the screw at each point along it; with metal_only, smooth
+        shadow next to the screw is left out of the measurement.
+        Returns [x, y] (image pixels) or None if both ends look alike."""
+        F, (x, y) = self._filled(cnt)
+        if metal_only and self._tex is not None:
+            h, w = F.shape
+            tex = (self._tex[y:y + h, x:x + w] > 30).astype(np.uint8)
+            k = max(3, _odd(round(min(cv2.minAreaRect(cnt)[1]) * 0.4)))
+            tex = cv2.dilate(tex, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (k, k)))
+            G = F & (tex * 255)
+            if cv2.countNonZero(G) > 0.4 * cv2.countNonZero(F):
+                F = G
+        ys, xs = np.nonzero(F)
+        if len(xs) < 20:
+            return None
+        pts = np.stack([xs, ys], 1).astype(np.float64)
+        mean = pts.mean(axis=0)
+        c = pts - mean
+        evals, evecs = np.linalg.eigh(c.T @ c)
+        axis = evecs[:, np.argmax(evals)]
+        perp = np.array([-axis[1], axis[0]])
+        u, v = c @ axis, c @ perp
+        lo, hi = u.min(), u.max()
+        if hi - lo < 10:
+            return None
+        nb = 20
+        bins = np.clip(((u - lo) / (hi - lo) * nb).astype(int), 0, nb - 1)
+        width = np.zeros(nb)
+        for b in range(nb):
+            vb = v[bins == b]
+            if vb.size:
+                width[b] = np.percentile(vb, 95) - np.percentile(vb, 5)
+        a, b_ = width[:3].mean(), width[-3:].mean()
+        if max(a, b_) < 1.1 * min(a, b_):
+            return None                      # can't tell which end
+        end = (u <= lo + 0.1 * (hi - lo)) if a > b_ else \
+            (u >= hi - 0.1 * (hi - lo))
+        hx, hy = pts[end].mean(axis=0)
+        return [float(hx + x), float(hy + y)]
+
+    def _hexness(self, cnt) -> float:
+        """Hexagon score; small parts are re-traced on an enlarged,
+        smoothed copy of the image so pixel steps don't hide the corners."""
+        x, y, w, h = cv2.boundingRect(cnt)
+        if self._gray is not None and min(w, h) < 48:
+            pad = 4
+            H, W = self._gray.shape
+            x0, y0 = max(0, x - pad), max(0, y - pad)
+            x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
+            g = self._gray[y0:y1, x0:x1].astype(np.uint8)
+            k = 4
+            big = cv2.resize(g, None, fx=k, fy=k,
+                             interpolation=cv2.INTER_CUBIC)
+            big = cv2.GaussianBlur(big, (0, 0), k * 0.6)
+            F, (fx, fy) = self._filled(cnt)
+            m = np.zeros(g.shape, np.uint8)
+            m[fy - y0:fy - y0 + F.shape[0], fx - x0:fx - x0 + F.shape[1]] = F
+            m = cv2.resize(cv2.dilate(m, np.ones((3, 3), np.uint8)),
+                           (big.shape[1], big.shape[0]),
+                           interpolation=cv2.INTER_NEAREST)
+            vals = big[m > 0]
+            if vals.size > 50:
+                t, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255,
+                                     cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                part = ((big < t) & (m > 0)).astype(np.uint8) * 255 \
+                    if np.mean(big[m > 0]) < np.mean(big) else \
+                    ((big > t) & (m > 0)).astype(np.uint8) * 255
+                cs, _ = cv2.findContours(part, cv2.RETR_EXTERNAL,
+                                         cv2.CHAIN_APPROX_NONE)
+                if cs:
+                    c = max(cs, key=cv2.contourArea)
+                    if cv2.contourArea(c) > 0.5 * k * k * \
+                            cv2.contourArea(cnt):
+                        return self._hexness_of(c)
+        return self._hexness_of(cnt)
+
+    @staticmethod
+    def _hexness_of(cnt, n_ang=180) -> float:
+        """How clearly the outline is a hexagon: the strength of a six-fold
+        in-and-out pattern in its radius (0 for a circle). Tilt is undone
+        first by fitting an ellipse. Returns 0 unless six-fold is the
+        strongest pattern, so lumpy outlines don't count."""
+        pts = cnt.reshape(-1, 2).astype(np.float64)
+        hull = cv2.convexHull(cnt)
+        if len(pts) < 24 or len(hull) < 5:
+            return 0.0
+        (cx, cy), (a, b), ang = cv2.fitEllipse(hull)
+        if min(a, b) < 8:
+            return 0.0                      # too small to see corners
+        t = np.deg2rad(ang)
+        c, s = np.cos(t), np.sin(t)
+        q = pts - (cx, cy)
+        x = (q[:, 0] * c + q[:, 1] * s) / (a / 2)
+        y = (-q[:, 0] * s + q[:, 1] * c) / (b / 2)
+        th, r = np.arctan2(y, x), np.hypot(x, y)
+        o = np.argsort(th)
+        grid = np.linspace(-np.pi, np.pi, n_ang, endpoint=False)
+        rr = np.interp(grid, th[o], r[o], period=2 * np.pi)
+        rr = rr / rr.mean()
+        spec = np.abs(np.fft.rfft(rr - 1.0)) / n_ang * 2
+        others = np.r_[spec[3:6], spec[7:11]]
+        if spec[6] < 1.3 * others.max():
+            return 0.0
+        return float(spec[6])
 
     def _metal_core(self, cnt):
         F, (x, y) = self._filled(cnt)
@@ -1364,6 +1681,13 @@ def draw_detections(bgr: np.ndarray, detections: List[Detection],
         cv2.rectangle(out, (x, ty - th - 4), (x + tw + 4, ty + 2), col, -1)
         cv2.putText(out, text, (x + 2, ty - 2), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (0, 0, 0), 1, cv2.LINE_AA)
+    # yellow dots on screw heads, drawn last so labels never cover them
+    r = max(5, int(round(max(out.shape[:2]) * 0.007)))
+    for d in detections:
+        if 'head' in d.info:
+            hx, hy = (int(round(v)) for v in d.info['head'])
+            cv2.circle(out, (hx, hy), r + 2, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(out, (hx, hy), r, (0, 255, 255), -1, cv2.LINE_AA)
     counts: Dict[str, int] = {}
     for d in detections:
         counts[d.label] = counts.get(d.label, 0) + 1
