@@ -23,6 +23,8 @@ fastener_detector:
     # used by the GUI (it reads the camera/video itself):
     width: 640               # requested webcam resolution
     height: 480
+    camera_fps: 15.0         # frame rate asked of the webcam (0 = its default);
+                             # lower = less for VirtualBox passthrough to push
     max_width: 960           # wider frames are scaled down before detection
                              # (also the "Max width" box in the GUI)
     shrink_videos: true      # make a small cached copy of big video files first
@@ -76,6 +78,13 @@ fastener_detector:
     shadow_screws: true      # find screws whose shadow joins them to other
                              # parts / makes them look too wide
     paper_only: true         # ignore anything off the sheet of paper
+    nested_parts: true       # also find parts inside a frame (e.g. the dark
+                             # surround of a light pad)
+    nut_min_hexness: 0.02    # outline this hexagonal -> nut, even when light
+                             # shows through its hole (light pad)
+    short_screw_min_aspect: 1.35     # stubby screws (pan heads, short wood
+    short_screw_min_end_ratio: 1.6   # screws): head this much wider than tip
+    thin_keep_diff: 90.0     # thin but this dark and screw-long: kept
     find_pale_washers: true  # extra search for paper-coloured washers by their
                              # rims (also a tick box in the GUI; ~1/3 of the time)
     pale_resolution: 800
