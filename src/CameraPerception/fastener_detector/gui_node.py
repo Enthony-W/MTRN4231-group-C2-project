@@ -122,6 +122,9 @@ class FastenerRosNode(Node):
         self.declare_parameter('detect_every', 10)
         self.declare_parameter('width', 640)
         self.declare_parameter('height', 480)
+        # ask the webcam for this frame rate (0 = its default). Fewer frames
+        # is less for VirtualBox passthrough to push through
+        self.declare_parameter('camera_fps', 15.0)
         self.declare_parameter('max_width', 960)
         self.declare_parameter('shrink_videos', True)
         self.declare_parameter('smooth_checks', 5)
@@ -227,6 +230,13 @@ class FastenerRosNode(Node):
 # ---------------------------------------------------------------------- #
 # Worker: read -> skip -> detect -> draw, off the GUI thread
 # ---------------------------------------------------------------------- #
+# a grab() quicker than this returned a frame that was already queued up
+STALE_GRAB_S = 0.004
+# ...but never skip more than this many in a row (some drivers always
+# return instantly)
+MAX_STALE_RUN = 8
+
+
 class Worker(QtCore.QObject):
     result = Signal(object, dict)   # image to show, info dict
     finished = Signal(str)          # reason
@@ -248,11 +258,16 @@ class Worker(QtCore.QObject):
         self.smoother = CountSmoother(
             int(ros.get_parameter('smooth_checks').value))
         self.shrink = bool(ros.get_parameter('shrink_videos').value)
+        # set by the window once it has painted the last frame, so a fast
+        # camera can't pile frames up in the Qt queue (which is lag too)
+        self._gui_ready = threading.Event()
+        self._gui_ready.set()
 
     def start(self, source: str):
         self.stop()
         self.stop_flag.clear()
         self.paused = False
+        self._gui_ready.set()
         self.thread = threading.Thread(target=self._run, args=(source,),
                                        daemon=True)
         self.thread.start()
@@ -273,7 +288,10 @@ class Worker(QtCore.QObject):
             if w > 0 and h > 0:
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            fps = float(self.ros.get_parameter('camera_fps').value)
+            if fps > 0:
+                cap.set(cv2.CAP_PROP_FPS, fps)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # not every driver obeys
         return cap, is_cam
 
     def _run(self, source):
@@ -299,12 +317,57 @@ class Worker(QtCore.QObject):
         except RuntimeError as e:
             self.finished.emit(str(e))
             return
-        total = 0 if is_cam else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        try:
+            if is_cam:
+                reason = self._run_camera(cap)
+            else:
+                reason = self._run_file(cap)
+        finally:
+            cap.release()
+        if not self.stop_flag.is_set():
+            self.finished.emit(reason)
+
+    # ---------------------------------------------------------------- #
+    def _shrink_frame(self, frame):
+        max_w = int(self.max_width)
+        if max_w > 0 and frame.shape[1] > max_w:
+            s = max_w / frame.shape[1]
+            frame = cv2.resize(frame, None, fx=s, fy=s,
+                               interpolation=cv2.INTER_AREA)
+        return frame
+
+    def _detect(self, frame):
+        """ArUco markers first, then fasteners (ignoring the marker
+        squares). Returns detections, markers, detect time (ms)."""
+        t0 = time.perf_counter()
+        markers = self.aruco.detect(frame)
+        exclude = self.aruco.marker_mask(frame.shape, markers) \
+            if markers else None
+        if self.ros.yolo is not None:
+            dets = self.ros.yolo.detect(frame)
+        else:
+            dets = self.classifier.detect(frame, exclude)
+        return dets, markers, (time.perf_counter() - t0) * 1000.0
+
+    def _draw(self, frame, dets, markers):
+        """Returns (image to show, annotated image)."""
+        if self.view == 'Raw':
+            return frame, frame
+        annotated = draw_markers(draw_detections(frame.copy(), dets),
+                                 markers)
+        shown = annotated
+        if self.view == 'Threshold mask' and \
+                self.classifier.last_mask is not None:
+            shown = self.classifier.last_mask
+        return shown, annotated
+
+    # ---------------------------------------------------------------- #
+    def _run_file(self, cap):
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         native = cap.get(cv2.CAP_PROP_FPS)
         fps = native if 1 <= native <= 240 else 30.0
         pos = 0          # index of the next frame in the source
         done_count = 0
-        reason = 'stopped'
         rate_t, rate_n, proc_rate = time.monotonic(), 0, 0.0
 
         while not self.stop_flag.is_set():
@@ -315,16 +378,9 @@ class Worker(QtCore.QObject):
             t0 = time.perf_counter()
 
             # ---- jump to the next frame we want ----
+            # grab() advances without converting the frame: cheap
             ok = True
-            if is_cam:
-                # a camera must be read continuously to stay live; just
-                # throw away the frames in between
-                for _ in range(every - 1):
-                    ok = cap.grab()
-                    if not ok:
-                        break
-            elif done_count > 0:
-                # grab() advances without converting the frame: cheap
+            if done_count > 0:
                 for _ in range(every - 1):
                     ok = cap.grab()
                     pos += 1
@@ -335,48 +391,20 @@ class Worker(QtCore.QObject):
                 ok, frame = cap.read()
                 pos += 1
             if not ok or frame is None:
-                if not is_cam and self.loop and done_count > 0:
+                if self.loop and done_count > 0:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     pos, done_count = 0, 0
                     continue
-                reason = 'camera stopped delivering frames' if is_cam \
-                    else 'end of video'
-                break
+                return 'end of video'
             t_read = time.perf_counter()
+            frame = self._shrink_frame(frame)
 
-            max_w = int(self.max_width)
-            if max_w > 0 and frame.shape[1] > max_w:
-                s = max_w / frame.shape[1]
-                frame = cv2.resize(frame, None, fx=s, fy=s,
-                                   interpolation=cv2.INTER_AREA)
-
-            # ---- detect: ArUco markers first, then fasteners (ignoring
-            # the marker squares) ----
-            markers = self.aruco.detect(frame)
-            exclude = self.aruco.marker_mask(frame.shape, markers) \
-                if markers else None
-            if self.ros.yolo is not None:
-                dets = self.ros.yolo.detect(frame)
-            else:
-                dets = self.classifier.detect(frame, exclude)
+            dets, markers, det_ms = self._detect(frame)
             t_det = time.perf_counter()
-
-            # ---- draw ----
-            if self.view == 'Raw':
-                shown = frame
-                annotated = frame
-            else:
-                annotated = draw_markers(draw_detections(frame, dets),
-                                         markers)
-                shown = annotated
-                if self.view == 'Threshold mask' and \
-                        self.classifier.last_mask is not None:
-                    shown = self.classifier.last_mask
+            shown, annotated = self._draw(frame, dets, markers)
             t_draw = time.perf_counter()
 
-            data = self.ros.publish(dets, annotated,
-                                    (t_det - t_read) * 1000.0,
-                                    pos / fps if not is_cam else time.time(),
+            data = self.ros.publish(dets, annotated, det_ms, pos / fps,
                                     self.smoother, markers)
             done_count += 1
             rate_n += 1
@@ -386,22 +414,160 @@ class Worker(QtCore.QObject):
                 rate_t, rate_n = now, 0
 
             info = {'data': data, 'pos': pos, 'total': total,
-                    'is_cam': is_cam, 'every': every,
+                    'is_cam': False, 'every': every,
                     'read_ms': (t_read - t0) * 1000.0,
-                    'detect_ms': (t_det - t_read) * 1000.0,
+                    'detect_ms': det_ms,
                     'draw_ms': (t_draw - t_det) * 1000.0,
                     'rate': proc_rate,
                     'size': f'{frame.shape[1]}x{frame.shape[0]}'}
             self.result.emit(shown, info)
 
             # ---- keep a video file at normal speed if asked ----
-            if not is_cam and self.realtime:
+            if self.realtime:
                 wait = every / fps - (time.perf_counter() - t0)
                 if wait > 0:
                     self.stop_flag.wait(wait)
-        cap.release()
-        if not self.stop_flag.is_set():
-            self.finished.emit(reason)
+        return 'stopped'
+
+    # ---------------------------------------------------------------- #
+    def _run_camera(self, cap):
+        """Live camera: two jobs running side by side.
+
+        * this thread reads EVERY camera frame and shows it straight away,
+          with the most recent detections drawn on top -> smooth picture
+        * a helper thread runs the (slow) detection on the newest frame
+          whenever it is free -> counts update in the background
+
+        So the picture never waits for detection, and detection never
+        works on an old, queued-up frame."""
+        lock = threading.Lock()
+        job_ready = threading.Event()
+        state = {'job': None,            # frame waiting to be checked
+                 'busy': False,
+                 'dets': [], 'markers': [],
+                 'info': None}
+        rates = {'checks': 0.0}
+
+        def detector_loop():
+            rate_t, rate_n = time.monotonic(), 0
+            while not self.stop_flag.is_set():
+                if not job_ready.wait(0.1):
+                    continue
+                with lock:
+                    frame = state['job']
+                    state['job'] = None
+                    job_ready.clear()
+                if frame is None:
+                    continue
+                try:
+                    dets, markers, det_ms = self._detect(frame)
+                    t1 = time.perf_counter()
+                    _, annotated = self._draw(frame, dets, markers)
+                    draw_ms = (time.perf_counter() - t1) * 1000.0
+                    data = self.ros.publish(dets, annotated, det_ms,
+                                            time.time(), self.smoother,
+                                            markers)
+                except Exception as e:      # keep the preview alive
+                    self.ros.get_logger().error(f'detection failed: {e}')
+                    with lock:
+                        state['busy'] = False
+                    continue
+                rate_n += 1
+                now = time.monotonic()
+                if now - rate_t >= 1.0:
+                    rates['checks'] = rate_n / (now - rate_t)
+                    rate_t, rate_n = now, 0
+                with lock:
+                    state['dets'], state['markers'] = dets, markers
+                    state['info'] = {'data': data, 'detect_ms': det_ms,
+                                     'draw_ms': draw_ms}
+                    state['busy'] = False
+
+        det_thread = threading.Thread(target=detector_loop, daemon=True)
+        det_thread.start()
+
+        n = 0                    # camera frames read
+        last_check = -10 ** 9    # frame number of the last check started
+        fps_t, fps_n, cam_fps = time.monotonic(), 0, 0.0
+        fails = 0
+        stale_run, dropped = 0, 0
+        reason = 'stopped'
+        try:
+            while not self.stop_flag.is_set():
+                # cap.read() would hand back the OLDEST frame waiting in the
+                # driver / VirtualBox queue. If we ever fall behind, that
+                # queue fills up and stays full = seconds of delay. So:
+                # grab() frames without decoding them; one that arrives
+                # instantly was already waiting (old) -> drop it; one we had
+                # to wait for is the live frame -> decode and use it.
+                t0 = time.perf_counter()
+                ok = cap.grab()
+                grab_s = time.perf_counter() - t0
+                if not ok:
+                    fails += 1
+                    if fails > 30:           # ~ a second or more of nothing
+                        reason = 'camera stopped delivering frames'
+                        break
+                    time.sleep(0.03)
+                    continue
+                fails = 0
+                fps_n += 1
+                now = time.monotonic()
+                if now - fps_t >= 1.0:
+                    cam_fps = fps_n / (now - fps_t)
+                    fps_t, fps_n = now, 0
+                if self.paused:
+                    continue                 # keep draining so it stays live
+                if grab_s < STALE_GRAB_S and stale_run < MAX_STALE_RUN:
+                    stale_run += 1           # was queued up: skip it
+                    dropped += 1
+                    continue
+                stale_run = 0
+                ok, frame = cap.retrieve()
+                if not ok or frame is None:
+                    continue
+                read_ms = (time.perf_counter() - t0) * 1000.0
+                n += 1
+                # how old the frame is, from the driver's timestamp (V4L2
+                # uses the same clock as time.monotonic); None if unknown
+                age = None
+                ts = cap.get(cv2.CAP_PROP_POS_MSEC)
+                if ts and ts > 0:
+                    a = time.monotonic() - ts / 1000.0
+                    if 0.0 <= a < 30.0:
+                        age = a
+                frame = self._shrink_frame(frame)
+                every = max(1, int(self.every))
+
+                # ---- hand the newest frame to the detector if it's free ----
+                with lock:
+                    if not state['busy'] and n - last_check >= every:
+                        state['job'] = frame.copy()
+                        state['busy'] = True
+                        last_check = n
+                        job_ready.set()
+                    dets, markers = state['dets'], state['markers']
+                    det_info = state['info']
+
+                # ---- show this frame now, with the latest results ----
+                if not self._gui_ready.is_set():
+                    continue                 # window still painting: skip
+                shown, _ = self._draw(frame, dets, markers)
+                info = {'data': det_info['data'] if det_info else None,
+                        'pos': n, 'total': 0, 'is_cam': True,
+                        'every': every, 'read_ms': read_ms,
+                        'detect_ms': det_info['detect_ms']
+                        if det_info else 0.0,
+                        'draw_ms': det_info['draw_ms'] if det_info else 0.0,
+                        'rate': rates['checks'], 'cam_fps': cam_fps,
+                        'age': age, 'dropped': dropped,
+                        'size': f'{frame.shape[1]}x{frame.shape[0]}'}
+                self._gui_ready.clear()
+                self.result.emit(shown, info)
+        finally:
+            job_ready.set()
+            det_thread.join(timeout=3.0)
+        return reason
 
 
 # ---------------------------------------------------------------------- #
@@ -418,6 +584,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle('Fastener Detector')
         self.resize(1200, 720)
         self.last_frame = None
+        self._last_data = None
 
         # ---- video area ----
         self.video = QtWidgets.QLabel('No video - choose a source and press '
@@ -749,10 +916,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------------- worker -> UI ----------------
     def _on_result(self, img, info):
+        try:
+            self._show_result(img, info)
+        finally:
+            # ready for the next frame (live camera only sends one at a time)
+            self.worker._gui_ready.set()
+
+    def _show_result(self, img, info):
         self.last_frame = img
         self.video.setPixmap(bgr_to_qpixmap(img, self.video.size()))
+        self._show_timing(info)
 
         data = info['data']
+        # a live camera sends every frame; the counts and list only need
+        # redrawing when a new check has finished
+        if data is None or data is self._last_data:
+            return
+        self._last_data = data
         steady = data.get('steady_counts', data['counts'])
         for cls, lbl in self.count_labels.items():
             now = data['counts'].get(cls, 0)
@@ -787,15 +967,28 @@ class MainWindow(QtWidgets.QMainWindow):
                 extra = f'  length/width {di["aspect"]:.1f}'
             elif 'roundness' in di and d['label'] == 'washer':
                 extra = f'  round {di["roundness"]:.2f}'
+            if 'head' in di:
+                extra += f'  head ({di["head"][0]:.0f}, {di["head"][1]:.0f})'
             if 'reason' in di:
                 extra += f'  ({di["reason"]})'
             self.det_list.addItem(f'{d["label"]:<13} {d["score"]:.2f}{extra}')
 
-        self.timing_lbl.setText(
-            f'{info["size"]}, every {info["every"]} frames\n'
-            f'read  {info["read_ms"]:6.0f} ms   detect {info["detect_ms"]:4.0f}'
-            f' ms\ndraw  {info["draw_ms"]:6.0f} ms   '
-            f'{info["rate"]:4.1f} checks/s')
+    def _show_timing(self, info):
+        if info['is_cam']:
+            self.timing_lbl.setText(
+                f'{info["size"]}, camera {info.get("cam_fps", 0):4.1f} fps\n'
+                + (f'frame age {info["age"] * 1000:4.0f} ms   '
+                   if info.get('age') is not None else '')
+                + f'old frames skipped {info.get("dropped", 0)}\n'
+                f'check every {info["every"]} frames (when free)\n'
+                f'detect {info["detect_ms"]:5.0f} ms   '
+                f'{info["rate"]:4.1f} checks/s')
+        else:
+            self.timing_lbl.setText(
+                f'{info["size"]}, every {info["every"]} frames\n'
+                f'read  {info["read_ms"]:6.0f} ms   detect '
+                f'{info["detect_ms"]:4.0f} ms\ndraw  {info["draw_ms"]:6.0f}'
+                f' ms   {info["rate"]:4.1f} checks/s')
         if info['total'] > 0:
             self.progress.setRange(0, info['total'])
             self.progress.setValue(min(info['pos'], info['total']))
