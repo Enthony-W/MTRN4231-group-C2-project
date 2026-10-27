@@ -5,6 +5,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -13,12 +14,33 @@
 #include "custom_interfaces/action/manipulate.hpp"
 #include "custom_interfaces/srv/set_magnet.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
+#include "moveit/planning_scene_interface/planning_scene_interface.h"
+#include "moveit_msgs/msg/collision_object.hpp"
+#include "shape_msgs/msg/solid_primitive.hpp"
 #include "moveit_msgs/msg/robot_trajectory.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 
-constexpr int WAIT_TIME{2};
+// Defines path planning parameters
+constexpr double MAX_PLAN_TIME{1.0};
+constexpr int MAX_PLAN_ATTEMPT{1};
+constexpr double POSN_TOL{0.002};
+constexpr double ORIENT_TOL{0.2};
+constexpr double JOINT_TOL{0.1};
+constexpr double VEL_FACTOR{0.3};
+constexpr double ACCEL_FACTOR{0.3};
 constexpr double MAX_CARTESIAN_STEP{0.005};
+
+// Defines approximate workspace properties for safety plane exclusion zones
+constexpr double XY_EXTENT{1.5};
+constexpr double XY_PLANE_OFFSET{0.3};
+constexpr double Z_MIN{-1.0};
+constexpr double Z_MAX{1.5};
+constexpr double SAFETY_MARGIN{0.01};
+constexpr double BASE_OPENING{0.10};
+
+// Defines /set_magnet interaction parameters
+constexpr int WAIT_TIME{2};
 
 class Manipulator : public rclcpp::Node
 {
@@ -27,8 +49,7 @@ public:
   using GoalHandle = rclcpp_action::ServerGoalHandle<Manipulate>;
   using MoveGroup = moveit::planning_interface::MoveGroupInterface;
 
-  explicit Manipulator()
-  : Node(
+  explicit Manipulator() : Node(
       "manipulator", 
       rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true))
   {
@@ -48,13 +69,37 @@ public:
   {
     RCLCPP_INFO(get_logger(), "Connecting to MoveIt...");
 
-    // Uses standard planning group in the UR MoveIt configuration
-    move_group_ = std::make_shared<MoveGroup>(
-      shared_from_this(), "ur_manipulator");
+    // Defines path planner settings, using OMPL and RRT*
+    move_group_ = std::make_shared<MoveGroup>(shared_from_this(), "ur_manipulator");
 
-    move_group_->setPlanningTime(5.0);
-    move_group_->setMaxVelocityScalingFactor(0.1);
-    move_group_->setMaxAccelerationScalingFactor(0.1);
+    move_group_->setPlanningPipelineId("move_group");
+    move_group_->setPlannerId("RRTstarkConfigDefault");
+
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+
+    move_group_->setGoalPositionTolerance(POSN_TOL);
+    move_group_->setGoalOrientationTolerance(ORIENT_TOL);
+    move_group_->setGoalJointTolerance(JOINT_TOL);
+
+    move_group_->setMaxVelocityScalingFactor(VEL_FACTOR);
+    move_group_->setMaxAccelerationScalingFactor(ACCEL_FACTOR);
+    move_group_->setStartStateToCurrentState();
+
+    // Defines collision geometry for the UR5e safety planes, expressed in base_link
+    install_safety_collision_objects();
+
+    RCLCPP_INFO(
+      get_logger(), "Planning group: %s",
+      move_group_->getName().c_str());
+
+    RCLCPP_INFO(
+      get_logger(), "Planning frame: %s",
+      move_group_->getPlanningFrame().c_str());
+
+    RCLCPP_INFO(
+      get_logger(), "End-effector link: %s",
+      move_group_->getEndEffectorLink().c_str());
 
     ready_.store(true);
 
@@ -179,14 +224,21 @@ private:
 
   void execute(const std::shared_ptr<GoalHandle> goal_handle)
   {
+    struct BusyResetGuard
+    {
+      std::atomic<bool> & busy;
+
+      ~BusyResetGuard()
+      {
+        busy.store(false);
+      }
+    };
+    BusyResetGuard busy_reset{busy_};
+
     auto result = std::make_shared<Manipulate::Result>();
     auto feedback = std::make_shared<Manipulate::Feedback>();
 
     const auto goal = goal_handle->get_goal();
-
-    auto finish = [this]() {
-      busy_.store(false);
-    };
 
     auto cancelled = [this, &goal_handle]() {
       return goal_handle->is_canceling() || cancel_requested_.load();
@@ -208,8 +260,6 @@ private:
       } else {
         goal_handle->abort(result);
       }
-
-      finish();
     };
 
     try {
@@ -281,7 +331,6 @@ private:
         publish_stage("COMPLETED", 1.0F);
         goal_handle->succeed(result);
         move_group_->clearPoseTargets();
-        finish();
         return;
       }
 
@@ -393,8 +442,93 @@ private:
         goal_handle->abort(result);
       }
     }
+  }
 
-    finish();
+  // Constructs a box-shaped collision object using min/max coordinates
+  moveit_msgs::msg::CollisionObject make_safety_box(
+    const std::string & id,
+    double min_x, double max_x,
+    double min_y, double max_y,
+    double min_z, double max_z)
+  {
+    moveit_msgs::msg::CollisionObject object;
+    object.header.frame_id = "base_link";
+    object.id = id;
+
+    shape_msgs::msg::SolidPrimitive box;
+    box.type = shape_msgs::msg::SolidPrimitive::BOX;
+    box.dimensions = {
+      max_x - min_x,
+      max_y - min_y,
+      max_z - min_z
+    };
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = (min_x + max_x) / 2.0;
+    pose.position.y = (min_y + max_y) / 2.0;
+    pose.position.z = (min_z + max_z) / 2.0;
+    pose.orientation.w = 1.0;
+
+    object.primitives.push_back(box);
+    object.primitive_poses.push_back(pose);
+    object.operation = moveit_msgs::msg::CollisionObject::ADD;
+    return object;
+  }
+
+  // Approximates regions beyond safety planes with solid boxes
+  void install_safety_collision_objects()
+  {
+    std::vector<moveit_msgs::msg::CollisionObject> objects;
+    objects.reserve(6);
+
+    // Defines exclusion region in x
+    objects.push_back(make_safety_box(
+      "safety_x_positive",
+      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      -XY_EXTENT, XY_EXTENT,
+      Z_MIN, Z_MAX));
+
+    // Defines exclusion region in y
+    objects.push_back(make_safety_box(
+      "safety_y_positive",
+      -XY_EXTENT, XY_EXTENT,
+      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      Z_MIN, Z_MAX));
+
+    // Defines exclusion region in z, with an opening for the base
+    objects.push_back(make_safety_box(
+      "safety_floor_north",
+      -XY_EXTENT, XY_EXTENT,
+      BASE_OPENING, XY_EXTENT,
+      Z_MIN, SAFETY_MARGIN));
+
+    objects.push_back(make_safety_box(
+      "safety_floor_south",
+      -XY_EXTENT, XY_EXTENT,
+      -XY_EXTENT, -BASE_OPENING,
+      Z_MIN, SAFETY_MARGIN));
+
+    objects.push_back(make_safety_box(
+      "safety_floor_west",
+      -XY_EXTENT, -BASE_OPENING,
+      -BASE_OPENING, BASE_OPENING,
+      Z_MIN, SAFETY_MARGIN));
+
+    objects.push_back(make_safety_box(
+      "safety_floor_east",
+      BASE_OPENING, XY_EXTENT,
+      -BASE_OPENING, BASE_OPENING,
+      Z_MIN, SAFETY_MARGIN));
+
+    moveit::planning_interface::PlanningSceneInterface planning_scene;
+    if (!planning_scene.applyCollisionObjects(objects)) {
+      throw std::runtime_error(
+        "Failed to apply safety collision objects to the MoveIt planning scene");
+    }
+
+    RCLCPP_INFO(
+      get_logger(),
+      "Applied software safety collision objects in base_link");
   }
 
   // Generates optimised non-Cartesian motion
