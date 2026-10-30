@@ -45,7 +45,7 @@ private:
 
         // Attach marker to the robot end-effector frame
         marker.header.frame_id = "tool0";
-        marker.header.stamp = this->now();
+        marker.header.stamp = rclcpp::Time(0);
 
         marker.ns = "scene_visualiser";
         marker.id = 0;
@@ -75,7 +75,7 @@ private:
         marker.color.a = 1.0;
 
         // Keep marker visible while the node continues publishing
-        marker.lifetime = rclcpp::Duration::from_seconds(0.5);
+        marker.lifetime = rclcpp::Duration::from_seconds(0.0);
 
         marker_array.markers.push_back(marker);
 

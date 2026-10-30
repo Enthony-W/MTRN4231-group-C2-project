@@ -21,14 +21,12 @@
   <test_depend>ament_lint_common</test_depend>
 
   <exec_depend>launch</exec_depend>
-
   <exec_depend>launch_ros</exec_depend>
-
-  <exec_depend>xacro</exec_depend>
-
-  <exec_depend>ur_description</exec_depend>
-
+  <exec_depend>ament_index_python</exec_depend>
   <exec_depend>ur_moveit_config</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>ur_robot_driver</exec_depend>
+  <exec_depend>ur_description</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
