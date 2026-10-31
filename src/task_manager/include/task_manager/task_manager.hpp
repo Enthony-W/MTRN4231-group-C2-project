@@ -1,0 +1,305 @@
+#ifndef TASK_MANAGER__TASK_MANAGER_HPP_
+#define TASK_MANAGER__TASK_MANAGER_HPP_
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "rclcpp/rclcpp.hpp"
+#include "rclcpp_action/rclcpp_action.hpp"
+#include "custom_interfaces/action/manipulate.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/static_transform_broadcaster.h"
+#include "tf2_ros/transform_listener.h"
+#include "vision_msgs/msg/detection3_d_array.hpp"
+
+/**
+ * @brief Coordinates perception and actuation to pick and sort fasteners.
+ *
+ * Two cameras:
+ *  1. The arm starts at home_pose, clear of the overhead camera's view.
+ *  2. The overhead camera finds the tray's 4 corner ArUco markers and publishes
+ *     the tray's position as a TF transform (base_frame -> tray_frame).
+ *  3. The observation pose is computed from that: above the tray centre at
+ *     observe_height, tool down, turned to match the tray's yaw.
+ *  4. The arm moves there and the wrist camera detects the fasteners up close
+ *     (vision_msgs/Detection3DArray in the tray frame).
+ *  5. Pick one, return to the observation pose and re-detect to verify, then
+ *     place it in the bin for its type. Repeat until the tray is empty.
+ *
+ * With use_sim, the node fakes both camera inputs (the tray transform and the
+ * detections) so the whole loop can be tested in RViz without cameras.
+ */
+class TaskManager : public rclcpp::Node
+{
+public:
+  /**
+   * @brief Creates the "task_manager" node in the IDLE state.
+   *
+   * Declares the parameters, sets up the "manipulate" action client, the TF
+   * listener and the detections subscription, starts the simulated cameras if
+   * use_sim is set, then starts a 1 s timer that drives the state machine.
+   */
+  TaskManager();
+
+private:
+  enum class State
+  {
+    IDLE,             // Moving to home_pose, clear of the overhead camera's view
+    LOCATING_TRAY,    // Waiting for the overhead camera's tray transform
+    MOVING_TO_TRAY,   // Moving to the observation pose above the tray centre
+    DETECTING,        // Reading the wrist camera and choosing a fastener to pick
+    PICKING,          // Sending a MOVE_PICK goal to actuation and waiting for it
+    RETURNING,        // Moving back to the observation pose holding the fastener
+    VERIFYING,        // Re-detecting to check the fastener left the tray
+    PLACING,          // Sending a MOVE_PLACE goal to the bin for its type
+    DONE,             // Task complete, the tray is empty
+    ERROR             // Task failed, no more progress possible
+  };
+
+  /// Progress of an actuation goal started by runGoal().
+  enum class GoalStatus
+  {
+    IN_PROGRESS,      // Goal sent or accepted, waiting for the result
+    SUCCEEDED,        // Goal finished successfully
+    FAILED            // Goal was invalid, rejected, aborted or canceled
+  };
+
+  /// A fastener chosen to pick.
+  struct Target
+  {
+    std::string label;                      // Type, e.g. "hex_screw"; picks the bin
+    geometry_msgs::msg::PoseStamped pose;   // Where to pick it, in base_frame
+  };
+
+  /// RViz only: a fastener on the simulated tray, in the tray frame.
+  struct SimFastener
+  {
+    std::string label;
+    double x;
+    double y;
+  };
+
+  /**
+   * @brief Runs one step of the state machine.
+   *
+   * Calls the handler for the current state and transitions if the handler
+   * returns a different state. Does nothing in the DONE and ERROR states.
+   */
+  void tick();
+
+  /**
+   * @brief Logs the transition, sets the current state to @p next and records
+   *        when it was entered (for timeouts).
+   */
+  void transitionTo(State next);
+
+  /**
+   * @brief Returns the name of @p state as a string, for logging.
+   */
+  static std::string toString(State state);
+
+  /**
+   * @brief IDLE: sends a PURE_MOVE goal to move the arm to home_pose.
+   * @return IDLE while moving, LOCATING_TRAY once there, or ERROR if
+   *         home_pose is invalid or the goal is rejected or fails.
+   */
+  State handleIdle();
+
+  /**
+   * @brief LOCATING_TRAY: waits for the overhead camera's tray transform and
+   *        computes the observation pose from it.
+   * @return LOCATING_TRAY while waiting, MOVING_TO_TRAY once the tray is
+   *         found, or ERROR after locate_timeout seconds.
+   */
+  State handleLocatingTray();
+
+  /**
+   * @brief MOVING_TO_TRAY: sends a PURE_MOVE goal to the observation pose and
+   *        records when the arm arrived, so only later images are trusted.
+   * @return MOVING_TO_TRAY while moving, DETECTING once there, or ERROR if the
+   *         goal is rejected or fails.
+   */
+  State handleMovingToTray();
+
+  /**
+   * @brief DETECTING: waits for a wrist camera image taken after the arm
+   *        stopped, counts the fasteners and chooses one to pick.
+   *
+   * The count is kept so VERIFYING can tell whether the pick worked.
+   * @return DETECTING while waiting, DONE if the tray is empty, PICKING once a
+   *         target is chosen, or ERROR after detect_timeout seconds or if the
+   *         target cannot be transformed to base_frame.
+   */
+  State handleDetecting();
+
+  /**
+   * @brief PICKING: sends a MOVE_PICK goal at the chosen target and waits for it.
+   * @return PICKING while in progress, RETURNING once the motion finishes, or
+   *         ERROR if the goal is rejected or fails.
+   */
+  State handlePicking();
+
+  /**
+   * @brief RETURNING: moves back to the observation pose so the wrist camera
+   *        can see the tray again, and records when the arm arrived.
+   * @return RETURNING while moving, VERIFYING once there, or ERROR if the goal
+   *         is rejected or fails.
+   */
+  State handleReturning();
+
+  /**
+   * @brief VERIFYING: re-detects and checks the tray count went down.
+   *
+   * A successful MOVE_PICK only means the arm moved; the magnet may have
+   * dropped the fastener. The pick worked only if the tray count went down.
+   * @return VERIFYING while waiting for a fresh image, PLACING if the count
+   *         went down, DETECTING to choose again and retry if it did not, or
+   *         ERROR after max_pick_attempts failed picks or detect_timeout.
+   */
+  State handleVerifying();
+
+  /**
+   * @brief PLACING: sends a MOVE_PLACE goal to the bin for the target's type
+   *        (parameter place_<label>_pose).
+   * @return PLACING while in progress, MOVING_TO_TRAY once placed, or ERROR if
+   *         there is no bin for the type or the goal is rejected or fails.
+   */
+  State handlePlacing();
+
+  using Manipulate = custom_interfaces::action::Manipulate;
+  using GoalHandle = rclcpp_action::ClientGoalHandle<Manipulate>;
+  using Detections = vision_msgs::msg::Detection3DArray;
+
+  /**
+   * @brief Sends one actuation goal and tracks it across ticks without blocking.
+   *
+   * Call it once per tick from a state handler. The first call sends the goal
+   * (once the action server is ready); later calls check whether it has been
+   * accepted and finished, and ignore @p target. Only one goal can be active
+   * at a time.
+   *
+   * @param operation    Manipulate::Goal operation (PURE_MOVE, MOVE_PICK, ...).
+   * @param target       Pose to move to.
+   * @param retract_dist Retract distance in m (must be > 0 for pick/place).
+   * @param what         Name of the goal, for log messages.
+   * @return IN_PROGRESS until the goal finishes, then SUCCEEDED or FAILED.
+   */
+  GoalStatus runGoal(
+    uint8_t operation, const geometry_msgs::msg::PoseStamped & target,
+    double retract_dist, const std::string & what);
+
+  /**
+   * @brief Builds a fixed pose from the "<name>_pose" ([x, y, z, qx, qy, qz, qw])
+   *        and "<name>_frame" parameters, e.g. home or a bin.
+   * @return The pose, or nothing (and logs why) if either parameter is missing
+   *         or the pose does not have 7 values.
+   */
+  std::optional<geometry_msgs::msg::PoseStamped> poseFromParams(const std::string & name) const;
+
+  /**
+   * @brief Returns a tool-down pose at (@p x, @p y, @p z) in the tray frame,
+   *        transformed to base_frame. Tool-down in the tray frame also turns
+   *        the tool to match the tray's yaw.
+   * @return The pose, or nothing (and logs why) if the transform is unavailable.
+   */
+  std::optional<geometry_msgs::msg::PoseStamped> trayPoseInBase(double x, double y, double z) const;
+
+  /**
+   * @brief Transforms @p pose to base_frame using the latest available
+   *        transform (the tray does not move during the task).
+   * @return The pose, or nothing (and logs why) if the transform is unavailable.
+   */
+  std::optional<geometry_msgs::msg::PoseStamped> toBaseFrame(
+    geometry_msgs::msg::PoseStamped pose) const;
+
+  /**
+   * @brief Chooses the most confident detection and stores it in target_,
+   *        at the tray surface plus pick_z_offset, tool down, in base_frame.
+   * @return False if there is nothing to pick or it cannot be transformed.
+   */
+  bool chooseTarget(const Detections & detections);
+
+  /**
+   * @brief True once a detection from an image taken after arrived_at_ has
+   *        been received, so a picture taken while the arm was moving (or
+   *        before a pick) is never trusted.
+   */
+  bool haveFreshDetections() const;
+
+  /**
+   * @brief True if the current state has lasted longer than the number of
+   *        seconds in the parameter @p timeout_param.
+   */
+  bool timedOut(const std::string & timeout_param) const;
+
+  /**
+   * @brief RViz only: publishes the simulated tray transform, fills the
+   *        simulated tray and starts publishing simulated detections.
+   */
+  void startSimulation();
+
+  /**
+   * @brief RViz only: publishes the simulated tray as wrist camera detections,
+   *        on the same topic and in the same format as the real camera.
+   */
+  void publishSimDetections();
+
+  /**
+   * @brief RViz only: stands in for the magnet physically lifting a fastener.
+   *
+   * Removes one fastener of the target's type from the simulated tray, except
+   * on every sim_drop_every_n_picks-th pick, where it leaves it there as if it
+   * was dropped.
+   */
+  void simulatePick();
+
+  State ur5e_state_;
+  /// When the current state was entered, for timeouts.
+  rclcpp::Time state_entered_;
+  /// When the arm last stopped at the observation pose; older images are ignored.
+  rclcpp::Time arrived_at_;
+
+  /// Frame the arm is controlled in, and the tray frame from the cameras.
+  std::string base_frame_;
+  std::string tray_frame_;
+
+  /// Above the tray centre, computed from the tray transform in LOCATING_TRAY.
+  geometry_msgs::msg::PoseStamped observe_pose_;
+  /// Fastener being picked, chosen in DETECTING.
+  Target target_;
+  /// Fasteners counted on the tray before the current pick, set in DETECTING.
+  int count_before_pick_;
+  /// Failed picks in a row, reset once a pick works.
+  int failed_picks_;
+
+  /// Tray transform from the overhead camera, and its listener.
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  /// Wrist camera detections, and the latest message received.
+  rclcpp::Subscription<Detections>::SharedPtr detections_sub_;
+  Detections::SharedPtr latest_detections_;
+
+  /// Client for the actuation node's "manipulate" action server. runGoal()
+  /// uses it to send move/pick/place goals and get their results back.
+  rclcpp_action::Client<Manipulate>::SharedPtr actuation_client_;
+  /// Set while a sent goal is waiting to be accepted or rejected by the server.
+  std::shared_future<GoalHandle::SharedPtr> goal_future_;
+  /// Set while an accepted goal is running, waiting for its result.
+  std::shared_future<GoalHandle::WrappedResult> result_future_;
+
+  rclcpp::TimerBase::SharedPtr timer_;
+
+  /// RViz only: fakes the overhead camera (tray transform) and wrist camera.
+  bool use_sim_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> sim_tf_broadcaster_;
+  rclcpp::Publisher<Detections>::SharedPtr sim_detections_pub_;
+  rclcpp::TimerBase::SharedPtr sim_timer_;
+  std::vector<SimFastener> sim_fasteners_;
+  /// RViz only: total MOVE_PICK motions so far, used to decide simulated drops.
+  int sim_pick_count_;
+};
+
+#endif  // TASK_MANAGER__TASK_MANAGER_HPP_

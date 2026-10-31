@@ -1,0 +1,83 @@
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+
+    # Poses are [x, y, z, qx, qy, qz, qw] in base_link. The quaternion
+    # [1, 0, 0, 0] points the tool straight down. Keep every value a float
+    # (1.0, not 1) or ROS reads the list as integers.
+
+    # Start pose, clear of the overhead camera's view of the tray
+    home_pose = [0.3, 0.2, 0.55, 1.0, 0.0, 0.0, 0.0]
+
+    # One bin per fastener type, where MOVE_PLACE drops it. A row beside the
+    # tray (which covers about x, y = 0.38 to 0.58 in sim), not on top of it
+    place_hex_screw_pose = [0.40, 0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
+    place_hex_bolt_pose = [0.50, 0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
+    place_washer_pose = [0.60, 0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
+
+    # Tray frame (from the corner markers): centre of the tray in that frame,
+    # and how high above it the TCP goes so the wrist camera sees all 4 markers
+    tray_centre = [0.10, 0.10]
+    observe_height = 0.35
+
+    # RViz only: where the simulated overhead camera says the tray is,
+    # [x, y, z, qx, qy, qz, qw] of the tray frame in base_link. With
+    # tray_centre this puts the centre at (0.48, 0.48), 0.68 m from the base.
+    # MoveIt IK reaches the observation pose out to about 0.78 m, so this
+    # leaves ~10 cm of margin for fasteners near the far corners
+    sim_tray_pose = [0.38, 0.38, 0.15, 0.0, 0.0, 0.0, 1.0]
+
+    task_manager_node = Node(
+        package='task_manager',
+        executable='task_manager',
+        name='task_manager',
+        output='screen',
+        parameters=[{
+            'base_frame': 'base_link',
+            'tray_frame': 'tray',
+            'home_frame': 'base_link',
+            'home_pose': home_pose,
+            'place_hex_screw_frame': 'base_link',
+            'place_hex_screw_pose': place_hex_screw_pose,
+            'place_hex_bolt_frame': 'base_link',
+            'place_hex_bolt_pose': place_hex_bolt_pose,
+            'place_washer_frame': 'base_link',
+            'place_washer_pose': place_washer_pose,
+            'tray_centre': tray_centre,
+            'observe_height': observe_height,
+            'pick_z_offset': 0.0,
+            'pick_retract_dist': 0.05,
+            'place_retract_dist': 0.05,
+            'max_pick_attempts': 3,
+            'locate_timeout': 10.0,
+            'detect_timeout': 5.0,
+            'detections_topic': '/fastener_localiser/detections',
+            'use_sim': LaunchConfiguration('use_sim'),
+            'sim_tray_pose': sim_tray_pose,
+            'sim_num_fasteners': LaunchConfiguration('sim_num_fasteners'),
+            'sim_drop_every_n_picks': LaunchConfiguration('sim_drop_every_n_picks'),
+        }],
+    )
+
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            'use_sim',
+            default_value='true',
+            description='Fake the overhead and wrist cameras (for RViz without cameras)',
+        ),
+        DeclareLaunchArgument(
+            'sim_num_fasteners',
+            default_value='3',
+            description='RViz only: number of fasteners on the simulated tray',
+        ),
+        DeclareLaunchArgument(
+            'sim_drop_every_n_picks',
+            default_value='0',
+            description='RViz only: simulate a dropped fastener every n-th pick (0 = never)',
+        ),
+        task_manager_node,
+    ])
