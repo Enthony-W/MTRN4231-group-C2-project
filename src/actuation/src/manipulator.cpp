@@ -23,12 +23,12 @@
 
 // Defines path planning parameters
 constexpr double MAX_PLAN_TIME{1.0};
-constexpr int MAX_PLAN_ATTEMPT{1};
-constexpr double POSN_TOL{0.002};
-constexpr double ORIENT_TOL{0.2};
-constexpr double JOINT_TOL{0.1};
-constexpr double VEL_FACTOR{0.3};
-constexpr double ACCEL_FACTOR{0.3};
+constexpr int MAX_PLAN_ATTEMPT{2};
+constexpr double POSN_TOL{0.001};
+constexpr double ORIENT_TOL{0.02};
+constexpr double JOINT_TOL{0.01};
+constexpr double VEL_FACTOR{0.1};
+constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
 
 // Defines approximate workspace properties for safety plane exclusion zones

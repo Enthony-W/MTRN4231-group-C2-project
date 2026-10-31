@@ -69,8 +69,9 @@ def launch_setup(context, *args, **kwargs):
     ur_driver_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
-                get_package_share_directory("ur_robot_driver"),
+                get_package_share_directory("actuation"),
                 "launch",
+                "ur_driver",
                 "ur_control.launch.py",
             )
         ),
@@ -106,6 +107,7 @@ def launch_setup(context, *args, **kwargs):
         launch_arguments={
             "ur_type": ur_type,
             "use_fake_hardware": use_fake_hardware,
+            "use_sim_time": use_fake_hardware,
             "safety_limits": LaunchConfiguration("safety_limits"),
             "safety_pos_margin": LaunchConfiguration(
                 "safety_pos_margin"

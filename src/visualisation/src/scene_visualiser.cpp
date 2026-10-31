@@ -20,14 +20,14 @@ public:
           tf_buffer_(this->get_clock()),
           tf_listener_(tf_buffer_)
     {
-        // Publisher for RViz visualisation markers
+        // Defines publisher for RViz markers
         marker_publisher_ =
             this->create_publisher<visualization_msgs::msg::MarkerArray>(
                 "/scene_visualiser/markers", 10);
 
-        // Publish visualisation markers at 10 Hz
+        // Publishes markers at 50 Hz
         timer_ = this->create_wall_timer(
-            100ms,
+            20ms,
             std::bind(&SceneVisualiser::publish_markers, this));
 
         RCLCPP_INFO(
@@ -41,56 +41,67 @@ private:
     {
         visualization_msgs::msg::MarkerArray marker_array;
 
-        visualization_msgs::msg::Marker marker;
+        visualization_msgs::msg::Marker tool_marker;
 
-        // Attach marker to the robot end-effector frame
-        marker.header.frame_id = "tool0";
-        marker.header.stamp = rclcpp::Time(0);
+        // Attaches mesh to the UR5e end-effector frame
+        tool_marker.header.frame_id = "tool0";
+        tool_marker.header.stamp.sec = 0;
+        tool_marker.header.stamp.nanosec = 0;
+        tool_marker.frame_locked = true;
 
-        marker.ns = "scene_visualiser";
-        marker.id = 0;
+        tool_marker.ns = "tool_attachment";
+        tool_marker.id = 0;
 
-        marker.type = visualization_msgs::msg::Marker::SPHERE;
-        marker.action = visualization_msgs::msg::Marker::ADD;
+        // Defines mesh marker
+        tool_marker.type =
+            visualization_msgs::msg::Marker::MESH_RESOURCE;
 
-        // Position relative to tool0
-        marker.pose.position.x = 0.0;
-        marker.pose.position.y = 0.0;
-        marker.pose.position.z = 0.05;
+        tool_marker.action =
+            visualization_msgs::msg::Marker::ADD;
 
-        marker.pose.orientation.x = 0.0;
-        marker.pose.orientation.y = 0.0;
-        marker.pose.orientation.z = 0.0;
-        marker.pose.orientation.w = 1.0;
+        // Assigns STL mesh
+        tool_marker.mesh_resource =
+            "package://visualisation/meshes/tool_attachment.stl";
 
-        // Sphere dimensions
-        marker.scale.x = 0.02;
-        marker.scale.y = 0.02;
-        marker.scale.z = 0.02;
+        // Defines pose relative to tool0
+        tool_marker.pose.position.x = 0.0;
+        tool_marker.pose.position.y = 0.0;
+        tool_marker.pose.position.z = 0.0;
+        tool_marker.pose.orientation.x = 1.0;
+        tool_marker.pose.orientation.y = 0.0;
+        tool_marker.pose.orientation.z = 0.0;
+        tool_marker.pose.orientation.w = 0.0;
 
-        // Marker colour: green
-        marker.color.r = 0.0;
-        marker.color.g = 1.0;
-        marker.color.b = 0.0;
-        marker.color.a = 1.0;
+        // Converts STL from mm to m
+        tool_marker.scale.x = 0.001;
+        tool_marker.scale.y = 0.001;
+        tool_marker.scale.z = 0.001;
 
-        // Keep marker visible while the node continues publishing
-        marker.lifetime = rclcpp::Duration::from_seconds(0.0);
+        // Sets colour to grey
+        tool_marker.mesh_use_embedded_materials = false;
+        tool_marker.color.r = 0.7;
+        tool_marker.color.g = 0.7;
+        tool_marker.color.b = 0.7;
+        tool_marker.color.a = 1.0;
 
-        marker_array.markers.push_back(marker);
+        // Keeps marker visible while the node continues publishing
+        tool_marker.lifetime =
+            rclcpp::Duration::from_seconds(0.0);
+
+        marker_array.markers.push_back(tool_marker);
 
         marker_publisher_->publish(marker_array);
     }
 
-    // TF buffer and listener
+    // Defines TF buffer and listener
     tf2_ros::Buffer tf_buffer_;
     tf2_ros::TransformListener tf_listener_;
 
-    // Marker publisher
+    // Defines marker publisher
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
         marker_publisher_;
 
-    // Timer
+    // Defines timer
     rclcpp::TimerBase::SharedPtr timer_;
 };
 
@@ -98,10 +109,7 @@ private:
 int main(int argc, char * argv[])
 {
     rclcpp::init(argc, argv);
-
     rclcpp::spin(std::make_shared<SceneVisualiser>());
-
     rclcpp::shutdown();
-
     return 0;
 }
