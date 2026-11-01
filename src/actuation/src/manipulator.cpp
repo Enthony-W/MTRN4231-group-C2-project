@@ -157,6 +157,11 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
 
+    if (!std::isfinite(goal->strength_percent) || goal->strength_percent < 0.0F || goal->strength_percent > 100.0F) {
+      RCLCPP_WARN(get_logger(), "Invalid strength_percent: %.2f", static_cast<double>(goal->strength_percent));
+      return rclcpp_action::GoalResponse::REJECT;
+    }
+
     if ((goal->operation == Manipulate::Goal::MOVE_PICK ||
         goal->operation == Manipulate::Goal::MOVE_PLACE) &&
         goal->retract_dist <= 0.0F) {
@@ -307,12 +312,12 @@ private:
 
       std::string error;
 
-      // PURE_MOVE: magnet is deactivated throughout the motion, no retract cycle
+      // PURE_MOVE: magnet remains at the requested strength throughout movement
       if (is_pure_move) {
-        publish_stage("MAGNET_OFF", 0.1F);
+        publish_stage("MAGNET_SET", 0.1F);
 
-        if (!set_magnet_strength(0.0F)) {
-          stop_action("Failed to confirm magnet OFF");
+        if (!set_magnet_strength(goal->strength_percent)) {
+          stop_action("Failed to confirm requested magnet strength");
           return;
         }
 
@@ -334,15 +339,13 @@ private:
         }
 
         result->success = true;
-        result->message = "PURE_MOVE completed; magnet set to 0%";
+        result->message =
+          "PURE_MOVE completed; magnet set to requested strength";
+
         publish_stage("COMPLETED", 1.0F);
         goal_handle->succeed(result);
-        move_group_->clearPoseTargets();
-        return;
-      }
 
-      if (!is_pick && !is_place) {
-        stop_action("Unknown operation");
+        move_group_->clearPoseTargets();
         return;
       }
 
@@ -350,15 +353,17 @@ private:
       if (is_place) {
         publish_stage("MAGNET_ON", 0.1F);
 
-        if (!set_magnet_strength(100.0F)) {
-          stop_action("Failed to confirm magnet at 100%");
+        if (!set_magnet_strength(goal->strength_percent)) {
+          stop_action("Failed to confirm requested magnet strength");
           return;
         }
-      }
+      } else if (is_pick) {
+        publish_stage("MAGNET_OFF", 0.1F);
 
-      if (cancelled()) {
-        stop_action("Goal cancelled before approach");
-        return;
+        if (!set_magnet_strength(0.0F)) {
+          stop_action("Failed to confirm magnet OFF before pickup");
+          return;
+        }
       }
 
       // Calculates the approach pose behind the target
@@ -391,13 +396,13 @@ private:
         return;
       }
 
-      // Changes magnet state
+      // MOVE_PICK: energises magnet after moving to the target, then performs retract cycle
       if (is_pick) {
         publish_stage("MAGNET_ON", 0.6F);
 
-        if (!set_magnet_strength(100.0F)) {
+        if (!set_magnet_strength(goal->strength_percent)) {
           stop_action(
-            "Reached target, but failed to confirm magnet at 100%");
+            "Reached pickup target, but failed to confirm requested magnet strength");
           return;
         }
       } else {
@@ -405,7 +410,7 @@ private:
 
         if (!set_magnet_strength(0.0F)) {
           stop_action(
-            "Reached target, but failed to confirm magnet at 0%");
+            "Reached placement target, but failed to confirm magnet OFF");
           return;
         }
       }
