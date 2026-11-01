@@ -86,7 +86,7 @@ public:
     move_group_->setMaxAccelerationScalingFactor(ACCEL_FACTOR);
     move_group_->setStartStateToCurrentState();
 
-    // Defines collision geometry for the UR5e safety planes, expressed in base_link
+    // Defines collision geometry for the UR5e safety planes, expressed in base frame
     install_safety_collision_objects();
 
     RCLCPP_INFO(
@@ -272,6 +272,16 @@ private:
 
       auto target = goal->target_pose;
 
+      // Ensures that MoveIt gets Cartesian waypoints in the base frame
+      if (target.header.frame_id != "base") {
+        stop_action(
+          "Invalid target frame: expected 'base', received '" +
+          target.header.frame_id + "'");
+        return;
+      }
+
+      move_group_->setPoseReferenceFrame("base");
+
       // Normalises the target quaternion
       auto & q = target.pose.orientation;
       const double q_norm = std::sqrt(
@@ -286,9 +296,6 @@ private:
       q.y /= q_norm;
       q.z /= q_norm;
       q.w /= q_norm;
-
-      // Ensures that MoveIt gets Cartesian waypoints in the target frame
-      move_group_->setPoseReferenceFrame(target.header.frame_id);
 
       const auto operation = goal->operation;
       const bool is_pick =
@@ -452,7 +459,7 @@ private:
     double min_z, double max_z)
   {
     moveit_msgs::msg::CollisionObject object;
-    object.header.frame_id = "base_link";
+    object.header.frame_id = "base";
     object.id = id;
 
     shape_msgs::msg::SolidPrimitive box;
@@ -528,7 +535,7 @@ private:
 
     RCLCPP_INFO(
       get_logger(),
-      "Applied software safety collision objects in base_link");
+      "Applied software safety collision objects in base frame");
   }
 
   // Generates optimised non-Cartesian motion
@@ -536,6 +543,7 @@ private:
     const geometry_msgs::msg::PoseStamped & target,
     std::string & error)
   {
+    move_group_->setPoseReferenceFrame("base");
     move_group_->setStartStateToCurrentState();
     move_group_->clearPoseTargets();
 
@@ -575,6 +583,7 @@ private:
     const geometry_msgs::msg::Pose & waypoint,
     std::string & error)
   {
+    move_group_->setPoseReferenceFrame("base");
     move_group_->setStartStateToCurrentState();
 
     std::vector<geometry_msgs::msg::Pose> waypoints;
