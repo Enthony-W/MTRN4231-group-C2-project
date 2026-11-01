@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "std_msgs/msg/float32.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
@@ -42,6 +43,9 @@ constexpr double BASE_OPENING{0.10};
 // Defines /set_magnet interaction parameters
 constexpr int WAIT_TIME{2};
 
+// Defines electromagnet end-effector tip offset from tool0 frame
+constexpr double EE_OFFSET_Z{0.091};
+
 class Manipulator : public rclcpp::Node
 {
 public:
@@ -63,10 +67,29 @@ public:
       get_logger(), "Manipulator action server created; waiting for MoveIt initialisation");
 
     magnet_client_ = create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
+    magnet_strength_publisher_ = create_publisher<std_msgs::msg::Float32>("/magnet_strength", 10);
+
+    // Continuously publishes the last acknowledged magnet strength at 10 Hz
+    magnet_strength_timer_ = create_wall_timer(
+      std::chrono::milliseconds(100),
+      [this]() {
+        std_msgs::msg::Float32 strength_message;
+        strength_message.data = current_magnet_strength_.load();
+        magnet_strength_publisher_->publish(strength_message);
+      });
   }
 
   void initialise_move_group()
   {
+    RCLCPP_INFO(get_logger(), "Initialising electromagnet...");
+
+    // Sets the electromagnet to zero on startup
+    if (!set_magnet_strength(0.0F)) {
+      throw std::runtime_error("Failed to initialise electromagnet to 0% strength");
+    }
+
+    RCLCPP_INFO(get_logger(), "Electromagnet initialised to 0%% strength");
+    
     RCLCPP_INFO(get_logger(), "Connecting to MoveIt...");
 
     // Defines path planner settings, using OMPL and RRT*
@@ -124,6 +147,10 @@ private:
   rclcpp_action::Server<Manipulate>::SharedPtr action_server_;
   std::shared_ptr<MoveGroup> move_group_;
   rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedPtr magnet_client_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr magnet_strength_publisher_;
+
+  rclcpp::TimerBase::SharedPtr magnet_strength_timer_;
+  std::atomic<float> current_magnet_strength_{0.0F};
 
   std::atomic<bool> ready_{false};
   std::atomic<bool> busy_{false};
@@ -302,6 +329,10 @@ private:
       q.z /= q_norm;
       q.w /= q_norm;
 
+      // Converts the requested custom end-effector pose into a tool0 pose
+      geometry_msgs::msg::PoseStamped target_tool0 = target;
+      target_tool0.pose = calculate_tool0_pose(target.pose);
+
       const auto operation = goal->operation;
       const bool is_pick =
         operation == Manipulate::Goal::MOVE_PICK;
@@ -328,7 +359,7 @@ private:
 
         publish_stage("PLANNING", 0.2F);
 
-        if (!move_to_pose(target, error)) {
+        if (!move_to_pose(target_tool0, error)) {
           stop_action(error);
           return;
         }
@@ -366,14 +397,17 @@ private:
         }
       }
 
-      // Calculates the approach pose behind the target
+      // Calculates the approach pose relative to the custom end-effector tip
       geometry_msgs::msg::PoseStamped approach = target;
-      approach.pose = calculate_approach_pose(
-        target.pose, static_cast<double>(goal->retract_dist));
+      approach.pose = calculate_approach_pose(target.pose, static_cast<double>(goal->retract_dist));
+
+      // Converts the approach pose into the corresponding tool0 pose
+      geometry_msgs::msg::PoseStamped approach_tool0 = approach;
+      approach_tool0.pose = calculate_tool0_pose(approach.pose);
 
       publish_stage("APPROACH_PLANNING", 0.2F);
 
-      if (!move_to_pose(approach, error)) {
+      if (!move_to_pose(approach_tool0, error)) {
         stop_action("Approach failed: " + error);
         return;
       }
@@ -386,7 +420,7 @@ private:
       // Moves in a straight line from approach to target
       publish_stage("LINEAR_APPROACH", 0.4F);
 
-      if (!move_cartesian(target.pose, error)) {
+      if (!move_cartesian(target_tool0.pose, error)) {
         stop_action("Linear approach failed: " + error);
         return;
       }
@@ -423,7 +457,7 @@ private:
       // Retracts in a straight line back to the approach pose
       publish_stage("LINEAR_RETRACT", 0.8F);
 
-      if (!move_cartesian(approach.pose, error)) {
+      if (!move_cartesian(approach_tool0.pose, error)) {
         stop_action("Linear retract failed: " + error);
         return;
       }
@@ -647,7 +681,9 @@ private:
   {
     using SetMagnet = custom_interfaces::srv::SetMagnet;
 
-    if (!magnet_client_->wait_for_service(std::chrono::seconds(WAIT_TIME))) {
+    if (!magnet_client_->wait_for_service(
+        std::chrono::seconds(WAIT_TIME)))
+    {
       RCLCPP_ERROR(get_logger(), "Service /set_magnet unavailable");
       return false;
     }
@@ -658,7 +694,8 @@ private:
     auto future = magnet_client_->async_send_request(request);
 
     if (future.wait_for(std::chrono::seconds(WAIT_TIME)) !=
-        std::future_status::ready) {
+        std::future_status::ready)
+    {
       RCLCPP_ERROR(get_logger(), "Timed out waiting for /set_magnet");
       return false;
     }
@@ -672,11 +709,35 @@ private:
       return false;
     }
 
+    // Updates the strength continuously published by the timer
+    current_magnet_strength_.store(strength_percent);
+
     RCLCPP_INFO(
-      get_logger(), "Magnet service acknowledged %.1f%%",
+      get_logger(), "Magnet strength set to %.1f%%",
       static_cast<double>(strength_percent));
 
     return true;
+  }
+
+  // Converts a desired custom end-effector tip pose into the equivalent tool0 pose
+  geometry_msgs::msg::Pose calculate_tool0_pose(
+    const geometry_msgs::msg::Pose & end_effector_pose)
+  {
+    geometry_msgs::msg::Pose tool0_pose = end_effector_pose;
+
+    const auto & q = end_effector_pose.orientation;
+
+    // Determines the local +z axis of the end effector in the base frame
+    const double zx = 2.0 * (q.x * q.z + q.w * q.y);
+    const double zy = 2.0 * (q.y * q.z - q.w * q.x);
+    const double zz = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+
+    // Calculates the corresponding tool0 position
+    tool0_pose.position.x -= EE_OFFSET_Z * zx;
+    tool0_pose.position.y -= EE_OFFSET_Z * zy;
+    tool0_pose.position.z -= EE_OFFSET_Z * zz;
+
+    return tool0_pose;
   }
 };
 
