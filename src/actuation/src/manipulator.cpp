@@ -22,8 +22,9 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 
 // Defines path planning parameters
-constexpr double MAX_PLAN_TIME{1.0};
-constexpr int MAX_PLAN_ATTEMPT{1};
+constexpr double MAX_PLAN_TIME{2.0};
+constexpr int MAX_PLAN_ATTEMPT{5};
+constexpr int MAX_PLAN_RETRIES{3};
 constexpr double POSN_TOL{0.002};
 constexpr double ORIENT_TOL{0.2};
 constexpr double JOINT_TOL{0.1};
@@ -69,11 +70,11 @@ public:
   {
     RCLCPP_INFO(get_logger(), "Connecting to MoveIt...");
 
-    // Defines path planner settings, using OMPL and RRT*
+    // Defines path planner settings, using OMPL and RRTConnect
     move_group_ = std::make_shared<MoveGroup>(shared_from_this(), "ur_manipulator");
 
     move_group_->setPlanningPipelineId("move_group");
-    move_group_->setPlannerId("RRTstarkConfigDefault");
+    move_group_->setPlannerId("RRTConnectkConfigDefault");
 
     move_group_->setPlanningTime(MAX_PLAN_TIME);
     move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
@@ -484,7 +485,7 @@ private:
     // Defines exclusion region in x
     objects.push_back(make_safety_box(
       "safety_x_positive",
-      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      -XY_EXTENT, -XY_PLANE_OFFSET + SAFETY_MARGIN,
       -XY_EXTENT, XY_EXTENT,
       Z_MIN, Z_MAX));
 
@@ -492,7 +493,7 @@ private:
     objects.push_back(make_safety_box(
       "safety_y_positive",
       -XY_EXTENT, XY_EXTENT,
-      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      -XY_EXTENT, -XY_PLANE_OFFSET + SAFETY_MARGIN,
       Z_MIN, Z_MAX));
 
     // Defines exclusion region in z, with an opening for the base
@@ -539,13 +540,41 @@ private:
     move_group_->setStartStateToCurrentState();
     move_group_->clearPoseTargets();
 
-    if (!move_group_->setPoseTarget(target)) {
-      error = "MoveIt rejected the pose target";
+    // Solves IK seeded from the current joint state, so the arm keeps its
+    // current configuration instead of flipping its elbow or winding its wrist
+    // (a pose target lets MoveIt pick any IK solution, causing sweeping moves)
+    const auto current_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!current_state) {
+      error = "Current robot state unavailable";
       return false;
     }
+    move_group_->setJointValueTarget(*current_state);
 
+    // Retries, as a randomised planner can return a path that fails MoveIt's
+    // final collision check while another attempt succeeds
     MoveGroup::Plan plan;
-    const bool planned = static_cast<bool>(move_group_->plan(plan));
+    const auto plan_with_retries = [this, &plan]() {
+        for (int attempt = 0; attempt < MAX_PLAN_RETRIES; ++attempt) {
+          if (static_cast<bool>(move_group_->plan(plan))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+    // First choice: the IK solution nearest the current configuration
+    bool planned = move_group_->setJointValueTarget(target) && plan_with_retries();
+
+    if (!planned) {
+      // The nearest IK solution is not collision checked, so it can be invalid
+      // (e.g. upper arm inside the floor safety box). Falls back to a pose
+      // target, which lets MoveIt choose any collision-free configuration
+      RCLCPP_WARN(
+        get_logger(),
+        "Nearest IK configuration unusable; planning to any valid configuration");
+      move_group_->setPoseTarget(target);
+      planned = plan_with_retries();
+    }
 
     if (!planned) {
       error = "MoveIt failed to plan to the pose";

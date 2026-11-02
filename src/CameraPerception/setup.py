@@ -27,6 +27,9 @@ setup(
             'video_source = fastener_detector.video_source_node:main',
             'detector = fastener_detector.detector_node:main',
             'gui = fastener_detector.gui_node:main',
+            'localiser = fastener_detector.localiser_node:main',
+            'tray_localiser = fastener_detector.tray_localiser_node:main',
+            'locate_tray = fastener_detector.tray_localiser_node:image_main',
         ],
     },
 )

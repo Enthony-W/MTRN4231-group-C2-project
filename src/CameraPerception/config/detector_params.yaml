@@ -13,6 +13,34 @@ video_source:
     max_width: 960    # wider frames (e.g. 1080p video files) are scaled down
     frame_id: camera
 
+tray_localiser:
+  ros__parameters:
+    # Overhead camera, /locate_tray service: takes a fresh picture, warps it
+    # top-down and returns the tray centre and yaw in the UR 'base' frame.
+    # reference_xy: centres of the reference markers in 'base', from the lab's
+    # ground-truth table marker positions (Table 2, mm converted to m)
+    reference_ids: [7, 8, 9, 10]
+    reference_xy: [-0.990,  0.060,     # id 7
+                   -0.230,  0.060,     # id 8
+                   -0.990, -0.520,     # id 9
+                   -0.230, -0.520]     # id 10
+    tray_ids: [0, 1, 2, 3]
+    tray_x_axis_pairs: [2, 0, 3, 1]   # tray x axis: mean of 2 -> 0 and 3 -> 1
+    table_z: 0.0             # GHOST: table surface height in 'base' (m)
+    aruco_dictionary: DICT_4X4_50
+    base_frame: base
+    image_topic: /overhead_camera/image_raw
+    frame_timeout: 3.0       # s to wait for a fresh picture
+    debug_image: ""          # e.g. /tmp/tray_topdown.png to save each result
+
+fastener_localiser:
+  ros__parameters:
+    marker_length_m: 0.0     # printed black-square side in metres (e.g. 0.05).
+                             # Must be set, or no poses are published
+    marker_id: -1            # reference marker id; -1 = first one seen
+    frame_id: tray           # poses are relative to the marker's centre
+    labels: [hex_screw, hex_bolt, washer]
+
 fastener_detector:
   ros__parameters:
     backend: classical       # classical | yolo

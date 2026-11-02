@@ -9,10 +9,10 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
+#include "custom_interfaces/srv/locate_tray.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
-#include "tf2_ros/buffer.h"
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "tf2_ros/static_transform_broadcaster.h"
-#include "tf2_ros/transform_listener.h"
 #include "vision_msgs/msg/detection3_d_array.hpp"
 
 /**
@@ -20,8 +20,9 @@
  *
  * Two cameras:
  *  1. The arm starts at home_pose, clear of the overhead camera's view.
- *  2. The overhead camera finds the tray's 4 corner ArUco markers and publishes
- *     the tray's position as a TF transform (base_frame -> tray_frame).
+ *  2. The /locate_tray service takes a picture with the overhead camera, warps
+ *     it top-down and returns the tray centre and yaw. The node publishes it
+ *     as the tray frame (base_frame -> tray_frame, origin at the tray centre).
  *  3. The observation pose is computed from that: above the tray centre at
  *     observe_height, tool down, turned to match the tray's yaw.
  *  4. The arm moves there and the wrist camera detects the fasteners up close
@@ -29,8 +30,8 @@
  *  5. Pick one, return to the observation pose and re-detect to verify, then
  *     place it in the bin for its type. Repeat until the tray is empty.
  *
- * With use_sim, the node fakes both camera inputs (the tray transform and the
- * detections) so the whole loop can be tested in RViz without cameras.
+ * With use_sim, the node fakes both camera inputs (the /locate_tray service and
+ * the detections) so the whole loop can be tested in RViz without cameras.
  */
 class TaskManager : public rclcpp::Node
 {
@@ -38,9 +39,10 @@ public:
   /**
    * @brief Creates the "task_manager" node in the IDLE state.
    *
-   * Declares the parameters, sets up the "manipulate" action client, the TF
-   * listener and the detections subscription, starts the simulated cameras if
-   * use_sim is set, then starts a 1 s timer that drives the state machine.
+   * Declares the parameters, sets up the "manipulate" action client, the
+   * /locate_tray client and the detections subscription, starts the simulated
+   * cameras if use_sim is set, then starts a 1 s timer that drives the state
+   * machine.
    */
   TaskManager();
 
@@ -109,10 +111,15 @@ private:
   State handleIdle();
 
   /**
-   * @brief LOCATING_TRAY: waits for the overhead camera's tray transform and
-   *        computes the observation pose from it.
-   * @return LOCATING_TRAY while waiting, MOVING_TO_TRAY once the tray is
-   *         found, or ERROR after locate_timeout seconds.
+   * @brief LOCATING_TRAY: asks the overhead camera where the tray is, via the
+   *        /locate_tray service, without blocking.
+   *
+   * The first tick sends the request (once the service is up); later ticks
+   * check for the response. A failed attempt (e.g. a marker hidden) is
+   * retried with a new picture. On success the tray pose becomes the tray
+   * frame and the observation pose is computed from it.
+   * @return LOCATING_TRAY while waiting or retrying, MOVING_TO_TRAY once the
+   *         tray is found, or ERROR after locate_timeout seconds.
    */
   State handleLocatingTray();
 
@@ -208,9 +215,11 @@ private:
   std::optional<geometry_msgs::msg::PoseStamped> trayPoseInBase(double x, double y, double z) const;
 
   /**
-   * @brief Transforms @p pose to base_frame using the latest available
-   *        transform (the tray does not move during the task).
-   * @return The pose, or nothing (and logs why) if the transform is unavailable.
+   * @brief Transforms @p pose from the tray frame (or base_frame) to base_frame,
+   *        using the tray pose found in LOCATING_TRAY (the tray does not move
+   *        during the task).
+   * @return The pose, or nothing (and logs why) if it is in another frame or
+   *         the tray has not been located yet.
    */
   std::optional<geometry_msgs::msg::PoseStamped> toBaseFrame(
     geometry_msgs::msg::PoseStamped pose) const;
@@ -236,8 +245,9 @@ private:
   bool timedOut(const std::string & timeout_param) const;
 
   /**
-   * @brief RViz only: publishes the simulated tray transform, fills the
-   *        simulated tray and starts publishing simulated detections.
+   * @brief RViz only: serves /locate_tray with sim_tray_pose (the overhead
+   *        camera), fills the simulated tray and starts publishing simulated
+   *        detections (the wrist camera).
    */
   void startSimulation();
 
@@ -275,9 +285,16 @@ private:
   /// Failed picks in a row, reset once a pick works.
   int failed_picks_;
 
-  /// Tray transform from the overhead camera, and its listener.
-  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
-  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  using LocateTray = custom_interfaces::srv::LocateTray;
+  /// Client for the overhead camera's /locate_tray service, and the pending
+  /// response while a request is in flight.
+  rclcpp::Client<LocateTray>::SharedPtr locate_client_;
+  rclcpp::Client<LocateTray>::SharedFuture tray_future_;
+  /// Tray pose from the overhead camera as base_frame -> tray_frame. Used to
+  /// transform tray-frame poses, and published as a static TF for RViz.
+  geometry_msgs::msg::TransformStamped tray_tf_;
+  bool tray_located_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> tray_tf_broadcaster_;
   /// Wrist camera detections, and the latest message received.
   rclcpp::Subscription<Detections>::SharedPtr detections_sub_;
   Detections::SharedPtr latest_detections_;
@@ -292,9 +309,9 @@ private:
 
   rclcpp::TimerBase::SharedPtr timer_;
 
-  /// RViz only: fakes the overhead camera (tray transform) and wrist camera.
+  /// RViz only: fakes the overhead camera (/locate_tray) and wrist camera.
   bool use_sim_;
-  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> sim_tf_broadcaster_;
+  rclcpp::Service<LocateTray>::SharedPtr sim_locate_server_;
   rclcpp::Publisher<Detections>::SharedPtr sim_detections_pub_;
   rclcpp::TimerBase::SharedPtr sim_timer_;
   std::vector<SimFastener> sim_fasteners_;

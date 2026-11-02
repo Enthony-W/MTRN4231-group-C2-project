@@ -22,20 +22,20 @@ geometry_msgs::msg::Quaternion toolDown()
 
 TaskManager::TaskManager()
 : Node("task_manager"), ur5e_state_(State::IDLE), state_entered_(now()), arrived_at_(now()),
-  count_before_pick_(0), failed_picks_(0), sim_pick_count_(0)
+  count_before_pick_(0), failed_picks_(0), tray_located_(false), sim_pick_count_(0)
 {
   // Action client for the actuation node: sends Manipulate goals (move, pick,
   // place) to the "manipulate" action server and receives their results.
   actuation_client_ = rclcpp_action::create_client<Manipulate>(this, "manipulate");
 
-  base_frame_ = declare_parameter("base_frame", std::string("base_link"));
+  base_frame_ = declare_parameter("base_frame", std::string("base"));
   tray_frame_ = declare_parameter("tray_frame", std::string("tray"));
 
   // Fixed poses [x, y, z, qx, qy, qz, qw]: home, and one bin per fastener type
-  declare_parameter("home_frame", std::string("base_link"));
+  declare_parameter("home_frame", std::string("base"));
   declare_parameter("home_pose", std::vector<double>{});
   for (const std::string type : FASTENER_TYPES) {
-    declare_parameter("place_" + type + "_frame", std::string("base_link"));
+    declare_parameter("place_" + type + "_frame", std::string("base"));
     declare_parameter("place_" + type + "_pose", std::vector<double>{});
   }
 
@@ -54,11 +54,11 @@ TaskManager::TaskManager()
   declare_parameter("locate_timeout", 10.0);
   declare_parameter("detect_timeout", 5.0);
 
-  // Tray transform from the overhead camera. The listener fills the buffer from
-  // its own background thread (standard for TF); the state machine itself
-  // still runs on one thread and only reads the buffer
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+  // Overhead camera: takes a picture and returns the tray centre on request.
+  // The result is published as the tray frame so RViz and other nodes see it
+  locate_client_ = create_client<LocateTray>(
+    declare_parameter("locate_tray_service", std::string("/locate_tray")));
+  tray_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
 
   // Wrist camera detections; only the latest message is kept
   const auto topic = declare_parameter(
@@ -141,17 +141,44 @@ TaskManager::State TaskManager::handleIdle()
 
 TaskManager::State TaskManager::handleLocatingTray()
 {
-  // The overhead camera publishes base_frame -> tray_frame once it sees the
-  // tray's corner markers
-  if (!tf_buffer_->canTransform(base_frame_, tray_frame_, tf2::TimePointZero)) {
-    if (timedOut("locate_timeout")) {
-      RCLCPP_ERROR(
-        get_logger(), "Tray not found: no %s -> %s transform from the overhead camera",
-        base_frame_.c_str(), tray_frame_.c_str());
-      return State::ERROR;
+  if (timedOut("locate_timeout")) {
+    locate_client_->prune_pending_requests();
+    tray_future_ = {};
+    RCLCPP_ERROR(get_logger(), "Tray not found by the overhead camera (/locate_tray)");
+    return State::ERROR;
+  }
+
+  // Ask for a picture once the service is up, then wait for the answer
+  if (!tray_future_.valid()) {
+    if (locate_client_->service_is_ready()) {
+      tray_future_ = locate_client_->async_send_request(
+        std::make_shared<LocateTray::Request>()).share();
     }
     return State::LOCATING_TRAY;
   }
+  if (tray_future_.wait_for(0s) != std::future_status::ready) {
+    return State::LOCATING_TRAY;
+  }
+  const auto response = tray_future_.get();
+  tray_future_ = {};
+  if (!response->success) {
+    // e.g. a marker hidden or a blurred frame: try again with a new picture
+    RCLCPP_WARN(get_logger(), "Tray not located, retrying: %s", response->message.c_str());
+    return State::LOCATING_TRAY;
+  }
+
+  // The tray pose becomes the tray frame: base_frame -> tray_frame
+  const auto & tray = response->tray_pose;
+  tray_tf_.header.stamp = now();
+  tray_tf_.header.frame_id = tray.header.frame_id;
+  tray_tf_.child_frame_id = tray_frame_;
+  tray_tf_.transform.translation.x = tray.pose.position.x;
+  tray_tf_.transform.translation.y = tray.pose.position.y;
+  tray_tf_.transform.translation.z = tray.pose.position.z;
+  tray_tf_.transform.rotation = tray.pose.orientation;
+  tray_located_ = true;
+  tray_tf_broadcaster_->sendTransform(tray_tf_);
+  RCLCPP_INFO(get_logger(), "Tray located: %s", response->message.c_str());
 
   const auto centre = get_parameter("tray_centre").as_double_array();
   if (centre.size() != 2) {
@@ -379,17 +406,20 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::trayPoseInBase(
 std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
   geometry_msgs::msg::PoseStamped pose) const
 {
-  // A zero stamp asks TF for the latest transform: the tray does not move
-  // during the task, so it does not matter when the image was taken
-  pose.header.stamp = builtin_interfaces::msg::Time();
-  try {
-    return tf_buffer_->transform(pose, base_frame_);
-  } catch (const tf2::TransformException & e) {
+  if (pose.header.frame_id == base_frame_) {
+    return pose;
+  }
+  if (pose.header.frame_id != tray_frame_ || !tray_located_) {
     RCLCPP_ERROR(
-      get_logger(), "Cannot transform %s to %s: %s",
-      pose.header.frame_id.c_str(), base_frame_.c_str(), e.what());
+      get_logger(), "Cannot transform %s to %s%s", pose.header.frame_id.c_str(),
+      base_frame_.c_str(), tray_located_ ? "" : ": tray not located yet");
     return std::nullopt;
   }
+  // The tray does not move during the task, so the pose found in
+  // LOCATING_TRAY applies no matter when the image was taken
+  geometry_msgs::msg::PoseStamped in_base;
+  tf2::doTransform(pose, in_base, tray_tf_);
+  return in_base;
 }
 
 bool TaskManager::chooseTarget(const Detections & detections)
@@ -436,26 +466,30 @@ bool TaskManager::timedOut(const std::string & timeout_param) const
 
 void TaskManager::startSimulation()
 {
-  // Overhead camera: where the tray is, as [x, y, z, qx, qy, qz, qw] of the
-  // tray frame in base_frame
+  // Overhead camera: answers /locate_tray with sim_tray_pose, given as
+  // [x, y, z, qx, qy, qz, qw] of the tray centre in base_frame
   const auto tray = declare_parameter("sim_tray_pose", std::vector<double>{});
   if (tray.size() != 7) {
     RCLCPP_ERROR(get_logger(), "Set sim_tray_pose to [x, y, z, qx, qy, qz, qw]");
     return;
   }
-  geometry_msgs::msg::TransformStamped tf;
-  tf.header.stamp = now();
-  tf.header.frame_id = base_frame_;
-  tf.child_frame_id = tray_frame_;
-  tf.transform.translation.x = tray[0];
-  tf.transform.translation.y = tray[1];
-  tf.transform.translation.z = tray[2];
-  tf.transform.rotation.x = tray[3];
-  tf.transform.rotation.y = tray[4];
-  tf.transform.rotation.z = tray[5];
-  tf.transform.rotation.w = tray[6];
-  sim_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
-  sim_tf_broadcaster_->sendTransform(tf);
+  sim_locate_server_ = create_service<LocateTray>(
+    get_parameter("locate_tray_service").as_string(),
+    [this, tray](
+      const std::shared_ptr<LocateTray::Request>, std::shared_ptr<LocateTray::Response> response)
+    {
+      response->success = true;
+      response->message = "[sim] tray at sim_tray_pose";
+      response->tray_pose.header.stamp = now();
+      response->tray_pose.header.frame_id = base_frame_;
+      response->tray_pose.pose.position.x = tray[0];
+      response->tray_pose.pose.position.y = tray[1];
+      response->tray_pose.pose.position.z = tray[2];
+      response->tray_pose.pose.orientation.x = tray[3];
+      response->tray_pose.pose.orientation.y = tray[4];
+      response->tray_pose.pose.orientation.z = tray[5];
+      response->tray_pose.pose.orientation.w = tray[6];
+    });
 
   // Wrist camera: fasteners in a row through the tray centre, 4 cm apart,
   // cycling through the types

@@ -1,0 +1,7 @@
+# Takes a fresh picture with the overhead camera and locates the tray from its
+# 4 corner ArUco markers, using the table's reference markers as a ruler
+---
+bool success
+string message                          # Result, or why the tray was not found
+geometry_msgs/PoseStamped tray_pose     # Tray centre on the table in the base frame;
+                                        # orientation is the tray's yaw (x along the tray)

@@ -6,6 +6,9 @@ Default: the all-in-one GUI (reads the camera / video itself - fastest).
 Headless, as separate ROS nodes (no GUI):
   ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=camera:0
   ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=/home/me/parts.mp4
+
+Both modes also start fastener_localiser, which turns detections into poses
+in metres (needs an ArUco marker on the tray, see localiser_node.py).
 """
 import os
 
@@ -55,4 +58,9 @@ def generate_launch_description():
                          {'backend': LaunchConfiguration('backend'),
                           'yolo_model': LaunchConfiguration('yolo_model')}],
              remappings=[('image', '/camera/image_raw')]),
+
+        # ---- pixel detections -> poses on the tray (both modes) ----
+        Node(package='fastener_detector', executable='localiser',
+             name='fastener_localiser', output='screen',
+             parameters=[params]),
     ])
