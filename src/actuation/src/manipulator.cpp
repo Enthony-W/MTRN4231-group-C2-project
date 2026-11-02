@@ -23,21 +23,21 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 
 // Defines path planning parameters
-constexpr double MAX_PLAN_TIME{1.0};
-constexpr int MAX_PLAN_ATTEMPT{2};
+constexpr double MAX_PLAN_TIME{2.0};
+constexpr int MAX_PLAN_ATTEMPT{5};
 constexpr double POSN_TOL{0.001};
-constexpr double ORIENT_TOL{0.02};
-constexpr double JOINT_TOL{0.01};
+constexpr double ORIENT_TOL{0.04};
+constexpr double JOINT_TOL{0.03};
 constexpr double VEL_FACTOR{0.1};
 constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
 
 // Defines approximate workspace properties for safety plane exclusion zones
-constexpr double XY_EXTENT{1.5};
+constexpr double XY_EXTENT{1.0};
 constexpr double XY_PLANE_OFFSET{0.3};
-constexpr double Z_MIN{-1.0};
-constexpr double Z_MAX{1.5};
-constexpr double SAFETY_MARGIN{0.01};
+constexpr double Z_MIN{-0.75};
+constexpr double Z_MAX{1.25};
+constexpr double SAFETY_MARGIN{0.003};
 constexpr double BASE_OPENING{0.10};
 
 // Defines /set_magnet interaction parameters
