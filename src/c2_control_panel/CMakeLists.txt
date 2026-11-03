@@ -4,6 +4,7 @@ project(c2_control_panel)
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rviz_common REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -23,7 +24,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(${PROJECT_NAME} Qt5::Widgets)
 ament_target_dependencies(${PROJECT_NAME}
-  rclcpp rviz_common pluginlib std_msgs sensor_msgs vision_msgs rcl_interfaces custom_interfaces)
+  rclcpp rviz_common ament_index_cpp pluginlib std_msgs sensor_msgs vision_msgs rcl_interfaces custom_interfaces)
 
 pluginlib_export_plugin_description_file(rviz_common plugins.xml)
 

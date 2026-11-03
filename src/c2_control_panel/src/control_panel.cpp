@@ -6,6 +6,7 @@
 
 #include <set>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
 #include <QFont>
@@ -17,6 +18,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSlider>
@@ -24,7 +26,10 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "ament_index_cpp/get_package_share_directory.hpp"
 #include "pluginlib/class_list_macros.hpp"
+#include "rviz_common/display.hpp"
+#include "rviz_common/display_group.hpp"
 #include "rviz_common/display_context.hpp"
 #include "rviz_common/ros_integration/ros_node_abstraction_iface.hpp"
 
@@ -214,6 +219,18 @@ QWidget * ControlPanel::buildRunTab()
   connect(reset_counts, &QPushButton::clicked, this, [this]() {sendCommand("reset_counts");});
   row2->addWidget(reset_counts);
   v->addLayout(row2);
+
+  // TF: frames in the 3D view (RViz's TF display), and the frame tree in its own window
+  auto * row3 = new QHBoxLayout();
+  tf_check_ = new QCheckBox("Show TF frames");
+  tf_check_->setToolTip("Turns on RViz's TF display (axes + names of every frame)");
+  connect(tf_check_, &QCheckBox::toggled, this, [this](bool on) {setTfDisplay(on);});
+  row3->addWidget(tf_check_);
+  row3->addStretch(1);
+  auto * tf_tree = button("TF tree window", "Opens rqt_tf_tree: which frame is attached to which");
+  connect(tf_tree, &QPushButton::clicked, this, &ControlPanel::openTfTree);
+  row3->addWidget(tf_tree);
+  v->addLayout(row3);
   pieces_age_ = new QLabel("camera 1: no pieces message yet");
   pieces_age_->setStyleSheet("color:#666;");
   v->addWidget(pieces_age_);
@@ -406,6 +423,45 @@ QWidget * ControlPanel::buildLogTab()
   mono.setPointSize(8);
   log_->setFont(mono);
   return log_;
+}
+
+// RViz's TF display (the first one in the Displays list), or nullptr
+rviz_common::Display * ControlPanel::tfDisplay() const
+{
+  auto * context = getDisplayContext();
+  if (!context || !context->getRootDisplayGroup()) {return nullptr;}
+  auto * root = context->getRootDisplayGroup();
+  for (int i = 0; i < root->numDisplays(); ++i) {
+    auto * d = root->getDisplayAt(i);
+    if (d && d->getClassId() == "rviz_default_plugins/TF") {return d;}
+  }
+  return nullptr;
+}
+
+void ControlPanel::setTfDisplay(bool on)
+{
+  auto * d = tfDisplay();
+  if (!d) {
+    QMessageBox::information(this, "Show TF frames",
+      "There is no TF display in this RViz config. Add one with Add > TF.");
+    return;
+  }
+  d->setEnabled(on);
+}
+
+void ControlPanel::openTfTree()
+{
+  try {
+    ament_index_cpp::get_package_share_directory("rqt_tf_tree");
+  } catch (const std::exception &) {
+    QMessageBox::information(this, "TF tree",
+      "rqt_tf_tree is not installed (sudo apt install ros-humble-rqt-tf-tree).\n"
+      "Instead, in a terminal: ros2 run tf2_tools view_frames  (writes frames.pdf)");
+    return;
+  }
+  if (!QProcess::startDetached("ros2", {"run", "rqt_tf_tree", "rqt_tf_tree", "--force-discover"})) {
+    QMessageBox::warning(this, "TF tree", "Could not start ros2 run rqt_tf_tree rqt_tf_tree");
+  }
 }
 
 void ControlPanel::onInitialize()
@@ -632,6 +688,13 @@ void ControlPanel::refresh()
   state_label_->setText(QString::fromStdString(state));
   state_label_->setStyleSheet("padding:6px; border-radius:4px; background:" + bg + ";");
   status_label_->setText(QString::fromStdString(status));
+
+  if (auto * d = tfDisplay()) {
+    if (tf_check_->isChecked() != d->isEnabled()) {
+      const QSignalBlocker block(tf_check_);
+      tf_check_->setChecked(d->isEnabled());
+    }
+  }
 
   const bool idle = taskIdle();
   start_btn_->setEnabled(idle);

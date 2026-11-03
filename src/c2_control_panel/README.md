@@ -16,6 +16,7 @@ ros2 launch c2_control_panel control_gui.launch.py                # RViz + this 
 | Start / Stop / ABORT / Reset | `/task_manager/command`: sort the tray / finish the fastener in hand then wait / cancel the arm's move now / clear ERROR or DONE |
 | Fasteners | screws, bolts, washers **on the tray** (camera 1, `/fastener_detector/pieces`) and **sorted** (`/task_manager/sorted`) |
 | Magnet | `/gripper/state` |
+| Show TF frames / TF tree window | tick box turns RViz's TF display on/off (axes + names of every frame); the button opens `rqt_tf_tree` in its own window |
 | Cameras tab | camera 1 = `/fastener_detector/annotated_image/compressed` (detector GUI), overhead = `/overhead_camera/image_raw`; topics editable (ending in `/compressed` = JPEG) |
 | Test parts tab | magnet set / on / off (`/set_magnet`), locate tray + rack, home, above tray, go to any bin's approach pose (0-8), sort one fastener. Only when the task is READY, DONE or ERROR |
 | Bins tab | which bin each type goes to (publishes `/cell/set_bin_labels`; a type already in the chosen bin swaps). Start-up values: `bin_labels` in `visualisation/config/cell_layout.yaml` |

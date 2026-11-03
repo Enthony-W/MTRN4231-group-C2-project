@@ -7,6 +7,7 @@
 //             sorted so far (/task_manager/sorted), per type
 //  - Cameras: camera 1 (Tony's GUI, annotated JPEG) and the overhead camera
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
+//  - TF:      tick box for RViz's TF display, button for rqt_tf_tree
 //  - Log:     /rosout lines from the C2 nodes
 //
 // ROS callbacks only store data (under a mutex); a Qt timer updates the widgets.
@@ -41,6 +42,9 @@ class QTimer;
 class QWidget;
 class QLineEdit;
 class QComboBox;
+class QCheckBox;
+
+namespace rviz_common {class Display;}
 
 namespace c2_control_panel
 {
@@ -61,6 +65,7 @@ private Q_SLOTS:
   void sendCommand(const QString & cmd);
   void setMagnet(double pct);
   void resubscribeCameras();
+  void openTfTree();
   void applyBins();
 
 private:
@@ -72,6 +77,8 @@ private:
   void subscribe();
   void addLog(const std::string & line);
   bool taskIdle() const;
+  rviz_common::Display * tfDisplay() const;
+  void setTfDisplay(bool on);
 
   rclcpp::Node::SharedPtr node_;
   rclcpp::Client<custom_interfaces::srv::TaskCommand>::SharedPtr cmd_client_;
@@ -138,6 +145,7 @@ private:
   QPushButton * start_btn_ = nullptr;
   QPushButton * stop_btn_ = nullptr;
   QTimer * timer_ = nullptr;
+  QCheckBox * tf_check_ = nullptr;
 };
 
 }  // namespace c2_control_panel
