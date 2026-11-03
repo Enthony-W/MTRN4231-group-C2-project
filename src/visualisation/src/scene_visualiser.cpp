@@ -80,6 +80,10 @@ public:
     // 90 deg: with the attachment's 90 deg turn (URDF) this is the roll that
     // fits every slot (collision-checked against the rack mesh)
     place_roll_ = declare_parameter("place_roll", 1.5707963);
+    // How far short of the slot target (12 mm inside the slot) the magnet
+    // stops, in m. 0 = full depth (~2 mm clearance at place_roll 90 deg);
+    // 0.012-0.016 = at the slot mouth, 5-8 mm clearance (parts slide in)
+    place_pullback_ = declare_parameter("place_pullback", 0.0);
     top_from_above_ = declare_parameter("top_row_from_above", false);
     drop_z_ = declare_parameter("top_bin_drop_z", 0.40);
     drop_y_ = declare_parameter("top_bin_drop_y", 0.055);   // bin centre, rack frame
@@ -256,6 +260,7 @@ private:
   // Storage bin rack placement (bin_rack frame in base), bin labels and TF
   bin_rack::RackPlacement rack_;
   double drop_z_{0.40};
+  double place_pullback_{0.0};
   double place_roll_{1.5707963};
   bool top_from_above_{false};
   double drop_y_{0.055};
@@ -393,6 +398,13 @@ private:
       p.transform.rotation.y = qi.y();
       p.transform.rotation.z = qi.z();
       p.transform.rotation.w = qi.w();
+      if (place_pullback_ != 0.0) {
+        // stop short of the slot target, back along the insertion axis (z)
+        const tf2::Vector3 back = tf2::quatRotate(qi, tf2::Vector3(0.0, 0.0, -place_pullback_));
+        p.transform.translation.x += back.x();
+        p.transform.translation.y += back.y();
+        p.transform.translation.z += back.z();
+      }
       if (top_from_above_ && i < 3) {
         p.transform.translation.x = bin_rack::kOpening[i][0];
         p.transform.translation.y = drop_y_;

@@ -1,6 +1,7 @@
 #!/bin/bash
-# MTRN4231 C2 - fault / error-path tests (fake UR5e, no hardware). ~25 min.
+# MTRN4231 C2 - fault / error-path tests (fake UR5e, no hardware). ~70 min.
 #   bash tests/run_error_tests.sh   (from the repo root)
+#   ONLY="rack found" bash tests/run_error_tests.sh   (just the matching cases)
 # A: real firmware + real gripper_bridge on a fake serial port
 # B: whole system (overhead photo -> tray + rack, Tony-format pieces -> picks)
 #    with one fault per case; each case must end the way it says.
@@ -16,11 +17,14 @@ PASS=0; FAIL=0
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
 bad() { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
 
+# ONLY="regex" runs just the system cases whose name matches (and skips part A)
+if [ -z "$ONLY" ]; then
 echo "=== A. Gripper: real firmware (compiled for Linux) + real bridge over a fake serial port ==="
 # the real firmware, compiled for Linux against a stub Arduino API
 g++ -std=c++17 -O1 -w -I$T/arduino_emu -I$WS/firmware/gripper_driver -o $R/fake_arduino $T/arduino_emu/main.cpp
 python3 $T/gripper_hw_test.py $R/fake_arduino 2>/dev/null | tee $R/gripper.txt
 PASS=$((PASS + $(grep -c "^PASS" $R/gripper.txt))); FAIL=$((FAIL + $(grep -c "^FAIL" $R/gripper.txt)))
+fi
 
 echo; echo "=== B. System faults (fake UR5e + MoveIt + simulated magnet) ==="
 setsid ros2 launch actuation actuation.launch.py > $R/actuation.log 2>&1 &
@@ -31,6 +35,7 @@ grep -q "Manipulator ready" $R/actuation.log || { echo "manipulator did not star
 # case NAME "ENV=.. ENV=.." MAX_SECONDS EXPECT_END(DONE|ERROR) [regex that must appear]
 case_run() {
   local name=$1 envs=$2 max=$3 want=$4 must=$5 tag=$(echo "$1" | tr -c 'a-zA-Z0-9' _)
+  if [ -n "$ONLY" ] && ! echo "$name" | grep -qE "$ONLY"; then return; fi
   setsid ros2 launch visualisation visualisation.launch.py > $R/$tag.vis.log 2>&1 & local V=$!
   setsid env $envs python3 $T/fake_cams.py $WS/src/CameraPerception/test > $R/$tag.cams.log 2>&1 & local C=$!
   setsid ros2 run fastener_detector tray_localiser --ros-args --params-file $P > $R/$tag.tray.log 2>&1 & local L=$!
@@ -40,6 +45,10 @@ case_run() {
   for i in $(seq 1 $max); do grep -qE "\-> (DONE|ERROR)" $R/$tag.tm.log && break; sleep 1; done
   local dt=$(( $(date +%s) - t0 ))
   timeout 5 ros2 topic echo --once /joint_states 2>/dev/null | sed -n '/position:/,/velocity:/p' | tr -d '\n' > $R/$tag.joints.txt
+  # home the arm while this case's scene (rack where this case put it) still
+  # exists, as an operator would, so the next case starts from home
+  timeout 10 ros2 service call /task_manager/command custom_interfaces/srv/TaskCommand "{command: home}" > /dev/null 2>&1
+  for i in $(seq 1 90); do grep -qE "Test 'home' (done|failed)" $R/$tag.tm.log && break; sleep 1; done
   kill -INT -- -$M -$L -$C -$V 2>/dev/null; sleep 3; kill -KILL -- -$M -$L -$C -$V 2>/dev/null
   # cancel any arm move the killed task_manager left running, so the next case starts idle
   timeout 10 ros2 service call /manipulate/_action/cancel_goal action_msgs/srv/CancelGoal "{}" > /dev/null 2>&1

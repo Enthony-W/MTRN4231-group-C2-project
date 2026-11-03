@@ -27,16 +27,30 @@ around as needed.
 2. **Pick height and magnet strength** (Zack): tune `pick_z` (15 mm now) and
    `magnet_strength_<type>` so one part lifts at a time; record the values.
 3. **Slot insertion** (Anthony, Zack): only ~2 mm clearance in the slot at the
-   90° roll. Add a place-depth setting (stop 12-16 mm short, 5-8 mm clearance)
-   and check bins 0-8 slowly, hand on the E-stop.
+   90° roll; in the sim the last few mm of an insert still fail now and then
+   (retried via home). `place_pullback` in `cell_layout.yaml` (added 4 Nov,
+   default 0) stops short of the slot target: try 0.012 (5 mm clearance) on
+   the real rack and check bins 0-8 slowly, hand on the E-stop.
 4. **Retract after release** - done 4 Nov: a place whose retract fails now
    counts the part and backs out via home with the magnet off (it used to
    place again, and switch the magnet back on next to the released part).
    Still worth finding why the retract fails (~1 in 10 places in the sim).
+4b. **IK fallback** (Madhav, Anthony): when the nearest IK solution is in
+   collision, `move_to_pose` lets MoveIt plan to *any* valid configuration.
+   In the sim that happens ~50 times per error-test run and can leave the arm
+   in odd configurations (seen: shoulder at -268°), i.e. big sweeping moves
+   on the real robot. Tried 4 Nov: nearest collision-free solution from
+   `/compute_ik` + checking the straight line in before moving - helped the
+   moved-rack case but OMPL then rejected some of those goals, so it was
+   reverted. Next: joint-limit the planning group (e.g. shoulder/elbow to one
+   branch) in the MoveIt config instead, and watch the first runs closely.
 
 ## Week 10 (16-22 Nov): speed and the missing requirements
 
 5. **Cycle time** (Madhav, Anthony), in order of payoff:
+   - the arm runs at 10 % speed and acceleration (`VEL_FACTOR`, `ACCEL_FACTOR`
+     = 0.1 in `actuation/src/manipulator.cpp`): raise step by step on the robot
+     (0.3, 0.5 ...) with a hand on the E-stop; likely the biggest single gain
    - verify the pick sooner: check camera 1 as soon as the arm has lifted
      clear of the tray (a lower observe pose) rather than a full return
    - cache joint-space approach poses per bin and the observe pose (no IK + plan each cycle)

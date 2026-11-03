@@ -30,11 +30,13 @@ echo "=== 1. Perception unit tests (pytest) ==="
 (cd $WS/src/CameraPerception && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q test 2>&1 | tail -3)
 
 echo; echo "=== 2. Gripper bridge on its own (simulate mode) ==="
-ros2 run actuation gripper_bridge --ros-args -p simulate:=true > $R/bridge_only.log 2>&1 &
+# own process group: killing just `ros2 run` leaves the bridge running, and a
+# second /set_magnet server then answers the later steps' calls
+setsid ros2 run actuation gripper_bridge --ros-args -p simulate:=true > $R/bridge_only.log 2>&1 &
 GB=$!; sleep 3
-ros2 service call /set_magnet custom_interfaces/srv/SetMagnet "{strength_percent: 65.0}" | grep -o "success=[A-Za-z]*.*"
-ros2 service call /set_magnet custom_interfaces/srv/SetMagnet "{strength_percent: 150.0}" | grep -o "success=[A-Za-z]*.*"
-kill $GB; sleep 1
+timeout 15 ros2 service call /set_magnet custom_interfaces/srv/SetMagnet "{strength_percent: 65.0}" | grep -o "success=[A-Za-z]*.*"
+timeout 15 ros2 service call /set_magnet custom_interfaces/srv/SetMagnet "{strength_percent: 150.0}" | grep -o "success=[A-Za-z]*.*"
+kill -INT -- -$GB 2>/dev/null; sleep 2; kill -KILL -- -$GB 2>/dev/null
 
 echo; echo "=== 3. Starting fake UR5e + MoveIt + manipulator + gripper bridge (about 30 s) ==="
 setsid ros2 launch actuation actuation.launch.py > $R/actuation.log 2>&1 &

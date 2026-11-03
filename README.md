@@ -33,7 +33,7 @@ What is left before the final demo: `docs/FINISHING_PLAN.md`.
 - Measure: `PICK_Z` (magnet height above the table when picking),
   `rack_marker_xy` / `reference_xy` in `src/CameraPerception/config/detector_params.yaml`.
 - Bins: `bin_labels` in `src/visualisation/config/cell_layout.yaml` (or the panel's
-  **Bins** tab while running). How parts go in: `place_roll`, `top_row_from_above`
+  **Bins** tab while running). How parts go in: `place_roll`, `place_pullback`, `top_row_from_above`
   in the same file.
 
 ## Packages (`src/`)
