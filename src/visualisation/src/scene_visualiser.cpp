@@ -398,13 +398,13 @@ private:
     mesh_marker.type = visualization_msgs::msg::Marker::MESH_RESOURCE;
     mesh_marker.action = visualization_msgs::msg::Marker::ADD;
 
-    // Defines the mesh pose.
+    // Defines the mesh pose
     mesh_marker.pose.position.x = 0.0;
     mesh_marker.pose.position.y = 0.0;
     mesh_marker.pose.position.z = 0.0;
 
-    mesh_marker.pose.orientation.x = 1.0;
-    mesh_marker.pose.orientation.y = 0.0;
+    mesh_marker.pose.orientation.x = -std::sin(M_PI / 4);
+    mesh_marker.pose.orientation.y = -std::cos(M_PI / 4);
     mesh_marker.pose.orientation.z = 0.0;
     mesh_marker.pose.orientation.w = 0.0;
 
@@ -454,8 +454,8 @@ private:
     value_marker.action = visualization_msgs::msg::Marker::ADD;
 
     // Annotation position relative to tool0
-    value_marker.pose.position.x = -0.09;
-    value_marker.pose.position.y = 0.0;
+    value_marker.pose.position.x = 0.0;
+    value_marker.pose.position.y = -0.09;
     value_marker.pose.position.z = -0.02;
     value_marker.pose.orientation.w = 1.0;
 

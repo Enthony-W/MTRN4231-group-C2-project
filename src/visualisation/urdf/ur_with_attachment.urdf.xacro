@@ -172,7 +172,7 @@
   <joint name="tool_attachment_joint" type="fixed">
     <parent link="tool0"/>
     <child link="tool_attachment"/>
-    <origin xyz="0 0 0" rpy="3.141592653589793 0 0"/>
+    <origin xyz="0 0 0" rpy="3.141592653589793 0 1.57079632679"/>
   </joint>
 
   <!-- Wrist RGB camera (reads the bin ArUco tags). Optical frame - z = viewing
