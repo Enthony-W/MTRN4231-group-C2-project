@@ -38,6 +38,7 @@ class QPlainTextEdit;
 class QTimer;
 class QWidget;
 class QLineEdit;
+class QComboBox;
 
 namespace c2_control_panel
 {
@@ -58,12 +59,14 @@ private Q_SLOTS:
   void sendCommand(const QString & cmd);
   void setMagnet(double pct);
   void resubscribeCameras();
+  void applyBins();
 
 private:
   QWidget * buildRunTab();
   QWidget * buildCameraTab();
   QWidget * buildTestTab();
   QWidget * buildLogTab();
+  QWidget * buildBinsTab();
   void subscribe();
   void addLog(const std::string & line);
   bool taskIdle() const;
@@ -75,6 +78,14 @@ private:
   rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr pieces_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr magnet_sub_;
   rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr log_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bins_sub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
+  std::map<std::string, int> bin_of_;   // mutex_: type -> bin index (/cell/bin_labels)
+  bool bins_fresh_ = false;             // mutex_
+  bool bins_loaded_ = false;            // combo boxes show the bins in use
+  std::map<std::string, QComboBox *> bin_choice_;
+  std::map<std::string, QLabel *> bin_now_;
+  QComboBox * visit_bin_ = nullptr;
 
   /// One camera view: a topic ending in /compressed is read as JPEG/PNG,
   /// anything else as a raw sensor_msgs/Image.

@@ -28,10 +28,10 @@ def generate_launch_description():
 
     # Storage bin rack: the bin_<n>_place TF frames from scene_visualiser
     # (visualisation/config/cell_layout.yaml). Each frame is the magnet-face
-    # target for that bin (top row: above the open bin, tool down; lower rows:
-    # inside the front slot), z along the approach, so the pose in it is
-    # identity. These replace the base-frame poses above, and the bin
-    # labels (cell_layout.yaml, then the bins' ArUco tags) override them again.
+    # target inside that bin's front slot, z along the angled approach (the
+    # same for every bin and row), so the pose in it is identity. Which bin
+    # each type goes to: cell_layout.yaml bin_labels, or the control panel's
+    # Bins tab while running.
     in_bin = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     place_hex_screw_frame, place_hex_screw_pose = 'bin_0_place', in_bin
     place_hex_bolt_frame, place_hex_bolt_pose = 'bin_1_place', in_bin

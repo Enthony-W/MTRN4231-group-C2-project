@@ -4,6 +4,9 @@
 #include <chrono>
 #include <regex>
 
+#include <set>
+
+#include <QComboBox>
 #include <QDateTime>
 #include <QFont>
 #include <QFormLayout>
@@ -35,6 +38,15 @@ const char * const TYPE_NAMES[] = {"Screws (hex_screw)", "Bolts (hex_bolt)", "Wa
 // Nodes whose log lines are shown in the Log tab
 const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge",
   "tray_localiser", "scene_visualiser", "fastener_detector"};
+
+// index = row * 3 + col; row 0 = top; col 0 = the hex_screw end, which is on
+// the RIGHT when you stand at the robot facing the bins
+QString binName(int i)
+{
+  static const char * rows[] = {"top", "middle", "bottom"};
+  static const char * cols[] = {"right", "centre", "left"};
+  return QString("Bin %1 - %2 %3").arg(i).arg(rows[i / 3]).arg(cols[i % 3]);
+}
 
 QPushButton * button(const QString & text, const QString & tip, const QString & style = "")
 {
@@ -117,6 +129,7 @@ ControlPanel::ControlPanel(QWidget * parent)
   auto * tabs = new QTabWidget();
   tabs->addTab(buildCameraTab(), "Cameras");
   tabs->addTab(buildTestTab(), "Test parts");
+  tabs->addTab(buildBinsTab(), "Bins");
   tabs->addTab(buildLogTab(), "Log");
   layout->addWidget(tabs, 1);
   setMinimumWidth(430);
@@ -267,13 +280,15 @@ QWidget * ControlPanel::buildTestTab()
   connect(observe, &QPushButton::clicked, this, [this]() {sendCommand("observe");});
   l3->addWidget(home, 0, 0);
   l3->addWidget(observe, 0, 1);
-  const char * bin_names[] = {"Bin 0 (screws)", "Bin 1 (bolts)", "Bin 2 (washers)"};
-  for (int i = 0; i < 3; ++i) {
-    auto * b = button(bin_names[i], "Move above this bin's drop pose, magnet off");
-    connect(b, &QPushButton::clicked, this, [this, i]() {sendCommand(QString("bin:%1").arg(i));});
-    l3->addWidget(b, 1, i);
-    test_buttons_.push_back(b);
-  }
+  visit_bin_ = new QComboBox();
+  for (int i = 0; i < 9; ++i) {visit_bin_->addItem(binName(i));}
+  auto * visit = button("Go to bin approach", "Move to the pose just outside this bin's slot "
+      "(where the angled place starts), magnet off");
+  connect(visit, &QPushButton::clicked, this,
+    [this]() {sendCommand(QString("bin:%1").arg(visit_bin_->currentIndex()));});
+  l3->addWidget(visit_bin_, 1, 0);
+  l3->addWidget(visit, 1, 1);
+  test_buttons_.push_back(visit);
   v->addWidget(g3);
   test_buttons_.insert(test_buttons_.end(), {home, observe});
 
@@ -292,6 +307,68 @@ QWidget * ControlPanel::buildTestTab()
   scroll->setWidget(w);
   scroll->setWidgetResizable(true);
   return scroll;
+}
+
+QWidget * ControlPanel::buildBinsTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  auto * note = new QLabel(
+    "Which bin each type goes into. Bins are numbered 0-8, top row first; "
+    "left / right as seen standing at the robot facing the bins. "
+    "Apply takes effect from the next placement (a type already in the chosen "
+    "bin swaps into the old one). Start-up values: bin_labels in "
+    "visualisation/config/cell_layout.yaml.");
+  note->setWordWrap(true);
+  note->setStyleSheet("color:#555;");
+  v->addWidget(note);
+  auto * box = new QGroupBox("Bin for each type");
+  auto * g = new QGridLayout(box);
+  g->addWidget(new QLabel("<b>Type</b>"), 0, 0);
+  g->addWidget(new QLabel("<b>Goes to</b>"), 0, 1);
+  g->addWidget(new QLabel("<b>Now</b>"), 0, 2);
+  for (int i = 0; i < 3; ++i) {
+    g->addWidget(new QLabel(TYPE_NAMES[i]), i + 1, 0);
+    auto * c = new QComboBox();
+    for (int b = 0; b < 9; ++b) {c->addItem(binName(b));}
+    g->addWidget(c, i + 1, 1);
+    auto * now = new QLabel("-");
+    g->addWidget(now, i + 1, 2);
+    bin_choice_[TYPES[i]] = c;
+    bin_now_[TYPES[i]] = now;
+  }
+  v->addWidget(box);
+  auto * row = new QHBoxLayout();
+  auto * apply = button("Apply", "Send the new bins", "font-weight:bold;");
+  auto * revert = button("Show current", "Set the boxes back to the bins in use");
+  connect(apply, &QPushButton::clicked, this, &ControlPanel::applyBins);
+  connect(revert, &QPushButton::clicked, this, [this]() {bins_loaded_ = false;});
+  row->addWidget(apply);
+  row->addWidget(revert);
+  v->addLayout(row);
+  v->addStretch(1);
+  return w;
+}
+
+void ControlPanel::applyBins()
+{
+  std::string json = "{";
+  for (const char * t : TYPES) {
+    if (json.size() > 1) {json += ", ";}
+    json += "\"" + std::string(t) + "\": " + std::to_string(bin_choice_[t]->currentIndex());
+  }
+  json += "}";
+  std::set<int> used;
+  for (const char * t : TYPES) {used.insert(bin_choice_[t]->currentIndex());}
+  if (used.size() < 3) {
+    addLog("panel: bins NOT changed - two types are set to the same bin");
+    return;
+  }
+  std_msgs::msg::String m;
+  m.data = json;
+  set_bins_pub_->publish(m);
+  addLog("panel: bins -> " + json);
+  bins_loaded_ = false;     // show what scene_visualiser publishes back
 }
 
 QWidget * ControlPanel::buildLogTab()
@@ -344,6 +421,18 @@ void ControlPanel::subscribe()
       on_tray_ = n;
       have_pieces_ = true;
       pieces_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
+  set_bins_pub_ = node_->create_publisher<std_msgs::msg::String>("/cell/set_bin_labels", 10);
+  bins_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/cell/bin_labels", latched, [this](std_msgs::msg::String::SharedPtr m) {
+      static const std::regex entry("\"bin_(\\d+)\"\\s*:\\s*\"([^\"]*)\"");
+      std::map<std::string, int> where;
+      for (std::sregex_iterator it(m->data.begin(), m->data.end(), entry), end; it != end; ++it) {
+        if (!(*it)[2].str().empty()) {where[(*it)[2].str()] = std::stoi((*it)[1].str());}
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      bin_of_ = where;
+      bins_fresh_ = true;
     });
   magnet_sub_ = node_->create_subscription<std_msgs::msg::Float32>(
     "/gripper/state", 10, [this](std_msgs::msg::Float32::SharedPtr m) {
@@ -534,6 +623,25 @@ void ControlPanel::refresh()
     else if (line.contains(" WARN ")) {line = "<span style='color:#e65100'>" + line.toHtmlEscaped() + "</span>";}
     else {line = line.toHtmlEscaped();}
     log_->appendHtml(line);
+  }
+
+  {
+    std::map<std::string, int> where;
+    bool fresh_bins;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      where = bin_of_;
+      fresh_bins = bins_fresh_;
+      bins_fresh_ = false;
+    }
+    if (fresh_bins || !bins_loaded_) {
+      for (const char * t : TYPES) {
+        const auto it = where.find(t);
+        bin_now_[t]->setText(it == where.end() ? "no bin" : QString("bin %1").arg(it->second));
+        if (!bins_loaded_ && it != where.end()) {bin_choice_[t]->setCurrentIndex(it->second);}
+      }
+      if (!where.empty()) {bins_loaded_ = true;}
+    }
   }
 
   for (int i = 0; i < 2; ++i) {

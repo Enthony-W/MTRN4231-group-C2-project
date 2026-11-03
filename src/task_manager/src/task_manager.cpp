@@ -58,7 +58,7 @@ TaskManager::TaskManager()
     declare_parameter("magnet_strength_" + type, -1.0);
   }
   // Placing into a tagged bin uses the <bin><suffix> frame (scene_visualiser:
-  // bin_N_place = drop from above for the open top row, front slot below)
+  // bin_N_place = the angled approach through each bin's front slot)
   declare_parameter("bin_place_suffix", std::string("_place"));
   declare_parameter("max_goal_retries", 2);    // re-sends of a failed goal (e.g. planning)
 

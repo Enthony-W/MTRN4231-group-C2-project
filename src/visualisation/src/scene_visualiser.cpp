@@ -68,9 +68,14 @@ public:
     rack_.yaw = declare_parameter("rack_yaw", -1.5707963);
     base_frame_ = declare_parameter("base_frame", std::string("base"));
     publish_rack_pose_ = declare_parameter("publish_rack_pose", true);
-    // Top-row bins are open on top: parts are dropped in from above with the
-    // tool pointing down (magnet face this high above the rack's underside,
-    // 35 mm over the bin walls). Lower bins only through the front slot.
+    // Where parts are placed (bin_N_place frames). Default: every bin, on
+    // every row, through its front slot at the same angle (tool along the
+    // bin axis, 10 deg below horizontal; bin_rack_scene.hpp). place_roll
+    // turns the tool about that axis (rad) if the attachment hits the rack.
+    // top_row_from_above: true = drop into the open top-row bins from above
+    // instead (tool straight down, magnet face top_bin_drop_z high).
+    place_roll_ = declare_parameter("place_roll", 0.0);
+    top_from_above_ = declare_parameter("top_row_from_above", false);
     drop_z_ = declare_parameter("top_bin_drop_z", 0.40);
     drop_y_ = declare_parameter("top_bin_drop_y", 0.055);   // bin centre, rack frame
     labels_ = declare_parameter(
@@ -101,6 +106,13 @@ public:
     located_rack_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "/bin_rack_pose", rclcpp::QoS(1).transient_local(),
       std::bind(&SceneVisualiser::located_rack_callback, this, std::placeholders::_1));
+
+    // Operator: which bin each type goes to (control panel "Bins" tab).
+    // JSON {"hex_screw": 4, "washer": 0}: that type moves to that bin; a type
+    // already in that bin swaps into the bin the moved type left
+    set_labels_subscriber_ = create_subscription<std_msgs::msg::String>(
+      "/cell/set_bin_labels", 10,
+      std::bind(&SceneVisualiser::set_bin_labels_callback, this, std::placeholders::_1));
 
     tags_subscriber_ = create_subscription<std_msgs::msg::String>(
       "/cell/bin_tags", rclcpp::QoS(1).transient_local(),
@@ -133,6 +145,8 @@ private:
   // Storage bin rack placement (bin_rack frame in base), bin labels and TF
   bin_rack::RackPlacement rack_;
   double drop_z_{0.40};
+  double place_roll_{0.0};
+  bool top_from_above_{false};
   double drop_y_{0.055};
   std::string base_frame_;
   bool publish_rack_pose_{true};
@@ -143,6 +157,39 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr rack_pose_publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr labels_publisher_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tags_subscriber_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr set_labels_subscriber_;
+
+  void set_bin_labels_callback(const std_msgs::msg::String::SharedPtr msg)
+  {
+    static const std::regex entry("\"([A-Za-z_]+)\"\\s*:\\s*(\\d+)");
+    for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
+      it != end; ++it)
+    {
+      const std::string type = (*it)[1].str();
+      const int to = std::stoi((*it)[2].str());
+      if (to < 0 || to >= bin_rack::kNumBins) {
+        RCLCPP_WARN(get_logger(), "Bin %d does not exist (0-%d)", to, bin_rack::kNumBins - 1);
+        continue;
+      }
+      int from = -1;
+      for (int j = 0; j < bin_rack::kNumBins; ++j) {
+        if (labels_[j] == type) {from = j;}
+      }
+      if (from == to) {continue;}
+      const std::string displaced = labels_[to];
+      if (from >= 0) {
+        labels_[from] = displaced;          // swap (empty if the bin was free)
+        from_tag_[from] = false;
+      }
+      labels_[to] = type;
+      from_tag_[to] = false;
+      RCLCPP_INFO(
+        get_logger(), "Operator: %s -> bin_%d%s", type.c_str(), to,
+        displaced.empty() || from < 0 ? "" :
+        (" (" + displaced + " -> bin_" + std::to_string(from) + ")").c_str());
+    }
+    publish_labels();
+  }
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr located_rack_subscriber_;
 
   // bin_rack pose from the overhead camera -> rack placement
@@ -200,10 +247,10 @@ private:
 
   // bin_rack -> bin_i: insertion target of each bin through its front slot
   // (fixed, from the CAD), and bin_rack -> bin_i_place: where task_manager
-  // places a part (identity pose in it). Top row: magnet face above the open
-  // bin, tool straight down, turned so the tool's x axis matches base x
-  // (the same tool orientation as the tray picks, so the wrist does not wind
-  // up). Lower rows: the same as bin_i (front slot).
+  // places a part (identity pose in it; MOVE_PLACE comes in along its z).
+  // Default: bin_i turned by place_roll about the insertion axis, the same
+  // angled approach for every bin and row. With top_row_from_above the top
+  // row is instead entered from above, tool straight down.
   void publish_bin_frames()
   {
     std::vector<geometry_msgs::msg::TransformStamped> tfs;
@@ -225,7 +272,17 @@ private:
 
       geometry_msgs::msg::TransformStamped p = b;
       p.child_frame_id = bin_frame(i) + "_place";
-      if (i < 3) {
+      tf2::Quaternion qi(target.pose.orientation.x, target.pose.orientation.y,
+        target.pose.orientation.z, target.pose.orientation.w);
+      tf2::Quaternion roll;
+      roll.setRPY(0.0, 0.0, place_roll_);
+      qi = qi * roll;
+      qi.normalize();
+      p.transform.rotation.x = qi.x();
+      p.transform.rotation.y = qi.y();
+      p.transform.rotation.z = qi.z();
+      p.transform.rotation.w = qi.w();
+      if (top_from_above_ && i < 3) {
         p.transform.translation.x = bin_rack::kOpening[i][0];
         p.transform.translation.y = drop_y_;
         p.transform.translation.z = drop_z_;
