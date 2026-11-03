@@ -50,6 +50,7 @@ TaskManager::TaskManager()
   declare_parameter("pick_retract_dist", 0.05);
   declare_parameter("place_retract_dist", 0.05);
   declare_parameter("max_pick_attempts", 3);   // failed picks in a row before giving up
+  declare_parameter("magnet_strength", 100.0);  // % while picking, holding and placing
 
   // How long to wait for the cameras before giving up, in s
   declare_parameter("locate_timeout", 10.0);
@@ -132,7 +133,7 @@ TaskManager::State TaskManager::handleIdle()
   if (!home) {
     return State::ERROR;
   }
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home")) {
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", false)) {
     case GoalStatus::IN_PROGRESS: return State::IDLE;
     case GoalStatus::SUCCEEDED:   return State::LOCATING_TRAY;
     case GoalStatus::FAILED:      return State::ERROR;
@@ -201,7 +202,7 @@ TaskManager::State TaskManager::handleLocatingTray()
 
 TaskManager::State TaskManager::handleMovingToTray()
 {
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, observe_pose_, 0.0, "observe")) {
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, observe_pose_, 0.0, "observe", false)) {
     case GoalStatus::IN_PROGRESS:
       return State::MOVING_TO_TRAY;
     case GoalStatus::SUCCEEDED:
@@ -241,7 +242,7 @@ TaskManager::State TaskManager::handleDetecting()
 TaskManager::State TaskManager::handlePicking()
 {
   const double retract_dist = get_parameter("pick_retract_dist").as_double();
-  switch (runGoal(Manipulate::Goal::MOVE_PICK, target_.pose, retract_dist, "pick")) {
+  switch (runGoal(Manipulate::Goal::MOVE_PICK, target_.pose, retract_dist, "pick", true)) {
     case GoalStatus::IN_PROGRESS:
       return State::PICKING;
     case GoalStatus::SUCCEEDED:
@@ -259,10 +260,8 @@ TaskManager::State TaskManager::handlePicking()
 
 TaskManager::State TaskManager::handleReturning()
 {
-  // TODO: PURE_MOVE turns the magnet off before moving, which would drop the
-  // fastener on the real robot. Needs an actuation operation that moves
-  // without changing the magnet before testing on hardware.
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, observe_pose_, 0.0, "return")) {
+  // Magnet on: PURE_MOVE keeps it at magnet_strength, so the fastener is held
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, observe_pose_, 0.0, "return", true)) {
     case GoalStatus::IN_PROGRESS:
       return State::RETURNING;
     case GoalStatus::SUCCEEDED:
@@ -311,7 +310,7 @@ TaskManager::State TaskManager::handlePlacing()
     return State::ERROR;
   }
   const double retract_dist = get_parameter("place_retract_dist").as_double();
-  switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place")) {
+  switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place", true)) {
     case GoalStatus::IN_PROGRESS: return State::PLACING;
     case GoalStatus::SUCCEEDED:   return State::MOVING_TO_TRAY;
     case GoalStatus::FAILED:      return State::ERROR;
@@ -321,7 +320,7 @@ TaskManager::State TaskManager::handlePlacing()
 
 TaskManager::GoalStatus TaskManager::runGoal(
   uint8_t operation, const geometry_msgs::msg::PoseStamped & target,
-  double retract_dist, const std::string & what)
+  double retract_dist, const std::string & what, bool magnet_on)
 {
   if (result_future_.valid()) {
     if (result_future_.wait_for(0s) != std::future_status::ready) {
@@ -361,6 +360,8 @@ TaskManager::GoalStatus TaskManager::runGoal(
   Manipulate::Goal goal;
   goal.operation = operation;
   goal.retract_dist = retract_dist;
+  goal.strength_percent = magnet_on ?
+    static_cast<float>(get_parameter("magnet_strength").as_double()) : 0.0F;
   goal.target_pose = target;
   goal.target_pose.header.stamp = now();
   goal_future_ = actuation_client_->async_send_goal(goal);

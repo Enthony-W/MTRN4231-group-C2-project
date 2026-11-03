@@ -14,6 +14,8 @@ find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(moveit_msgs REQUIRED)
+find_package(geometric_shapes REQUIRED)
+find_package(shape_msgs REQUIRED)
 
 add_executable(manipulator
   src/manipulator.cpp
@@ -29,6 +31,8 @@ ament_target_dependencies(manipulator
   custom_interfaces
   moveit_ros_planning_interface
   moveit_msgs
+  geometric_shapes
+  shape_msgs
 )
 
 ament_target_dependencies(gripper_bridge
@@ -55,8 +59,8 @@ if(BUILD_TESTING)
 endif()
 
 install(
-  DIRECTORY launch
-  DESTINATION share/${PROJECT_NAME}
+  DIRECTORY launch/
+  DESTINATION share/${PROJECT_NAME}/launch
 )
 
 ament_package()

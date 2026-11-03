@@ -51,7 +51,8 @@ def launch_setup(context, *args, **kwargs):
         print("\nStarting UR5e with REAL hardware at " + robot_ip + "\n")
 
     # Defines package locations
-    description_package = "ur_description"
+    description_package = "visualisation"
+    description_file = "ur_with_attachment.urdf.xacro"
     moveit_config_package = "ur_moveit_config"
 
     description_share = get_package_share_directory(
@@ -69,8 +70,9 @@ def launch_setup(context, *args, **kwargs):
     ur_driver_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
-                get_package_share_directory("ur_robot_driver"),
+                get_package_share_directory("actuation"),
                 "launch",
+                "ur_driver",
                 "ur_control.launch.py",
             )
         ),
@@ -79,13 +81,11 @@ def launch_setup(context, *args, **kwargs):
             "robot_ip": robot_ip,
             "use_fake_hardware": use_fake_hardware,
             "initial_joint_controller": initial_joint_controller,
+            "description_package": description_package,
+            "description_file": description_file,
             "safety_limits": LaunchConfiguration("safety_limits"),
-            "safety_pos_margin": LaunchConfiguration(
-                "safety_pos_margin"
-            ),
-            "safety_k_position": LaunchConfiguration(
-                "safety_k_position"
-            ),
+            "safety_pos_margin": LaunchConfiguration("safety_pos_margin"),
+            "safety_k_position": LaunchConfiguration("safety_k_position"),
             "launch_rviz": "false",
             "launch_dashboard_client": launch_dashboard_client,
         }.items(),
@@ -98,21 +98,23 @@ def launch_setup(context, *args, **kwargs):
     moveit_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
-                moveit_config_share,
+                get_package_share_directory("actuation"),
                 "launch",
+                "ur_moveit",
                 "ur_moveit.launch.py",
             )
         ),
         launch_arguments={
             "ur_type": ur_type,
             "use_fake_hardware": use_fake_hardware,
+            "use_sim_time": use_fake_hardware,
+            "description_package": description_package,
+            "description_file": description_file,
+            "moveit_config_package": "ur_moveit_config",
+            "moveit_config_file": "ur.srdf.xacro",
             "safety_limits": LaunchConfiguration("safety_limits"),
-            "safety_pos_margin": LaunchConfiguration(
-                "safety_pos_margin"
-            ),
-            "safety_k_position": LaunchConfiguration(
-                "safety_k_position"
-            ),
+            "safety_pos_margin": LaunchConfiguration("safety_pos_margin"),
+            "safety_k_position": LaunchConfiguration("safety_k_position"),
             "prefix": prefix,
             "launch_servo": "false",
             "launch_rviz": "true",
@@ -159,7 +161,7 @@ def launch_setup(context, *args, **kwargs):
         os.path.join(
             description_share,
             "urdf",
-            "ur.urdf.xacro",
+            description_file,
         ),
         " ",
         "robot_ip:=",
@@ -215,7 +217,7 @@ def launch_setup(context, *args, **kwargs):
         ]),
         " ",
         os.path.join(
-            moveit_config_share,
+            get_package_share_directory("visualisation"),
             "srdf",
             "ur.srdf.xacro",
         ),

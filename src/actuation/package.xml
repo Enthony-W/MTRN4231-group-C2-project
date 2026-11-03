@@ -16,6 +16,8 @@
   <depend>geometry_msgs</depend>
   <depend>moveit_ros_planning_interface</depend>
   <depend>moveit_msgs</depend>
+  <depend>geometric_shapes</depend>
+  <depend>shape_msgs</depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
@@ -27,6 +29,8 @@
   <exec_depend>xacro</exec_depend>
   <exec_depend>ur_robot_driver</exec_depend>
   <exec_depend>ur_description</exec_depend>
+  <exec_depend>visualisation</exec_depend>
+  
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -5,6 +5,7 @@ uint8 MOVE_PLACE=2
 uint8 operation
 float32 retract_dist                    # How far the EE should move linearly before reaching or leaving the target pose, in m
 geometry_msgs/PoseStamped target_pose   # Position in m, rotation as unitless quaternions
+float32 strength_percent                # Desired strength of electromagnet, when active
 ---
 bool success
 string message

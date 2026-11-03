@@ -1,0 +1,2 @@
+bool is_fastener_gripped
+string fastener_type

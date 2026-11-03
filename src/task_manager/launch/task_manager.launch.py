@@ -60,6 +60,7 @@ def generate_launch_description():
             'pick_retract_dist': 0.05,
             'place_retract_dist': 0.05,
             'max_pick_attempts': 3,
+            'magnet_strength': 100.0,       # % while picking, holding and placing
             'locate_timeout': 10.0,
             'detect_timeout': 5.0,
             'detections_topic': '/fastener_localiser/detections',

@@ -192,11 +192,15 @@ private:
    * @param target       Pose to move to.
    * @param retract_dist Retract distance in m (must be > 0 for pick/place).
    * @param what         Name of the goal, for log messages.
+   * @param magnet_on    Whether the magnet is on for this goal: PURE_MOVE keeps
+   *                     it at that strength while moving, MOVE_PICK turns it on
+   *                     at the target, MOVE_PLACE holds it until the target.
+   *                     The strength is the magnet_strength parameter (%).
    * @return IN_PROGRESS until the goal finishes, then SUCCEEDED or FAILED.
    */
   GoalStatus runGoal(
     uint8_t operation, const geometry_msgs::msg::PoseStamped & target,
-    double retract_dist, const std::string & what);
+    double retract_dist, const std::string & what, bool magnet_on);
 
   /**
    * @brief Builds a fixed pose from the "<name>_pose" ([x, y, z, qx, qy, qz, qw])

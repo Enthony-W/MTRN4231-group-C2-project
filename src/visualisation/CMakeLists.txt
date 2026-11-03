@@ -25,6 +25,7 @@ ament_target_dependencies(scene_visualiser
   rclcpp
   visualization_msgs
   geometry_msgs
+  std_msgs
   tf2
   tf2_ros
 )
@@ -47,7 +48,7 @@ if(BUILD_TESTING)
 endif()
 
 install(
-  DIRECTORY launch
+  DIRECTORY launch meshes urdf config srdf
   DESTINATION share/${PROJECT_NAME}
 )
 

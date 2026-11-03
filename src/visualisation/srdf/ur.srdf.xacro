@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<robot xmlns:xacro="http://wiki.ros.org/xacro" name="$(arg name)">
+
+  <!-- Robot name parameter -->
+  <xacro:arg name="name" default="ur"/>
+
+  <!-- Parameters -->
+  <xacro:arg name="prefix" default="" />
+
+  <xacro:include filename="$(find ur_moveit_config)/srdf/ur_macro.srdf.xacro"/>
+
+  <xacro:ur_srdf name="$(arg name)" prefix="$(arg prefix)"/>
+
+  <!-- Custom tool attachment collision exclusions -->
+  <disable_collisions
+      link1="$(arg prefix)wrist_3_link"
+      link2="$(arg prefix)tool_attachment"
+      reason="Adjacent"/>
+
+</robot>
