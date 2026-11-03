@@ -113,6 +113,17 @@ sleep 4
 timeout 1500 python3 $T/command_test.py 2>/dev/null | grep -E "^(PASS|FAIL)|command tests" | tee $R/commands.txt
 kill -INT -- -$TM -$TL -$FC 2>/dev/null; sleep 2; kill -KILL -- -$TM -$TL -$FC 2>/dev/null
 
+echo; echo "=== 11. Every bin (0-8): a type sent to that bin (Bins tab), sort one, placed there ==="
+setsid env FC_N=9 python3 $T/fake_cams.py $WS/src/CameraPerception/test > $R/fake_cams3.log 2>&1 &
+FC=$!
+setsid ros2 run fastener_detector tray_localiser --ros-args --params-file $P > $R/tray_localiser3.log 2>&1 &
+TL=$!
+setsid ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false > $R/task_manager_bins.log 2>&1 &
+TM=$!
+sleep 4
+timeout 3600 python3 $T/bin_test.py 2>/dev/null | grep -E "^(PASS|FAIL)|bin tests" | tee $R/bins.txt
+kill -INT -- -$TM -$TL -$FC 2>/dev/null; sleep 2; kill -KILL -- -$TM -$TL -$FC 2>/dev/null
+
 stop_all
 
 echo; echo "=== done - logs in $R ==="

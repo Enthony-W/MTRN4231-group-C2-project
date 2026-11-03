@@ -22,9 +22,11 @@
     publish_rack_pose: true
     # How parts go into the bins: every bin through its front slot at the
     # same angle (tool along the bin axis, 10 deg down). place_roll (rad)
-    # turns the tool about that axis if the attachment hits the rack;
+    # turns the tool about that axis: 1.5708 (90 deg) is the one where the
+    # attachment clears every slot (0 / 180 hit the slot edges, -90 hits the
+    # lower rows - checked against the rack and tool meshes);
     # top_row_from_above: true = top row dropped in from above instead
-    place_roll: 0.0
+    place_roll: 1.5707963
     top_row_from_above: false
     # Fastener type in each bin: index = row * 3 + col, row 0 = top,
     # col 0 = most negative rack x. "" = empty. The bins' ArUco tags

@@ -414,8 +414,24 @@ TaskManager::State TaskManager::handleLocatingTray()
         get_logger(), "No TF for the camera: using camera_offset_xy (%.3f, %.3f)",
         off.x(), off.y());
     }
+    // Turn the tool about the vertical so the camera is on the far side of
+    // the magnet (pointing away from the robot base): the magnet then sits
+    // nearer the base, keeping the pose well inside the arm's reach
     const auto & q = observe->pose.orientation;
-    const tf2::Vector3 shift = tf2::quatRotate(tf2::Quaternion(q.x, q.y, q.z, q.w), off);
+    tf2::Quaternion qt(q.x, q.y, q.z, q.w);
+    tf2::Vector3 shift = tf2::quatRotate(qt, off);
+    const double cx = observe->pose.position.x, cy = observe->pose.position.y;
+    if (std::hypot(shift.x(), shift.y()) > 1e-3 && std::hypot(cx, cy) > 1e-3) {
+      tf2::Quaternion turn;
+      turn.setRPY(0.0, 0.0, std::atan2(cy, cx) - std::atan2(shift.y(), shift.x()));
+      qt = turn * qt;
+      qt.normalize();
+      shift = tf2::quatRotate(qt, off);
+      observe->pose.orientation.x = qt.x();
+      observe->pose.orientation.y = qt.y();
+      observe->pose.orientation.z = qt.z();
+      observe->pose.orientation.w = qt.w();
+    }
     observe->pose.position.x -= shift.x();
     observe->pose.position.y -= shift.y();
     RCLCPP_INFO(

@@ -74,7 +74,9 @@ public:
     // turns the tool about that axis (rad) if the attachment hits the rack.
     // top_row_from_above: true = drop into the open top-row bins from above
     // instead (tool straight down, magnet face top_bin_drop_z high).
-    place_roll_ = declare_parameter("place_roll", 0.0);
+    // 90 deg: with the attachment's 90 deg turn (URDF) this is the roll that
+    // fits every slot (collision-checked against the rack mesh)
+    place_roll_ = declare_parameter("place_roll", 1.5707963);
     top_from_above_ = declare_parameter("top_row_from_above", false);
     drop_z_ = declare_parameter("top_bin_drop_z", 0.40);
     drop_y_ = declare_parameter("top_bin_drop_y", 0.055);   // bin centre, rack frame
@@ -145,7 +147,7 @@ private:
   // Storage bin rack placement (bin_rack frame in base), bin labels and TF
   bin_rack::RackPlacement rack_;
   double drop_z_{0.40};
-  double place_roll_{0.0};
+  double place_roll_{1.5707963};
   bool top_from_above_{false};
   double drop_y_{0.055};
   std::string base_frame_;

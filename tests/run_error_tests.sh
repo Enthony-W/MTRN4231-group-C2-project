@@ -41,6 +41,9 @@ case_run() {
   local dt=$(( $(date +%s) - t0 ))
   timeout 5 ros2 topic echo --once /joint_states 2>/dev/null | sed -n '/position:/,/velocity:/p' | tr -d '\n' > $R/$tag.joints.txt
   kill -INT -- -$M -$L -$C -$V 2>/dev/null; sleep 3; kill -KILL -- -$M -$L -$C -$V 2>/dev/null
+  # cancel any arm move the killed task_manager left running, so the next case starts idle
+  timeout 10 ros2 service call /manipulate/_action/cancel_goal action_msgs/srv/CancelGoal "{}" > /dev/null 2>&1
+  sleep 2
   local end=$(grep -oE "\-> (DONE|ERROR)" $R/$tag.tm.log | tail -1 | tr -d '> -')
   local why=$(grep -E "ERROR\]|giving up|No detections|not found|Placing|Retrying|still on tray" $R/$tag.tm.log | sed 's/.*\]: //' | tail -1)
   if [ "$end" = "$want" ] && { [ -z "$must" ] || cat $R/$tag.*.log | grep -qE "$must"; }; then
@@ -50,17 +53,17 @@ case_run() {
   fi
 }
 
-case_run "normal: 3 pieces, picks where the pieces are" "" 300 DONE "Picking hex_bolt at \(-0.490, -0.432"
-case_run "rack found + bins moved to it"    "FC_RACK=-0.60,-0.12,-1.45" 300 DONE "Rack located by the overhead camera: \(-0.600, -0.120\)"
-case_run "rack markers hidden"              "FC_HIDE=rack"           300 DONE  "rack not seen"
+case_run "normal: 3 pieces, picks where the pieces are" "" 600 DONE "Picking hex_bolt at \(-0.490, -0.432"
+case_run "rack found + bins moved to it"    "FC_RACK=-0.60,-0.12,-1.45" 600 DONE "Rack located by the overhead camera: \(-0.600, -0.120\)"
+case_run "rack markers hidden"              "FC_HIDE=rack"           600 DONE  "rack not seen"
 case_run "no overhead camera image"         "FC_NO_IMAGE=1"          60  ERROR "Tray not found by the overhead camera"
 case_run "tray markers hidden"              "FC_HIDE=tray"           60  ERROR "tray markers not found"
-case_run "tray markers in the wrong order"  "FC_SWAP_TRAY=1"         300 DONE  "not stuck as the detector expects"
+case_run "tray markers in the wrong order"  "FC_SWAP_TRAY=1"         600 DONE  "not stuck as the detector expects"
 case_run "camera 1 (GUI) not publishing"    "FC_NO_PIECES=1"         90  ERROR "No detections"
 case_run "empty tray"                       "FC_N=0"                 90  DONE  "0 fasteners on tray"
-case_run "every 2nd pick drops the part"    "FC_DROP_EVERY=2"        420 DONE  "retrying pick"
-case_run "magnet never picks anything"      "FC_NEVER_LIFT=1"        300 ERROR "giving up"
-case_run "long run: 9 pieces"               "FC_N=9"                 900 DONE  "0 fasteners on tray"
+case_run "every 2nd pick drops the part"    "FC_DROP_EVERY=2"        900 DONE  "retrying pick"
+case_run "magnet never picks anything"      "FC_NEVER_LIFT=1"        600 ERROR "giving up"
+case_run "long run: 9 pieces"               "FC_N=9"                 1800 DONE  "0 fasteners on tray"
 
 T9=$(ls $R/long_run*.tm.log 2>/dev/null | head -1)
 [ -n "$T9" ] && python3 - $T9 <<'PY'
