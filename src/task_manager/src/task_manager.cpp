@@ -1,5 +1,6 @@
 #include "task_manager/task_manager.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <regex>
@@ -61,6 +62,9 @@ TaskManager::TaskManager()
   // bin_N_place = drop from above for the open top row, front slot below)
   declare_parameter("bin_place_suffix", std::string("_place"));
   declare_parameter("max_goal_retries", 2);    // re-sends of a failed goal (e.g. planning)
+  // A part whose pick can't be planned is skipped; detections this close to
+  // it (m, in base) count as the same part
+  declare_parameter("skip_radius", 0.02);
 
   // How long to wait for the cameras before giving up, in s
   declare_parameter("locate_timeout", 10.0);
@@ -71,6 +75,18 @@ TaskManager::TaskManager()
   locate_client_ = create_client<LocateTray>(
     declare_parameter("locate_tray_service", std::string("/locate_tray")));
   tray_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
+
+  // The located tray for RViz (scene_visualiser) and MoveIt (manipulator).
+  // unsorted_tray.obj has its long side along its y axis, the tray frame
+  // along x, so the mesh is turned by tray_mesh_yaw about z
+  declare_parameter("tray_mesh_yaw", M_PI / 2.0);
+  tray_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/tray_pose", 10);
+  tray_pose_timer_ = create_wall_timer(1s, [this]() {
+    if (tray_located_) {
+      tray_mesh_pose_.header.stamp = now();
+      tray_pose_pub_->publish(tray_mesh_pose_);
+    }
+  });
 
   // Wrist camera detections; only the latest message is kept
   const auto topic = declare_parameter(
@@ -330,6 +346,16 @@ TaskManager::State TaskManager::handleLocatingTray()
   tray_tf_.transform.rotation = tray.pose.orientation;
   tray_located_ = true;
   tray_tf_broadcaster_->sendTransform(tray_tf_);
+
+  // Mesh pose: the tray frame turned by tray_mesh_yaw about its z axis
+  tf2::Quaternion tray_q, mesh_turn;
+  tf2::fromMsg(tray.pose.orientation, tray_q);
+  mesh_turn.setRPY(0.0, 0.0, get_parameter("tray_mesh_yaw").as_double());
+  tray_mesh_pose_.header.frame_id = tray.header.frame_id;
+  tray_mesh_pose_.pose.position = tray.pose.position;
+  tray_mesh_pose_.pose.orientation = tf2::toMsg((tray_q * mesh_turn).normalized());
+  tray_mesh_pose_.header.stamp = now();
+  tray_pose_pub_->publish(tray_mesh_pose_);
   RCLCPP_INFO(get_logger(), "Tray located: %s", response->message.c_str());
 
   const auto centre = get_parameter("tray_centre").as_double_array();
@@ -402,8 +428,19 @@ TaskManager::State TaskManager::handlePicking()
         simulatePick();
       }
       return State::RETURNING;
-    case GoalStatus::FAILED:
-      return retryOrError(State::PICKING, "pick");
+    case GoalStatus::FAILED: {
+      const State next = retryOrError(State::PICKING, "pick");
+      if (next != State::ERROR) {
+        return next;
+      }
+      // Out of retries: usually out of reach or blocked. Leave this part and
+      // choose another from the observe pose
+      RCLCPP_WARN(
+        get_logger(), "Cannot pick %s at (%.3f, %.3f), skipping it", target_.label.c_str(),
+        target_.pose.pose.position.x, target_.pose.pose.position.y);
+      skipped_.push_back(target_.pose.pose.position);
+      return State::MOVING_TO_TRAY;
+    }
   }
   return State::ERROR;
 }
@@ -624,38 +661,54 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
 
 bool TaskManager::chooseTarget(const Detections & detections)
 {
-  const vision_msgs::msg::Detection3D * best = nullptr;
+  const double skip_radius = get_parameter("skip_radius").as_double();
+  std::optional<Target> best;
+  double best_dist = 0.0;
+  int skipped = 0;
   for (const auto & detection : detections.detections) {
     if (detection.results.empty()) {
       continue;
     }
-    if (!best || detection.results[0].hypothesis.score > best->results[0].hypothesis.score) {
-      best = &detection;
+
+    // The cameras only measure where the fastener is on the tray; the pick
+    // height and tool-down orientation are set here, in the detection's frame
+    geometry_msgs::msg::PoseStamped seen;
+    seen.header = detections.header;
+    seen.pose.position = detection.results[0].pose.pose.position;
+    seen.pose.position.z = get_parameter("pick_z_offset").as_double();
+    seen.pose.orientation = toolDownAlongTray();
+
+    auto pick_pose = toBaseFrame(seen);
+    if (!pick_pose) {
+      return false;
+    }
+    if (detections.header.frame_id != tray_frame_) {
+      // A frame from TF (e.g. tray_markers, the fastener detector's frame):
+      // plain tool-down in base, the smallest wrist turn from home
+      pick_pose->pose.orientation = toolDown();
+    }
+
+    const auto & p = pick_pose->pose.position;
+    const bool given_up = std::any_of(
+      skipped_.begin(), skipped_.end(), [&](const geometry_msgs::msg::Point & q) {
+        return std::hypot(p.x - q.x, p.y - q.y) < skip_radius;
+      });
+    if (given_up) {
+      ++skipped;
+      continue;
+    }
+    const double dist = std::hypot(p.x, p.y);
+    if (!best || dist < best_dist) {
+      best = Target{detection.results[0].hypothesis.class_id, *pick_pose};
+      best_dist = dist;
     }
   }
   if (!best) {
-    RCLCPP_ERROR(get_logger(), "No usable detections to pick from");
+    RCLCPP_ERROR(
+      get_logger(), "No usable detections to pick from (%d skipped as unreachable)", skipped);
     return false;
   }
-
-  // The cameras only measure where the fastener is on the tray; the pick
-  // height and tool-down orientation are set here, in the detection's frame
-  geometry_msgs::msg::PoseStamped seen;
-  seen.header = detections.header;
-  seen.pose.position = best->results[0].pose.pose.position;
-  seen.pose.position.z = get_parameter("pick_z_offset").as_double();
-  seen.pose.orientation = toolDownAlongTray();
-
-  auto pick_pose = toBaseFrame(seen);
-  if (!pick_pose) {
-    return false;
-  }
-  if (detections.header.frame_id != tray_frame_) {
-    // A frame from TF (e.g. tray_markers, the fastener detector's frame):
-    // plain tool-down in base, the smallest wrist turn from home
-    pick_pose->pose.orientation = toolDown();
-  }
-  target_ = {best->results[0].hypothesis.class_id, *pick_pose};
+  target_ = *best;
   return true;
 }
 

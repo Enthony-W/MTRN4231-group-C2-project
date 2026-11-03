@@ -149,8 +149,10 @@ private:
 
   /**
    * @brief PICKING: sends a MOVE_PICK goal at the chosen target and waits for it.
-   * @return PICKING while in progress, RETURNING once the motion finishes, or
-   *         ERROR if the goal is rejected or fails.
+   * @return PICKING while in progress (and while retrying a failed goal),
+   *         RETURNING once the motion finishes, or MOVING_TO_TRAY to choose
+   *         another part once the retries run out: this one is added to
+   *         skipped_ (e.g. out of reach).
    */
   State handlePicking();
 
@@ -267,9 +269,12 @@ private:
     geometry_msgs::msg::PoseStamped pose) const;
 
   /**
-   * @brief Chooses the most confident detection and stores it in target_,
-   *        at the tray surface plus pick_z_offset, tool down, in base_frame.
-   * @return False if there is nothing to pick or it cannot be transformed.
+   * @brief Chooses the detection closest to the robot base and stores it in
+   *        target_, at the tray surface plus pick_z_offset, tool down, in
+   *        base_frame. Closest first: it is the easiest to reach, and the arm
+   *        does not reach over the other parts. Parts already given up on
+   *        (skipped_, within skip_radius) are left out.
+   * @return False if there is nothing left to pick or it cannot be transformed.
    */
   bool chooseTarget(const Detections & detections);
 
@@ -326,6 +331,9 @@ private:
   int count_before_pick_;
   /// Failed picks in a row, reset once a pick works.
   int failed_picks_;
+  /// Where picks could not be planned (base_frame), so DETECTING skips them
+  /// instead of choosing the same unreachable part again.
+  std::vector<geometry_msgs::msg::Point> skipped_;
   /// Failed actuation goals in a row, reset when a goal succeeds.
   int goal_retries_{0};
   /// After a failed goal, go home before trying it again: a different arm
@@ -351,6 +359,12 @@ private:
   geometry_msgs::msg::TransformStamped tray_tf_;
   bool tray_located_;
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> tray_tf_broadcaster_;
+  /// /tray_pose, once a second after LOCATING_TRAY: scene_visualiser draws
+  /// the tray mesh from it and the manipulator adds it as a collision object.
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tray_pose_pub_;
+  rclcpp::TimerBase::SharedPtr tray_pose_timer_;
+  /// The tray mesh pose in base_frame: tray frame turned by tray_mesh_yaw.
+  geometry_msgs::msg::PoseStamped tray_mesh_pose_;
   /// Wrist camera detections, and the latest message received.
   rclcpp::Subscription<Detections>::SharedPtr detections_sub_;
   Detections::SharedPtr latest_detections_;

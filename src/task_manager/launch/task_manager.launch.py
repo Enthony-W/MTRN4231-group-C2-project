@@ -89,6 +89,8 @@ def generate_launch_description():
             'magnet_strength_hex_bolt': -1.0,
             'magnet_strength_washer': -1.0,
             'max_goal_retries': 2,          # re-sends of a failed goal (planning)
+            'skip_radius': 0.02,            # m: a part whose pick can't be planned is skipped
+            'tray_mesh_yaw': 1.5707963,     # rad: tray mesh (long side along y) -> tray frame (x)
             'tick_period': 0.1,             # s between state machine steps
             'bin_place_suffix': '_place',
             'bin_scan_frame': bin_scan_frame,
