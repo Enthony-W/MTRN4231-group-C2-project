@@ -126,8 +126,10 @@
      trajectory_port="$(arg trajectory_port)"
      ur_type="$(arg ur_type)"
      verify_robot_model="$(arg verify_robot_model)"
-     use_currents_as_efforts="$(arg use_currents_as_efforts)"
      >
+     <!-- use_currents_as_efforts is not passed: ur_description older than 2.14
+          rejects it, and 2.14+ already defaults it to true -->
+
      <origin xyz="0 0 0" rpy="0 0 0" />          <!-- position robot in the world -->
    </xacro:ur_robot>
 
