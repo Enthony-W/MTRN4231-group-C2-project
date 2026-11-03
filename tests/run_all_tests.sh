@@ -126,4 +126,17 @@ kill -INT -- -$TM -$TL -$FC 2>/dev/null; sleep 2; kill -KILL -- -$TM -$TL -$FC 2
 
 stop_all
 
+echo; echo "=== 12. Place whose retract fails (part already released): counted once, not placed again, out via home with the magnet off ==="
+# a fake manipulate server replaces the real manipulator (stopped above)
+setsid ros2 launch visualisation visualisation.launch.py > $R/visualisation2.log 2>&1 &
+VIS2=$!
+sleep 4
+python3 $T/retract_fail_test.py 2>/dev/null > $R/retract_fail.txt &
+RF=$!
+sleep 2
+setsid ros2 launch task_manager task_manager.launch.py > $R/task_manager_retract.log 2>&1 &
+TM=$!
+wait $RF; grep -E "^(PASS|FAIL)|retract-fail tests" $R/retract_fail.txt
+kill -INT -- -$TM -$VIS2 2>/dev/null; sleep 2; kill -KILL -- -$TM -$VIS2 2>/dev/null
+
 echo; echo "=== done - logs in $R ==="

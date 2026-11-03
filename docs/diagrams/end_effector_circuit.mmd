@@ -1,0 +1,19 @@
+%% End-effector electrical / interface diagram (firmware/gripper_driver)
+flowchart LR
+  classDef pc fill:#d6eaff,stroke:#1f5fa8,color:#000
+  classDef hw fill:#fff1cc,stroke:#b08800,color:#000
+  classDef pwr fill:#ffd9d9,stroke:#b00,color:#000
+
+  PC["Lab PC<br/>gripper_bridge node<br/>/set_magnet, /gripper/state"]:::pc
+  UNO["Arduino Uno<br/>gripper_driver.ino<br/>watchdog 3 s"]:::hw
+  MOS["MOSFET driver module<br/>SIG / GND / VIN / V+ V-"]:::hw
+  MAG["DC electromagnet<br/>(end effector)"]:::hw
+  D["1N4004 flyback diode<br/>across V+ / V-, stripe to V+"]:::hw
+  PSU["12 V DC supply"]:::pwr
+
+  PC -- "USB serial 115200 baud<br/>'M65' -> 'OK M65'<br/>'?' -> 'STATE M65' (1 Hz heartbeat)" --- UNO
+  UNO -- "D9 PWM 490 Hz<br/>duty = strength % x 255" --> MOS
+  UNO -- "GND (common)" --- MOS
+  PSU -- "+12 V / GND to VIN" --> MOS
+  MOS -- "V+ / V- switched" --> MAG
+  D --- MAG

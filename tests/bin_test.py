@@ -63,6 +63,7 @@ for k, b in enumerate(range(9)):
     r = cmd('sort_one')
     spin(1)
     s = wait_state(['READY', 'ERROR', 'DONE'], 400)
+    spin(2)   # /rosout can arrive after the state topic
     placed = [m for _, m in logs if m.startswith('Placing ')]
     fails = [m for _, m in logs if 'place request failed' in m or 'pick request failed' in m]
     ok = s.startswith('READY') and any(m == f'Placing {typ} in bin_{b}' for m in placed) \

@@ -125,6 +125,8 @@ public:
 
     // Fasteners camera 1 sees on the tray (tray frame), and the one the
     // magnet is holding (task_manager), so RViz shows the parts the arm handles
+    // Tray floor above the tray frame (= table): unsorted_tray.obj's floor is 5.5 mm thick
+    tray_floor_z_ = declare_parameter("tray_floor_z", 0.0055);
     pieces_subscriber_ = create_subscription<vision_msgs::msg::Detection3DArray>(
       declare_parameter<std::string>("pieces_topic", "/fastener_detector/pieces"), rclcpp::QoS(10),
       [this](vision_msgs::msg::Detection3DArray::SharedPtr m) {
@@ -157,6 +159,7 @@ private:
   rclcpp::Time pieces_time_{0, 0, RCL_ROS_TIME};          // parts_mutex_
   std::string held_;                                       // parts_mutex_
   int drawn_pieces_{0};
+  double tray_floor_z_{0.0055};
 
   // One fastener as a small coloured shape: screw = long bar along its
   // detected angle, hex_bolt (nut) = short fat cylinder, washer = thin disc
@@ -207,7 +210,7 @@ private:
         m.action = visualization_msgs::msg::Marker::ADD;
         m.pose = d.results[0].pose.pose;
         part_shape(d.results[0].hypothesis.class_id, m);
-        m.pose.position.z = m.scale.z / 2.0;
+        m.pose.position.z = tray_floor_z_ + m.scale.z / 2.0;
         marker_array.markers.push_back(m);
       }
     }

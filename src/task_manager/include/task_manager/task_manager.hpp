@@ -331,6 +331,7 @@ private:
   int failed_picks_;
   /// Failed actuation goals in a row, reset when a goal succeeds.
   int goal_retries_{0};
+  std::string last_goal_error_;   // message of the last failed manipulate goal
   /// After a failed goal, go home before trying it again: a different arm
   /// configuration usually fixes a failed straight-line move.
   bool recovering_{false};

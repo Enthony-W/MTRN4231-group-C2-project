@@ -586,7 +586,27 @@ TaskManager::State TaskManager::handlePlacing()
         return State::READY;
       }
       return State::MOVING_TO_TRAY;
-    case GoalStatus::FAILED:      return retryOrError(State::PLACING, "place");
+    case GoalStatus::FAILED:
+      if (last_goal_error_.rfind("Linear retract failed", 0) == 0) {
+        // The magnet was already off in the bin: the part is placed. Don't
+        // place again (and don't switch the magnet back on next to the part);
+        // just get the arm out, via home
+        ++sorted_[target_.label];
+        publishSorted();
+        RCLCPP_WARN(
+          get_logger(), "%s placed, but the retract failed: backing out via home",
+          target_.label.c_str());
+        const auto home = poseFromParams("home");
+        if (one_cycle_ && home) {
+          RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+          test_pose_ = *home;
+          test_name_ = "home (after a failed retract)";
+          return State::TESTING;
+        }
+        recovering_ = true;   // home with the magnet off (not PLACING any more)
+        return State::MOVING_TO_TRAY;
+      }
+      return retryOrError(State::PLACING, "place");
   }
   return State::ERROR;
 }
@@ -604,9 +624,9 @@ TaskManager::GoalStatus TaskManager::runGoal(
     if (result.code != rclcpp_action::ResultCode::SUCCEEDED ||
       !result.result || !result.result->success)
     {
+      last_goal_error_ = result.result ? result.result->message : "no result";
       RCLCPP_ERROR(
-        get_logger(), "%s request failed: %s", what.c_str(),
-        result.result ? result.result->message.c_str() : "no result");
+        get_logger(), "%s request failed: %s", what.c_str(), last_goal_error_.c_str());
       return GoalStatus::FAILED;
     }
     goal_retries_ = 0;

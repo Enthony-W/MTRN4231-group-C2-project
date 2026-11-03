@@ -19,6 +19,9 @@ places it into its bin through the bin's front slot. Run and test it from the
    sort one), then **Start**. Stop everything: `tmux kill-session -t c2`.
 5. **Tests:** `bash tests/run_all_tests.sh`, `bash tests/run_error_tests.sh` (see `tests/README.md`).
 
+Diagrams (ROS nodes, state machine, end-effector circuit, CAD): `docs/DIAGRAMS.md`.
+What is left before the final demo: `docs/FINISHING_PLAN.md`.
+
 ## Before the lab
 
 - Arduino: flash `firmware/gripper_driver/gripper_driver.ino`; magnet on the MOS
