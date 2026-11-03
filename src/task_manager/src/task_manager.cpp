@@ -115,6 +115,8 @@ TaskManager::TaskManager()
     "/task_manager/state", rclcpp::QoS(1).transient_local());
   sorted_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/sorted", rclcpp::QoS(1).transient_local());
+  held_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/held", rclcpp::QoS(1).transient_local());
   command_srv_ = create_service<TaskCommand>(
     "/task_manager/command",
     [this](const std::shared_ptr<TaskCommand::Request> req,
@@ -910,6 +912,16 @@ void TaskManager::publishStatus()
   if (ur5e_state_ == State::TESTING) {msg.data += " " + test_name_;}
   if (stop_requested_) {msg.data += " (stopping after this fastener)";}
   state_pub_->publish(msg);
+
+  // The type on the magnet (for RViz), from the pick until it is placed;
+  // VERIFYING drops it again if camera 1 still sees the part on the tray
+  std_msgs::msg::String held;
+  if (ur5e_state_ == State::RETURNING || ur5e_state_ == State::VERIFYING ||
+    ur5e_state_ == State::PLACING)
+  {
+    held.data = target_.label;
+  }
+  held_pub_->publish(held);
 }
 
 void TaskManager::publishSorted()

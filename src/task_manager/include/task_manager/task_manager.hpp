@@ -358,6 +358,7 @@ private:
   rclcpp::Service<TaskCommand>::SharedPtr command_srv_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sorted_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr held_pub_;     // /task_manager/held
   rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,
   /// else cell_layout.yaml). Overrides place_<type>_frame when present.

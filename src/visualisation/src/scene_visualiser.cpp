@@ -3,7 +3,9 @@
 #include <cmath>
 #include <functional>
 #include <iomanip>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -15,6 +17,7 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "vision_msgs/msg/detection3_d_array.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "tf2_ros/transform_broadcaster.h"
 #include "tf2_ros/static_transform_broadcaster.h"
@@ -120,6 +123,22 @@ public:
       "/cell/bin_tags", rclcpp::QoS(1).transient_local(),
       std::bind(&SceneVisualiser::bin_tags_callback, this, std::placeholders::_1));
 
+    // Fasteners camera 1 sees on the tray (tray frame), and the one the
+    // magnet is holding (task_manager), so RViz shows the parts the arm handles
+    pieces_subscriber_ = create_subscription<vision_msgs::msg::Detection3DArray>(
+      declare_parameter<std::string>("pieces_topic", "/fastener_detector/pieces"), rclcpp::QoS(10),
+      [this](vision_msgs::msg::Detection3DArray::SharedPtr m) {
+        std::lock_guard<std::mutex> lock(parts_mutex_);
+        pieces_ = m;
+        pieces_time_ = now();
+      });
+    held_subscriber_ = create_subscription<std_msgs::msg::String>(
+      "/task_manager/held", rclcpp::QoS(1).transient_local(),
+      [this](std_msgs::msg::String::SharedPtr m) {
+        std::lock_guard<std::mutex> lock(parts_mutex_);
+        held_ = m->data;
+      });
+
     // Publishes visualisation markers at 10 Hz
     timer_ = create_wall_timer(
       std::chrono::milliseconds(100),
@@ -131,6 +150,93 @@ public:
 
 private:
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_publisher_;
+  rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr pieces_subscriber_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr held_subscriber_;
+  std::mutex parts_mutex_;
+  vision_msgs::msg::Detection3DArray::SharedPtr pieces_;   // parts_mutex_
+  rclcpp::Time pieces_time_{0, 0, RCL_ROS_TIME};          // parts_mutex_
+  std::string held_;                                       // parts_mutex_
+  int drawn_pieces_{0};
+
+  // One fastener as a small coloured shape: screw = long bar along its
+  // detected angle, hex_bolt (nut) = short fat cylinder, washer = thin disc
+  static void part_shape(const std::string & type, visualization_msgs::msg::Marker & m)
+  {
+    m.color.a = 1.0;
+    if (type == "hex_screw") {
+      m.type = visualization_msgs::msg::Marker::CUBE;
+      m.scale.x = 0.025; m.scale.y = 0.005; m.scale.z = 0.005;
+      m.color.r = 0.2F; m.color.g = 0.4F; m.color.b = 1.0F;
+    } else if (type == "hex_bolt") {
+      m.type = visualization_msgs::msg::Marker::CYLINDER;
+      m.scale.x = 0.010; m.scale.y = 0.010; m.scale.z = 0.005;
+      m.color.r = 1.0F; m.color.g = 0.55F; m.color.b = 0.0F;
+    } else if (type == "washer") {
+      m.type = visualization_msgs::msg::Marker::CYLINDER;
+      m.scale.x = 0.012; m.scale.y = 0.012; m.scale.z = 0.002;
+      m.color.r = 0.1F; m.color.g = 0.8F; m.color.b = 0.3F;
+    } else {
+      m.type = visualization_msgs::msg::Marker::SPHERE;
+      m.scale.x = 0.008; m.scale.y = 0.008; m.scale.z = 0.008;
+      m.color.r = 0.8F; m.color.g = 0.8F; m.color.b = 0.8F;
+    }
+  }
+
+  void add_part_markers(visualization_msgs::msg::MarkerArray & marker_array)
+  {
+    vision_msgs::msg::Detection3DArray::SharedPtr pieces;
+    std::string held;
+    bool fresh;
+    {
+      std::lock_guard<std::mutex> lock(parts_mutex_);
+      pieces = pieces_;
+      held = held_;
+      fresh = pieces_ && (now() - pieces_time_).seconds() < 3.0;
+    }
+
+    // Parts on the tray (gone after 3 s without camera 1)
+    int n = 0;
+    if (fresh) {
+      for (const auto & d : pieces->detections) {
+        if (d.results.empty()) {continue;}
+        visualization_msgs::msg::Marker m;
+        m.header.frame_id = pieces->header.frame_id;
+        m.header.stamp = rclcpp::Time(0);
+        m.ns = "fasteners";
+        m.id = n++;
+        m.action = visualization_msgs::msg::Marker::ADD;
+        m.pose = d.results[0].pose.pose;
+        part_shape(d.results[0].hypothesis.class_id, m);
+        m.pose.position.z = m.scale.z / 2.0;
+        marker_array.markers.push_back(m);
+      }
+    }
+    for (int i = n; i < drawn_pieces_; ++i) {
+      visualization_msgs::msg::Marker m;
+      m.header.frame_id = "base";
+      m.ns = "fasteners";
+      m.id = i;
+      m.action = visualization_msgs::msg::Marker::DELETE;
+      marker_array.markers.push_back(m);
+    }
+    drawn_pieces_ = n;
+
+    // The part on the magnet, from leaving the tray until it is placed
+    visualization_msgs::msg::Marker h;
+    h.header.frame_id = "magnet_tip";
+    h.header.stamp = rclcpp::Time(0);
+    h.ns = "held_fastener";
+    h.id = 0;
+    if (held.empty()) {
+      h.action = visualization_msgs::msg::Marker::DELETE;
+    } else {
+      h.action = visualization_msgs::msg::Marker::ADD;
+      part_shape(held, h);
+      h.pose.orientation.w = 1.0;
+      h.pose.position.z = h.scale.z / 2.0;   // just past the magnet face
+    }
+    marker_array.markers.push_back(h);
+  }
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr magnet_strength_subscriber_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr tray_pose_subscriber_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr storage_bin_pose_subscriber_;
@@ -735,6 +841,7 @@ private:
     }
 
     // Publishes all visualisation markers
+    add_part_markers(marker_array);
     marker_publisher_->publish(marker_array);
   }
 };

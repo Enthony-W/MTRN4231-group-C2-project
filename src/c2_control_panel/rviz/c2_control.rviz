@@ -30,12 +30,14 @@ Visualization Manager:
       Collision Enabled: false
       Value: true
     - Class: rviz_default_plugins/MarkerArray
-      Name: Scene (tool, tray, rack, bins, safety planes)
+      Name: Scene (tool, tray, fasteners, rack, bins, safety planes)
       Enabled: true
       # safety_planes = solid boxes, off so they don't hide the cell;
       # safety_walls = the same planes as thin see-through walls
       Namespaces:
         bin_labels: true
+        fasteners: true
+        held_fastener: true
         magnet_status: true
         safety_planes: false
         safety_walls: true
