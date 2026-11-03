@@ -342,6 +342,8 @@ private:
   State handleTesting();
   void publishStatus();
   void publishSorted();
+  void publishTrayMesh();
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tray_mesh_pub_;
   bool idleForTests() const;
   /// Finish the current fastener, then READY.
   bool stop_requested_{false};

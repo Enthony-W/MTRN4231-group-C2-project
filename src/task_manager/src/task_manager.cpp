@@ -112,7 +112,16 @@ TaskManager::TaskManager()
     "/task_manager/command",
     [this](const std::shared_ptr<TaskCommand::Request> req,
     std::shared_ptr<TaskCommand::Response> res) {onCommand(req, res);});
-  status_timer_ = create_wall_timer(1s, [this]() {publishStatus();});
+  // Tray model for RViz and the manipulator's collision scene
+  // (scene_visualiser / manipulator read /tray_pose = the unsorted_tray.obj
+  // frame). The mesh is 340 mm long along its y axis, the tray frame's x is
+  // along the tray, so the mesh is turned by tray_mesh_yaw about z
+  tray_mesh_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/tray_pose", 10);
+  declare_parameter("tray_mesh_yaw", 1.5707963);
+  status_timer_ = create_wall_timer(1s, [this]() {
+        publishStatus();
+        if (tray_located_) {publishTrayMesh();}   // late subscribers; unchanged = ignored
+      });
   publishSorted();
 
   // Each state change waits for the next tick, so a slow tick adds directly
@@ -369,6 +378,7 @@ TaskManager::State TaskManager::handleLocatingTray()
   tray_tf_.transform.rotation = tray.pose.orientation;
   tray_located_ = true;
   tray_tf_broadcaster_->sendTransform(tray_tf_);
+  publishTrayMesh();
   RCLCPP_INFO(get_logger(), "Tray located: %s", response->message.c_str());
 
   const auto centre = get_parameter("tray_centre").as_double_array();
@@ -957,4 +967,26 @@ TaskManager::State TaskManager::handleTesting()
       return State::READY;
   }
   return State::READY;
+}
+
+void TaskManager::publishTrayMesh()
+{
+  tf2::Quaternion q(
+    tray_tf_.transform.rotation.x, tray_tf_.transform.rotation.y,
+    tray_tf_.transform.rotation.z, tray_tf_.transform.rotation.w);
+  tf2::Quaternion turn;
+  turn.setRPY(0.0, 0.0, get_parameter("tray_mesh_yaw").as_double());
+  q = q * turn;
+  q.normalize();
+  geometry_msgs::msg::PoseStamped p;
+  p.header.stamp = now();
+  p.header.frame_id = tray_tf_.header.frame_id;
+  p.pose.position.x = tray_tf_.transform.translation.x;
+  p.pose.position.y = tray_tf_.transform.translation.y;
+  p.pose.position.z = tray_tf_.transform.translation.z;
+  p.pose.orientation.x = q.x();
+  p.pose.orientation.y = q.y();
+  p.pose.orientation.z = q.z();
+  p.pose.orientation.w = q.w();
+  tray_mesh_pub_->publish(p);
 }

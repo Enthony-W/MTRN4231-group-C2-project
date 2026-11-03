@@ -32,11 +32,13 @@ Visualization Manager:
     - Class: rviz_default_plugins/MarkerArray
       Name: Scene (tool, tray, rack, bins, safety planes)
       Enabled: true
-      # safety planes are solid boxes: off so they don't hide the cell (tick to show)
+      # safety_planes = solid boxes, off so they don't hide the cell;
+      # safety_walls = the same planes as thin see-through walls
       Namespaces:
         bin_labels: true
         magnet_status: true
         safety_planes: false
+        safety_walls: true
         storage_bin: true
         tool_attachment: true
         unsorted_tray: true

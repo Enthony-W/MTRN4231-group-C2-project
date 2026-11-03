@@ -624,6 +624,57 @@ private:
       VISUAL_Z_MIN,
       VISUAL_SAFETY_MARGIN);
 
+    // Thin see-through walls on the robot's safety planes (x = 0.3 and
+    // y = 0.3 in base, and the table top) so the cell stays visible; the
+    // solid boxes above are hidden in the C2 control RViz view
+    auto add_wall = [&](int id, double x_min, double x_max, double y_min, double y_max,
+        double z_min, double z_max, float r, float g, float b, float a)
+      {
+        visualization_msgs::msg::Marker wall;
+        wall.header.frame_id = "base";
+        wall.header.stamp = rclcpp::Time(0);
+        wall.ns = "safety_walls";
+        wall.id = id;
+        wall.type = visualization_msgs::msg::Marker::CUBE;
+        wall.action = visualization_msgs::msg::Marker::ADD;
+        wall.pose.position.x = (x_min + x_max) / 2.0;
+        wall.pose.position.y = (y_min + y_max) / 2.0;
+        wall.pose.position.z = (z_min + z_max) / 2.0;
+        wall.pose.orientation.w = 1.0;
+        wall.scale.x = x_max - x_min;
+        wall.scale.y = y_max - y_min;
+        wall.scale.z = z_max - z_min;
+        wall.color.r = r;
+        wall.color.g = g;
+        wall.color.b = b;
+        wall.color.a = a;
+        marker_array.markers.push_back(wall);
+      };
+    const double p = VISUAL_XY_PLANE_OFFSET;
+    const double e = VISUAL_XY_EXTENT;
+    add_wall(0, p, p + 0.004, -e, p, 0.0, 1.0, 1.0F, 0.2F, 0.2F, 0.25F);      // x plane
+    add_wall(1, -e, p, p, p + 0.004, 0.0, 1.0, 1.0F, 0.2F, 0.2F, 0.25F);      // y plane
+    add_wall(2, -e, p, -e, p, -0.004, 0.0, 0.6F, 0.6F, 0.6F, 0.15F);         // table
+    for (int i = 0; i < 2; ++i) {
+      visualization_msgs::msg::Marker t;
+      t.header.frame_id = "base";
+      t.ns = "safety_walls";
+      t.id = 10 + i;
+      t.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+      t.action = visualization_msgs::msg::Marker::ADD;
+      t.pose.position.x = i == 0 ? p : -0.5;
+      t.pose.position.y = i == 0 ? -0.5 : p;
+      t.pose.position.z = 1.05;
+      t.pose.orientation.w = 1.0;
+      t.scale.z = 0.04;
+      t.color.r = 1.0;
+      t.color.g = 0.4;
+      t.color.b = 0.4;
+      t.color.a = 1.0;
+      t.text = i == 0 ? "safety plane x = 0.3 m" : "safety plane y = 0.3 m";
+      marker_array.markers.push_back(t);
+    }
+
     // Publishes all visualisation markers
     marker_publisher_->publish(marker_array);
   }
