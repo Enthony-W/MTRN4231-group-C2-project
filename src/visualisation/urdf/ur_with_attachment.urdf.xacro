@@ -180,13 +180,14 @@
        PLACEHOLDER position - beside the end effector on the flange plate
        (universal_attachment.stl puts the camera mount about 100 mm off-axis,
        along tool0 -y since the attachment is turned 90 deg about z),
-       tilted 15 deg towards the magnet axis (roll 0.26) so it sees the bin
-       tags from the scan pose. Measure on the real tool and update. -->
+       looking straight down the magnet direction (no tilt), 30 mm below the
+       flange (70 mm above the magnet face). Measure on the real tool and
+       update. -->
   <link name="wrist_camera_optical"/>
   <joint name="wrist_camera_joint" type="fixed">
     <parent link="tool0"/>
     <child link="wrist_camera_optical"/>
-    <origin xyz="0 -0.100 0.030" rpy="0.26 0 3.1415927"/>
+    <origin xyz="0 -0.100 0.030" rpy="0 0 3.1415927"/>
   </joint>
 
   <!-- Magnet face (TCP), for RViz/TF only - the manipulator applies the same
