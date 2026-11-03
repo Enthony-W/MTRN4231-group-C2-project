@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QFont>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -94,7 +95,17 @@ ControlPanel::ControlPanel(QWidget * parent)
   cams_[1].title = "Overhead camera - tray + rack";
   cams_[1].topic = "/overhead_camera/image_raw";
 
-  auto * layout = new QVBoxLayout(this);
+  // Everything in a scroll area, so the panel (and the RViz window) can be
+  // made smaller than its contents: it scrolls instead of forcing the size
+  auto * outer = new QVBoxLayout(this);
+  outer->setContentsMargins(0, 0, 0, 0);
+  auto * scroll_all = new QScrollArea();
+  scroll_all->setWidgetResizable(true);
+  scroll_all->setFrameShape(QFrame::NoFrame);
+  auto * content = new QWidget();
+  scroll_all->setWidget(content);
+  outer->addWidget(scroll_all);
+  auto * layout = new QVBoxLayout(content);
   layout->setContentsMargins(4, 4, 4, 4);
 
   // ---- state + main buttons, always visible ----
@@ -162,7 +173,7 @@ ControlPanel::ControlPanel(QWidget * parent)
   tabs->addTab(buildBinsTab(), "Bins");
   tabs->addTab(buildLogTab(), "Log");
   layout->addWidget(tabs, 1);
-  setMinimumWidth(430);
+  setMinimumWidth(320);
 
   timer_ = new QTimer(this);
   connect(timer_, &QTimer::timeout, this, &ControlPanel::refresh);
@@ -247,7 +258,7 @@ QWidget * ControlPanel::buildCameraTab()
     auto * bv = new QVBoxLayout(box);
     c.view = new QLabel("no image yet");
     c.view->setAlignment(Qt::AlignCenter);
-    c.view->setMinimumSize(240, 160);
+    c.view->setMinimumSize(200, 120);
     c.view->setStyleSheet("background:#222; color:#aaa;");
     c.view->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     bv->addWidget(c.view, 1);
