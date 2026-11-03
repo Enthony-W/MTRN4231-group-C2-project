@@ -9,6 +9,28 @@ a virtual machine. Results are still published to ROS for other nodes:
   /fastener_detector/detections                   vision_msgs/Detection2DArray
                                                   (if vision_msgs is installed)
   /fastener_detector/annotated_image/compressed   sensor_msgs/CompressedImage
+  /fastener_detector/aruco_markers                std_msgs/String (JSON)
+
+With a second webcam ticked in the GUI, camera 2 publishes the same topics
+under /fastener_detector/cam2/... (JSON messages also carry "camera": 1|2).
+
+Camera roles (parameters, also tick boxes in the GUI):
+  cam1_detect_parts    true   look for screws / bolts / washers
+  cam1_white_rect_only true   ...only inside the white rectangle it finds
+  cam2_detect_parts    false  camera 2: ArUco markers only
+  cam2_white_rect_only false
+The white rectangle's corners are in the JSON as "work_area" (pixels).
+
+Coordinates (see coordinates.py; mm, robot base = (0, 0)):
+  camera 2 finds reference ArUco markers on the table (ref_markers) ->
+           table calibration, and the tablet markers 0-3 -> tray (0, 0)
+           (marker 0's centre) and angle; plus the white area's centre
+  camera 1 measures every part in tray-local mm, turns it into global mm,
+           and picks ONE target: screws, then bolts, then washers.
+  /fastener_detector/target_pose   geometry_msgs/PoseStamped  (metres,
+                                   global_frame, tool pointing down)
+  /fastener_detector/target_json   std_msgs/String  local + global + type
+  /fastener_detector/tray_pose     geometry_msgs/PoseStamped  tray centre/yaw
 
 The node is called "fastener_detector", so the classifier settings in
 config/detector_params.yaml apply and can be changed live, e.g.
@@ -16,6 +38,7 @@ config/detector_params.yaml apply and can be changed live, e.g.
 """
 import glob
 import json
+import math
 import os
 import re
 import signal
@@ -32,6 +55,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Header, String
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from tf2_ros import TransformBroadcaster
 
 try:
     from PyQt5 import QtCore, QtGui, QtWidgets
@@ -47,6 +72,11 @@ from .classifier import (ALL_CLASSES, CLASS_COLOURS, TARGET_CLASSES,
                          draw_detections)
 from .image_utils import to_jpeg_msg
 from .video_shrink import needs_shrink, shrink_video, video_size
+from .work_area import WorkAreaFinder, WorkAreaParams, draw_work_area
+from .coordinates import pick_quaternion
+from .locator import PartLocator, TrayLocator, ref_markers_from
+from .coord_files import PIECE_FILE, TRAY_FILE, CoordRecorder, RecorderParams
+from .coord_windows import TargetWindow
 from .video_source_node import open_capture
 
 try:
@@ -55,11 +85,13 @@ except ImportError:  # pragma: no cover
     HAVE_VISION_MSGS = False
     DetectorNode = YoloBackend = None
 if HAVE_VISION_MSGS:
-    from vision_msgs.msg import Detection2DArray
+    from vision_msgs.msg import (Detection2DArray, Detection3D,
+                                 Detection3DArray, ObjectHypothesisWithPose)
 
 VIDEO_FILTER = ('Video files (*.mp4 *.avi *.mov *.mkv *.webm *.m4v *.mpg '
                 '*.mpeg *.wmv);;All files (*)')
 VIEWS = ('Annotated', 'Raw', 'Threshold mask')
+NUM_SOURCES = 2      # camera/video 1 + optional second webcam
 
 
 # ---------------------------------------------------------------------- #
@@ -120,14 +152,75 @@ class FastenerRosNode(Node):
         self.declare_parameter('yolo_conf', 0.4)
         self.declare_parameter('yolo_device', '')
         self.declare_parameter('detect_every', 10)
-        self.declare_parameter('width', 640)
-        self.declare_parameter('height', 480)
+        self.declare_parameter('width', 1280)     # try 720p by default
+        self.declare_parameter('height', 720)
         # ask the webcam for this frame rate (0 = its default). Fewer frames
         # is less for VirtualBox passthrough to push through
         self.declare_parameter('camera_fps', 15.0)
-        self.declare_parameter('max_width', 960)
+        self.declare_parameter('max_width', 1280)
         self.declare_parameter('shrink_videos', True)
         self.declare_parameter('smooth_checks', 5)
+        # what each camera does (read live by the workers; GUI tick boxes
+        # change these too)
+        self.roles = {}
+        for name, value in (('cam1_detect_parts', True),
+                            ('cam1_white_rect_only', True),
+                            ('cam2_detect_parts', False),
+                            ('cam2_white_rect_only', False),
+                            ('cam1_coordinates', True),
+                            ('cam2_find_tray', True)):
+            self.declare_parameter(name, value)
+            self.roles[name] = bool(self.get_parameter(name).value)
+        # coordinates (all mm)
+        for name, value in (
+                # ArUco id at the robot base = global (0, 0); axes follow
+                # camera 2's picture (up = +x, left = +y). -1 = off, use
+                # ref_markers instead
+                ('base_marker_id', -1),
+                # 'id,x,y[,yaw]; ...' reference marker centres on the table
+                ('ref_markers', ''),
+                ('ref_marker_size_mm', 0.0),   # printed black square side
+                # tablet markers: bottom-left (= (0,0)), top-left,
+                # top-right, bottom-right
+                ('tray_marker_ids', '0,1,2,3'),
+                ('tray_marker_spacing_x_mm', 0.0),   # centres 0 -> 3
+                ('tray_marker_spacing_y_mm', 0.0),   # centres 0 -> 1
+                ('tray_marker_size_mm', 0.0),        # black square side
+                ('global_frame', 'base'),      # manipulator only accepts 'base'
+                ('pick_z_mm', 0.0),            # tray surface z (global)
+                # TF frame names (tree: global_frame -> tray -> target,
+                # tray -> camera 1)
+                ('tray_frame', 'tray'),
+                ('target_frame', 'pick_target'),
+                ('camera1_frame', 'camera1_optical'),
+                ('cam1_height_mm', 330.0),     # camera 1 above the tray
+                # every piece camera 1 sees, in the tray frame (Detection3DArray).
+                # Not /fastener_localiser/detections: fastener_localiser
+                # (localiser_node.py) publishes that one for task_manager
+                ('localiser_topic', '/fastener_detector/pieces')):
+            self.declare_parameter(name, value)
+        self.tray_pose = None                  # set by camera 2's worker
+        # tray_global_coord.txt / piece_global_coord.txt (coord_files.py)
+        rp = RecorderParams()
+        for name, value in (('coord_output_dir', '~/ws'),
+                            ('tray_move_mm', rp.tray_move_mm),
+                            ('tray_move_deg', rp.tray_move_deg),
+                            ('piece_move_mm', rp.piece_move_mm),
+                            ('settle_checks', rp.settle_checks),
+                            ('lost_checks', rp.lost_checks)):
+            self.declare_parameter(name, value)
+            if hasattr(rp, name):
+                setattr(rp, name, type(value)(self.get_parameter(name).value))
+        self.recorder = CoordRecorder(str(self.param('coord_output_dir')), rp)
+        self.get_logger().info(
+            f'writing {TRAY_FILE} and {PIECE_FILE} to '
+            f'{self.recorder.out_dir}')
+        # how the white rectangle is found
+        self.wparams = WorkAreaParams()
+        for field, value in vars(WorkAreaParams()).items():
+            self.declare_parameter('white_rect_' + field, value)
+            setattr(self.wparams, field, type(value)(
+                self.get_parameter('white_rect_' + field).value))
         # ArUco markers
         self.aparams = ArucoParams()
         for name, value in (('aruco_enabled', True),
@@ -145,13 +238,32 @@ class FastenerRosNode(Node):
                     type(value)(self.get_parameter(name).value))
         self.add_on_set_parameters_callback(self._on_params)
 
-        self.pub_json = self.create_publisher(String, '~/detections_json', 10)
-        self.pub_aruco = self.create_publisher(String, '~/aruco_markers', 10)
-        self.pub_jpg = self.create_publisher(
-            CompressedImage, '~/annotated_image/compressed',
-            qos_profile_sensor_data)
-        self.pub_det = self.create_publisher(
-            Detection2DArray, '~/detections', 10) if HAVE_VISION_MSGS else None
+        self.pub_target = self.create_publisher(PoseStamped,
+                                                '~/target_pose', 10)
+        self.pub_target_json = self.create_publisher(String,
+                                                     '~/target_json', 10)
+        self.pub_tray = self.create_publisher(PoseStamped, '~/tray_pose', 10)
+        self.pub_pieces = self.create_publisher(
+            Detection3DArray, str(self.param('localiser_topic')), 10) \
+            if HAVE_VISION_MSGS else None
+        self.tf_out = TransformBroadcaster(self)
+        # camera 1 keeps the original topic names; camera 2 uses ~/cam2/...
+        self.pubs = []
+        for i in range(NUM_SOURCES):
+            ns = '~/' if i == 0 else f'~/cam{i + 1}/'
+            self.pubs.append({
+                'json': self.create_publisher(
+                    String, ns + 'detections_json', 10),
+                'aruco': self.create_publisher(
+                    String, ns + 'aruco_markers', 10),
+                'jpg': self.create_publisher(
+                    CompressedImage, ns + 'annotated_image/compressed',
+                    qos_profile_sensor_data),
+                'det': self.create_publisher(
+                    Detection2DArray, ns + 'detections', 10)
+                if HAVE_VISION_MSGS else None,
+                'frame_id': 'camera' if i == 0 else f'camera{i + 1}',
+            })
 
         self.yolo = None
         if self.get_parameter('backend').value == 'yolo' and YoloBackend:
@@ -177,6 +289,17 @@ class FastenerRosNode(Node):
 
     def _on_params(self, params):
         for p in params:
+            if p.name in self.roles:
+                self.roles[p.name] = bool(p.value)
+            if p.name.startswith('white_rect_') and \
+                    hasattr(self.wparams, p.name[len('white_rect_'):]):
+                field = p.name[len('white_rect_'):]
+                cur = getattr(self.wparams, field)
+                try:
+                    setattr(self.wparams, field, type(cur)(p.value))
+                except (TypeError, ValueError):
+                    return SetParametersResult(
+                        successful=False, reason=f'bad value for {p.name}')
             if p.name in self._ARUCO_MAP:
                 field = self._ARUCO_MAP[p.name]
                 cur = getattr(self.aparams, field)
@@ -194,8 +317,107 @@ class FastenerRosNode(Node):
                         successful=False, reason=f'bad value for {p.name}')
         return SetParametersResult(successful=True)
 
+    def param(self, name):
+        return self.get_parameter(name).value
+
+    def _pose_msg(self, x_mm, y_mm, z_mm, q):
+        msg = PoseStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = str(self.param('global_frame'))
+        msg.pose.position.x = x_mm / 1000.0
+        msg.pose.position.y = y_mm / 1000.0
+        msg.pose.position.z = z_mm / 1000.0
+        (msg.pose.orientation.x, msg.pose.orientation.y,
+         msg.pose.orientation.z, msg.pose.orientation.w) = q
+        return msg
+
+    def _tf(self, parent, child, x_mm, y_mm, z_mm, q):
+        t = TransformStamped()
+        t.header.stamp = self.get_clock().now().to_msg()
+        t.header.frame_id = str(parent)
+        t.child_frame_id = str(child)
+        t.transform.translation.x = x_mm / 1000.0
+        t.transform.translation.y = y_mm / 1000.0
+        t.transform.translation.z = z_mm / 1000.0
+        (t.transform.rotation.x, t.transform.rotation.y,
+         t.transform.rotation.z, t.transform.rotation.w) = q
+        self.tf_out.sendTransform(t)
+
+    @staticmethod
+    def _yaw_q(deg):
+        h = math.radians(deg) / 2
+        return (0.0, 0.0, math.sin(h), math.cos(h))
+
+    def publish_tray(self, pose):
+        """Tray frame = marker 0's centre on the tray surface, x towards
+        marker 3, z up. Topic + TF global_frame -> tray_frame."""
+        z = float(self.param('pick_z_mm'))
+        q = self._yaw_q(pose.angle)
+        self.pub_tray.publish(self._pose_msg(pose.ox, pose.oy, z, q))
+        self._tf(self.param('global_frame'), self.param('tray_frame'),
+                 pose.ox, pose.oy, z, q)
+
+    def publish_target(self, result):
+        """One piece at a time (screws -> bolts -> washers)."""
+        t = result.get('target')
+        saved = self.recorder.piece_info()
+        self.pub_target_json.publish(String(data=json.dumps({
+            'target': t, 'remaining': result.get('remaining'),
+            'tray': result.get('tray'), 'camera1': result.get('camera1'),
+            'status': result.get('status'), 'saved_piece': saved})))
+        tray_f = self.param('tray_frame')
+        self.publish_pieces(result, tray_f)
+        if t is not None:
+            # TF tray -> target (yaw = the screw's direction, 0 otherwise)
+            lx, ly = t['local_mm']
+            self._tf(tray_f, self.param('target_frame'), lx, ly, 0.0,
+                     self._yaw_q(t.get('local_angle_deg', 0.0)))
+        # the robot only gets a target that has settled (same numbers as
+        # piece_global_coord.txt): not while the piece or tray is moving
+        if saved['valid']:
+            gx, gy = saved['global_mm']
+            self.pub_target.publish(self._pose_msg(
+                gx, gy, float(self.param('pick_z_mm')),
+                pick_quaternion(saved['global_angle_deg'])))
+        cam = result.get('camera1')
+        if cam is not None:
+            # where camera 1 is, seen from the tray (optical frame: z
+            # looking down into the tray, x = picture right)
+            self._tf(tray_f, self.param('camera1_frame'), cam['xy_mm'][0],
+                     cam['xy_mm'][1], float(self.param('cam1_height_mm')),
+                     pick_quaternion(cam['yaw_deg']))
+
+    def publish_pieces(self, result, tray_f):
+        """All pieces camera 1 sees, tray-local metres, as Detection3DArray
+        (what task_manager reads: it picks the most confident one and counts
+        them to check a pick worked). Only sent while the tray markers are
+        seen, so a covered tray never reads as an empty one."""
+        if self.pub_pieces is None or 'tray_markers_seen' not in result:
+            return
+        msg = Detection3DArray()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = str(tray_f)
+        for p in result.get('pieces', []):
+            lx, ly = p['local_mm']
+            q = self._yaw_q(p.get('local_angle_deg', 0.0))
+            hyp = ObjectHypothesisWithPose()
+            hyp.hypothesis.class_id = p['label']
+            hyp.hypothesis.score = float(p['score'])
+            hyp.pose.pose.position.x = lx / 1000.0
+            hyp.pose.pose.position.y = ly / 1000.0
+            (hyp.pose.pose.orientation.x, hyp.pose.pose.orientation.y,
+             hyp.pose.pose.orientation.z, hyp.pose.pose.orientation.w) = q
+            det = Detection3D()
+            det.header = msg.header
+            det.id = p['label']
+            det.bbox.center = hyp.pose.pose
+            det.results.append(hyp)
+            msg.detections.append(det)
+        self.pub_pieces.publish(msg)
+
     def publish(self, dets, annotated, latency_ms, stamp_sec, smoother=None,
-                markers=()):
+                markers=(), cam=0, extra=None):
+        pubs = self.pubs[cam]
         counts = {c: 0 for c in ALL_CLASSES}
         items = []
         for d in dets:
@@ -205,25 +427,28 @@ class FastenerRosNode(Node):
                           'info': {k: (round(v, 4) if isinstance(v, float)
                                        else v) for k, v in d.info.items()}})
         steady = smoother.update(counts) if smoother is not None else counts
-        data = {'stamp': stamp_sec,
+        data = {'stamp': stamp_sec, 'camera': cam + 1,
                 'backend': 'yolo' if self.yolo else 'classical',
                 'latency_ms': round(latency_ms, 1),
                 'counts': counts, 'steady_counts': steady,
                 'detections': items,
                 'aruco': [m.to_dict() for m in markers]}
-        self.pub_json.publish(String(data=json.dumps(data)))
-        self.pub_aruco.publish(String(data=json.dumps(
-            {'stamp': stamp_sec, 'markers': data['aruco']})))
+        if extra:
+            data.update(extra)
+        pubs['json'].publish(String(data=json.dumps(data)))
+        pubs['aruco'].publish(String(data=json.dumps(
+            {'stamp': stamp_sec, 'camera': cam + 1,
+             'markers': data['aruco']})))
         header = None
-        if self.pub_det is not None or \
-                self.pub_jpg.get_subscription_count() > 0:
+        if pubs['det'] is not None or \
+                pubs['jpg'].get_subscription_count() > 0:
             header = Header()
             header.stamp = self.get_clock().now().to_msg()
-            header.frame_id = 'camera'
-        if self.pub_det is not None:
-            self.pub_det.publish(DetectorNode._to_vision_msgs(dets, header))
-        if self.pub_jpg.get_subscription_count() > 0:
-            self.pub_jpg.publish(to_jpeg_msg(annotated, header))
+            header.frame_id = pubs['frame_id']
+        if pubs['det'] is not None:
+            pubs['det'].publish(DetectorNode._to_vision_msgs(dets, header))
+        if pubs['jpg'].get_subscription_count() > 0:
+            pubs['jpg'].publish(to_jpeg_msg(annotated, header))
         return data
 
 
@@ -237,15 +462,33 @@ STALE_GRAB_S = 0.004
 MAX_STALE_RUN = 8
 
 
+class _SharedFinder:
+    """Hands the tray locator the rectangle the part finder already found
+    this check, instead of searching twice."""
+
+    def __init__(self, finder):
+        self.finder = finder
+
+    def update(self, frame):
+        return self.finder.last
+
+
 class Worker(QtCore.QObject):
     result = Signal(object, dict)   # image to show, info dict
     finished = Signal(str)          # reason
     shrinking = Signal(int, int)    # frames done, total (0, 0 = finished)
 
-    def __init__(self, ros: FastenerRosNode):
+    def __init__(self, ros: FastenerRosNode, cam: int = 0):
         super().__init__()
         self.ros = ros
+        self.cam = cam                  # 0 = source 1, 1 = second webcam
         self.classifier = FastenerClassifier(ros.cparams)
+        self.work_area = WorkAreaFinder(ros.wparams)
+        param = getattr(ros, 'param', None) or \
+            (lambda n: ros.get_parameter(n).value)
+        self.tray_loc = TrayLocator(param)
+        self.part_loc = PartLocator(param, lambda: ros.tray_pose)
+        self._loc = {}
         self.aruco = ArucoDetector(ros.aparams)
         self.thread = None
         self.stop_flag = threading.Event()
@@ -292,10 +535,53 @@ class Worker(QtCore.QObject):
             if fps > 0:
                 cap.set(cv2.CAP_PROP_FPS, fps)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # not every driver obeys
+            got = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                   int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            if w > 0 and h > 0 and got != (w, h):
+                self.ros.get_logger().warn(
+                    f'camera {self.cam + 1} ({source}) does not support '
+                    f'{w}x{h}, using '
+                    f'{got[0]}x{got[1]} instead')
+            else:
+                self.ros.get_logger().info(
+                    f'camera {self.cam + 1} ({source}) resolution '
+                    f'{got[0]}x{got[1]}')
         return cap, is_cam
+
+    @property
+    def detect_parts(self):
+        return self.ros.roles.get(f'cam{self.cam + 1}_detect_parts', True)
+
+    @property
+    def white_rect_only(self):
+        return self.ros.roles.get(f'cam{self.cam + 1}_white_rect_only', False)
+
+    @property
+    def find_tray(self):
+        return self.ros.roles.get(f'cam{self.cam + 1}_find_tray', False)
+
+    @property
+    def coordinates(self):
+        return self.detect_parts and self.white_rect_only and \
+            self.ros.roles.get(f'cam{self.cam + 1}_coordinates', False)
+
+    def _extra(self):
+        """Extra JSON fields: what was looked for, and where."""
+        out = {'parts_enabled': bool(self.detect_parts)}
+        out.update(self._loc)
+        if self.detect_parts and self.white_rect_only:
+            q = self.work_area.last
+            out['work_area'] = None if q is None else \
+                [[round(float(x), 1), round(float(y), 1)] for x, y in q]
+            out['work_area_seen'] = bool(self.work_area.found_now)
+        return out
 
     def _run(self, source):
         self.smoother.reset()
+        self.work_area.reset()
+        self.tray_loc.reset()
+        self.part_loc.reset()
+        self._loc = {}
         # ---- shrink a big video file once (cached for later runs) ----
         if self.shrink and not source.startswith('camera:') and \
                 needs_shrink(source, self.max_width):
@@ -337,24 +623,91 @@ class Worker(QtCore.QObject):
         return frame
 
     def _detect(self, frame):
+        """Detection, then coordinates (tray pose / part positions)."""
+        t0 = time.perf_counter()
+        dets, markers, _ = self._detect_parts(frame)
+        loc = {}
+        try:
+            rec = self.ros.recorder
+            rec.set_dir(str(self.ros.param('coord_output_dir')))
+            if self.find_tray:
+                loc = self.tray_loc.update(frame, markers, self.tray_finder)
+                seen = self.tray_loc.pose is not None and \
+                    self.tray_loc.status.startswith('ok')
+                if seen:
+                    self.ros.tray_pose = self.tray_loc.pose
+                    self.ros.publish_tray(self.tray_loc.pose)
+                # tray_global_coord.txt (handles the tray being moved)
+                rec.update_tray(self.tray_loc.pose if seen else None)
+            if self.coordinates:
+                coords = self.part_loc.update(frame, dets, markers)
+                # piece_global_coord.txt (handles the piece being moved)
+                rec.update_piece(coords.get('target') if str(
+                    coords.get('status', '')).startswith('ok') else None)
+                loc = {'coords': coords}
+                self.ros.publish_target(coords)
+        except Exception as e:      # never let maths stop the video
+            self.ros.get_logger().error(
+                f'camera {self.cam + 1}: coordinates failed: {e}')
+        self._loc = loc
+        return dets, markers, (time.perf_counter() - t0) * 1000.0
+
+    @property
+    def tray_finder(self):
+        # camera 2 may also look for parts inside the rectangle: share the
+        # finder then, otherwise use its own
+        if self.detect_parts and self.white_rect_only:
+            return _SharedFinder(self.work_area)
+        if not hasattr(self, '_tray_finder'):
+            self._tray_finder = WorkAreaFinder(self.ros.wparams)
+        return self._tray_finder
+
+    def _detect_parts(self, frame):
         """ArUco markers first, then fasteners (ignoring the marker
         squares). Returns detections, markers, detect time (ms)."""
         t0 = time.perf_counter()
         markers = self.aruco.detect(frame)
+        if not self.detect_parts:           # e.g. camera 2: markers only
+            self.classifier.last_mask = None
+            return [], markers, (time.perf_counter() - t0) * 1000.0
         exclude = self.aruco.marker_mask(frame.shape, markers) \
             if markers else None
+        inside = None
+        if self.white_rect_only:
+            quad = self.work_area.update(frame)
+            if quad is None:                # no white rectangle: no parts
+                self.classifier.last_mask = None
+                return [], markers, (time.perf_counter() - t0) * 1000.0
+            inside = self.work_area.inside_mask(frame.shape, quad)
+            # everything outside the rectangle is ignored (painted over
+            # with the paper colour, like the ArUco markers)
+            outside = cv2.bitwise_not(inside)
+            exclude = outside if exclude is None else \
+                cv2.bitwise_or(exclude, outside)
         if self.ros.yolo is not None:
             dets = self.ros.yolo.detect(frame)
         else:
             dets = self.classifier.detect(frame, exclude)
+        if inside is not None:
+            dets = WorkAreaFinder.keep_inside(dets, inside)
         return dets, markers, (time.perf_counter() - t0) * 1000.0
 
     def _draw(self, frame, dets, markers):
         """Returns (image to show, annotated image)."""
         if self.view == 'Raw':
             return frame, frame
-        annotated = draw_markers(draw_detections(frame.copy(), dets),
-                                 markers)
+        if self.detect_parts:
+            annotated = draw_detections(frame.copy(), dets)
+            if self.white_rect_only:
+                draw_work_area(annotated, self.work_area.last,
+                               self.work_area.found_now)
+        else:
+            annotated = frame.copy()
+        annotated = draw_markers(annotated, markers)
+        if self.find_tray:
+            self.tray_loc.draw(annotated)
+        if self.coordinates:
+            self.part_loc.draw(annotated)
         shown = annotated
         if self.view == 'Threshold mask' and \
                 self.classifier.last_mask is not None:
@@ -405,7 +758,8 @@ class Worker(QtCore.QObject):
             t_draw = time.perf_counter()
 
             data = self.ros.publish(dets, annotated, det_ms, pos / fps,
-                                    self.smoother, markers)
+                                    self.smoother, markers, cam=self.cam,
+                                    extra=self._extra())
             done_count += 1
             rate_n += 1
             now = time.monotonic()
@@ -466,9 +820,11 @@ class Worker(QtCore.QObject):
                     draw_ms = (time.perf_counter() - t1) * 1000.0
                     data = self.ros.publish(dets, annotated, det_ms,
                                             time.time(), self.smoother,
-                                            markers)
+                                            markers, cam=self.cam,
+                                            extra=self._extra())
                 except Exception as e:      # keep the preview alive
-                    self.ros.get_logger().error(f'detection failed: {e}')
+                    self.ros.get_logger().error(
+                        f'camera {self.cam + 1}: detection failed: {e}')
                     with lock:
                         state['busy'] = False
                     continue
@@ -574,66 +930,128 @@ class Worker(QtCore.QObject):
 # Qt window
 # ---------------------------------------------------------------------- #
 class MainWindow(QtWidgets.QMainWindow):
+    """One or two sources at once. Source 1 is a webcam or a video file;
+    source 2 (optional) is a second webcam. Each has its own worker,
+    picture, counts column and ROS topics."""
+
     def __init__(self, ros: FastenerRosNode):
         super().__init__()
         self.ros = ros
-        self.worker = Worker(ros)
-        self.worker.result.connect(self._on_result)
-        self.worker.finished.connect(self._on_finished)
+        base_pt = self.font().pointSizeF()
+        if base_pt <= 0:
+            base_pt = 10.0
+        self._name_pt = round(base_pt * 1.15, 1)    # part names
+        self._count_pt = round(base_pt * 1.6, 1)    # big count numbers
+        self._small_pt = round(base_pt * 0.85, 1)   # '(this frame N)'
+        self._title_pt = round(base_pt * 1.05, 1)   # 'Camera 1: ...'
+
+        self.workers = [Worker(ros, cam=i) for i in range(NUM_SOURCES)]
+        self.worker = self.workers[0]               # source 1 (cam or file)
+        for i, w in enumerate(self.workers):
+            w.result.connect(
+                lambda img, info, i=i: self._on_result(i, img, info))
+            w.finished.connect(lambda reason, i=i: self._on_finished(i, reason))
         self.worker.shrinking.connect(self._on_shrinking)
         self.setWindowTitle('Fastener Detector')
-        self.resize(1200, 720)
-        self.last_frame = None
-        self._last_data = None
+        self.last_frames = [None] * NUM_SOURCES
+        self._last_data = [None] * NUM_SOURCES
+        self._details = [[] for _ in range(NUM_SOURCES)]
+        self._timing = [''] * NUM_SOURCES
+        self._names = [''] * NUM_SOURCES
+        self.two_running = False
 
-        # ---- video area ----
-        self.video = QtWidgets.QLabel('No video - choose a source and press '
-                                      'Start')
-        self.video.setAlignment(QtCore.Qt.AlignCenter)
-        self.video.setMinimumSize(480, 360)
-        self.video.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
-                                 QtWidgets.QSizePolicy.Expanding)
-        self.video.setStyleSheet('background:#202020;color:#aaa;')
+        # ---- video area: one pane per source ----
+        em = self.fontMetrics().height()   # scales with the system font / DPI
+        self.videos, self.video_titles, self.video_panes = [], [], []
+        self.video_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.video_split.setChildrenCollapsible(False)
+        for i in range(NUM_SOURCES):
+            title = QtWidgets.QLabel(f'Camera {i + 1}')
+            title.setStyleSheet(f'font-weight:bold;font-size:{self._title_pt}pt;')
+            vid = QtWidgets.QLabel(
+                'No video - choose a source and press Start' if i == 0 else
+                'Second webcam - tick "2nd webcam" and press Start')
+            vid.setAlignment(QtCore.Qt.AlignCenter)
+            vid.setWordWrap(True)
+            vid.setMinimumSize(12 * em, 9 * em)
+            vid.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                              QtWidgets.QSizePolicy.Expanding)
+            vid.setStyleSheet('background:#202020;color:#aaa;')
+            pane = QtWidgets.QWidget()
+            pl = QtWidgets.QVBoxLayout(pane)
+            pl.setContentsMargins(0, 0, 0, 0)
+            pl.addWidget(title)
+            pl.addWidget(vid, 1)
+            self.video_split.addWidget(pane)
+            self.videos.append(vid)
+            self.video_titles.append(title)
+            self.video_panes.append(pane)
+        self.video_split.splitterMoved.connect(lambda *_: self._repaint_all())
+        self.video = self.videos[0]
+
         self.view_combo = QtWidgets.QComboBox()
         self.view_combo.addItems(VIEWS)
         self.view_combo.currentTextChanged.connect(
-            lambda v: setattr(self.worker, 'view', v))
+            lambda v: self._set_all('view', v))
+        self.layout_combo = QtWidgets.QComboBox()
+        self.layout_combo.addItem('Side by side', QtCore.Qt.Horizontal)
+        self.layout_combo.addItem('Stacked', QtCore.Qt.Vertical)
+        self.layout_combo.setToolTip('How two cameras are arranged')
+        self.layout_combo.currentIndexChanged.connect(self._layout_changed)
         self.progress = QtWidgets.QProgressBar()
         self.progress.setFormat('')
         left = QtWidgets.QVBoxLayout()
-        left.addWidget(self.video, 1)
+        left.addWidget(self.video_split, 1)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel('View:'))
         row.addWidget(self.view_combo)
+        row.addWidget(self.layout_combo)
         row.addWidget(self.progress, 1)
         left.addLayout(row)
 
         # ---- source group ----
+        def cam_combo():
+            c = QtWidgets.QComboBox()
+            c.setSizeAdjustPolicy(
+                QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            c.setMinimumContentsLength(12)
+            c.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                            QtWidgets.QSizePolicy.Fixed)
+            return c
+
         self.rb_cam = QtWidgets.QRadioButton('Webcam')
         self.rb_file = QtWidgets.QRadioButton('Video file')
         self.rb_cam.setChecked(True)
-        self.cam_combo = QtWidgets.QComboBox()
+        self.cam_combo = cam_combo()
+        self.cam2_cb = QtWidgets.QCheckBox('2nd webcam')
+        self.cam2_cb.setToolTip(
+            'Run a second webcam at the same time, with its own picture,\n'
+            'counts and ROS topics (/fastener_detector/cam2/...).\n'
+            'Tip: plug the two cameras into different USB ports/hubs.')
+        self.cam2_cb.toggled.connect(self._cam2_toggled)
+        self.cam2_combo = cam_combo()
         self.cam_refresh = QtWidgets.QPushButton('Refresh')
         self.cam_refresh.clicked.connect(self.refresh_cameras)
         self.file_edit = QtWidgets.QLineEdit()
+        self.file_edit.setMinimumWidth(6 * em)
         self.file_edit.setPlaceholderText('/path/to/video.mp4')
         self.file_btn = QtWidgets.QPushButton('Browse...')
         self.file_btn.clicked.connect(self._browse)
         self.loop_cb = QtWidgets.QCheckBox('Loop')
         self.loop_cb.setChecked(True)
-        self.loop_cb.toggled.connect(lambda v: setattr(self.worker, 'loop', v))
+        self.loop_cb.toggled.connect(lambda v: self._set_all('loop', v))
         self.realtime_cb = QtWidgets.QCheckBox('Normal speed')
         self.realtime_cb.setToolTip('Unticked: run through the video as fast '
                                     'as the computer allows')
         self.realtime_cb.setChecked(True)
         self.realtime_cb.toggled.connect(
-            lambda v: setattr(self.worker, 'realtime', v))
+            lambda v: self._set_all('realtime', v))
         self.every_spin = QtWidgets.QSpinBox()
         self.every_spin.setRange(1, 300)
         self.every_spin.setValue(self.worker.every)
         self.every_spin.setSuffix(' frames')
         self.every_spin.valueChanged.connect(
-            lambda v: setattr(self.worker, 'every', v))
+            lambda v: self._set_all('every', v))
         self.width_combo = QtWidgets.QComboBox()
         for wv in (480, 640, 800, 960, 1280, 1920):
             self.width_combo.addItem(f'{wv} px', wv)
@@ -665,7 +1083,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.smooth_spin.setToolTip(
             'Counts show the most common result over this many checks,\n'
             'so one bad frame does not make them jump. 1 = no smoothing.')
-        self.smooth_spin.valueChanged.connect(self.worker.smoother.set_n)
+        self.smooth_spin.valueChanged.connect(
+            lambda v: [w.smoother.set_n(v) for w in self.workers])
         self.pale_cb = QtWidgets.QCheckBox('Find pale washers')
         self.pale_cb.setToolTip(
             'Extra search for washers that are nearly the same colour as\n'
@@ -673,6 +1092,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pale_cb.setChecked(bool(ros.cparams.find_pale_washers))
         self.pale_cb.toggled.connect(
             lambda v: setattr(self.ros.cparams, 'find_pale_washers', bool(v)))
+        self.rect_cb = QtWidgets.QCheckBox(
+            'Cam 1: only inside white rectangle')
+        self.rect_cb.setToolTip(
+            'Camera 1 finds the white rectangle (sheet of paper) and only\n'
+            'looks for screws, bolts and washers inside it (green outline).\n'
+            'No rectangle in view = no parts counted.')
+        self.rect_cb.setChecked(ros.roles['cam1_white_rect_only'])
+        self.rect_cb.toggled.connect(
+            lambda v: self._set_role('cam1_white_rect_only', v))
+        self.cam2_parts_cb = QtWidgets.QCheckBox(
+            'Cam 2: look for screws/bolts/washers')
+        self.cam2_parts_cb.setToolTip(
+            'Unticked: camera 2 only looks for ArUco markers.')
+        self.cam2_parts_cb.setChecked(ros.roles['cam2_detect_parts'])
+        self.cam2_parts_cb.toggled.connect(
+            lambda v: self._set_role('cam2_detect_parts', v))
         self.shrink_cb = QtWidgets.QCheckBox('Shrink video first')
         self.shrink_cb.setToolTip(
             'Make a small copy of big video files once (cached in\n'
@@ -687,6 +1122,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_pause.clicked.connect(self._pause)
         self.btn_stop.clicked.connect(self._stop)
         self.btn_start.setStyleSheet('font-weight:bold;')
+        # ---- the two coordinate windows (one target at a time) ----
+        self.local_win = TargetWindow('local')
+        self.global_win = TargetWindow('global')
+        self.btn_coords = QtWidgets.QPushButton('Coordinate windows')
+        self.btn_coords.setToolTip(
+            'Show the next piece to pick in tray (camera 1) and global\n'
+            '(robot) coordinates. Screws first, then bolts, then washers.')
+        self.btn_coords.clicked.connect(self._show_coord_windows)
         for rb in (self.rb_cam, self.rb_file):
             rb.toggled.connect(self._mode_changed)
 
@@ -694,55 +1137,71 @@ class MainWindow(QtWidgets.QMainWindow):
         g.addWidget(self.rb_cam, 0, 0)
         g.addWidget(self.cam_combo, 0, 1)
         g.addWidget(self.cam_refresh, 0, 2)
-        g.addWidget(self.rb_file, 1, 0)
-        g.addWidget(self.file_edit, 1, 1)
-        g.addWidget(self.file_btn, 1, 2)
+        g.addWidget(self.cam2_cb, 1, 0)
+        g.addWidget(self.cam2_combo, 1, 1)
+        g.addWidget(self.rb_file, 2, 0)
+        g.addWidget(self.file_edit, 2, 1)
+        g.addWidget(self.file_btn, 2, 2)
         opts = QtWidgets.QHBoxLayout()
         opts.addWidget(self.loop_cb)
         opts.addWidget(self.realtime_cb)
         opts.addStretch(1)
-        g.addLayout(opts, 2, 1, 1, 2)
-        g.addWidget(self.shrink_cb, 3, 1, 1, 2)
-        g.addWidget(QtWidgets.QLabel('Check every'), 4, 0)
-        g.addWidget(self.every_spin, 4, 1)
-        g.addWidget(QtWidgets.QLabel('Max width'), 5, 0)
-        g.addWidget(self.width_combo, 5, 1)
-        g.addWidget(QtWidgets.QLabel('Min confidence'), 6, 0)
-        g.addWidget(self.conf_spin, 6, 1)
-        g.addWidget(QtWidgets.QLabel('Steady counts'), 7, 0)
-        g.addWidget(self.smooth_spin, 7, 1)
-        g.addWidget(self.pale_cb, 8, 1, 1, 2)
+        g.addLayout(opts, 3, 1, 1, 2)
+        g.addWidget(self.shrink_cb, 4, 1, 1, 2)
+        g.addWidget(QtWidgets.QLabel('Check every'), 5, 0)
+        g.addWidget(self.every_spin, 5, 1)
+        g.addWidget(QtWidgets.QLabel('Max width'), 6, 0)
+        g.addWidget(self.width_combo, 6, 1)
+        g.addWidget(QtWidgets.QLabel('Min confidence'), 7, 0)
+        g.addWidget(self.conf_spin, 7, 1)
+        g.addWidget(QtWidgets.QLabel('Steady counts'), 8, 0)
+        g.addWidget(self.smooth_spin, 8, 1)
+        g.addWidget(self.pale_cb, 9, 1, 1, 2)
+        g.addWidget(self.rect_cb, 10, 0, 1, 3)
+        g.addWidget(self.cam2_parts_cb, 11, 0, 1, 3)
         btns = QtWidgets.QHBoxLayout()
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             btns.addWidget(b)
-        g.addLayout(btns, 9, 0, 1, 3)
+        g.addLayout(btns, 12, 0, 1, 3)
+        g.addWidget(self.btn_coords, 13, 0, 1, 3)
         g.setColumnStretch(1, 1)
         src_box = QtWidgets.QGroupBox('Source')
         src_box.setLayout(g)
 
-        # ---- counts group ----
+        # ---- counts group: one column per camera ----
         counts = QtWidgets.QGridLayout()
-        self.count_labels = {}
-        for i, cls in enumerate(TARGET_CLASSES):
-            b, gr, r = CLASS_COLOURS[cls]
-            name = QtWidgets.QLabel(cls.replace('_', ' ').title())
+        self.count_hdrs = []
+        for i in range(NUM_SOURCES):
+            h = QtWidgets.QLabel(f'Cam {i + 1}')
+            h.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            h.setStyleSheet('color:#888;font-weight:bold;')
+            counts.addWidget(h, 0, i + 1)
+            self.count_hdrs.append(h)
+
+        def num_label():
+            n = QtWidgets.QLabel('0')
+            n.setStyleSheet(f'font-size:{self._count_pt}pt;font-weight:bold;')
+            n.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            return n
+
+        self.count_labels = {}     # class -> [label per camera]
+        rows = [(cls, CLASS_COLOURS[cls]) for cls in TARGET_CLASSES]
+        rows.append(('aruco', (255, 0, 255)))
+        for r_i, (cls, (b, gr, r)) in enumerate(rows, start=1):
+            text = 'ArUco markers' if cls == 'aruco' else \
+                cls.replace('_', ' ').title()
+            name = QtWidgets.QLabel(text)
             name.setStyleSheet(f'color:rgb({r},{gr},{b});font-weight:bold;'
-                               'font-size:15px;')
-            num = QtWidgets.QLabel('0')
-            num.setStyleSheet('font-size:22px;font-weight:bold;')
-            num.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-            counts.addWidget(name, i, 0)
-            counts.addWidget(num, i, 1)
-            self.count_labels[cls] = num
-        name = QtWidgets.QLabel('ArUco markers')
-        name.setStyleSheet('color:rgb(255,0,255);font-weight:bold;'
-                           'font-size:15px;')
-        self.aruco_count = QtWidgets.QLabel('0')
-        self.aruco_count.setStyleSheet('font-size:22px;font-weight:bold;')
-        self.aruco_count.setAlignment(QtCore.Qt.AlignRight |
-                                      QtCore.Qt.AlignVCenter)
-        counts.addWidget(name, len(TARGET_CLASSES), 0)
-        counts.addWidget(self.aruco_count, len(TARGET_CLASSES), 1)
+                               f'font-size:{self._name_pt}pt;')
+            counts.addWidget(name, r_i, 0)
+            labels = []
+            for i in range(NUM_SOURCES):
+                n = num_label()
+                counts.addWidget(n, r_i, i + 1)
+                labels.append(n)
+            self.count_labels[cls] = labels
+        self.aruco_counts = self.count_labels.pop('aruco')
+        counts.setColumnStretch(0, 1)
         cnt_box = QtWidgets.QGroupBox('Parts counted (steady)')
         cnt_box.setLayout(counts)
 
@@ -790,6 +1249,53 @@ class MainWindow(QtWidgets.QMainWindow):
         aruco_box = QtWidgets.QGroupBox('ArUco markers')
         aruco_box.setLayout(ag)
 
+        # ---- target group: the ONE piece to pick next ----
+        def val_label(mono=True, big=False):
+            lbl = QtWidgets.QLabel('–')
+            style = 'font-family:monospace;' if mono else ''
+            if big:
+                style += (f'font-size:{self._count_pt}pt;'
+                          'font-weight:bold;')
+            lbl.setStyleSheet(style)
+            lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            return lbl
+        self.tgt_kind = val_label(mono=False, big=True)
+        self.tgt_local = val_label()
+        self.tgt_global = val_label(big=True)
+        self.tgt_remaining = val_label(mono=False)
+        self.tgt_markers = val_label()
+        self.tgt_saved = val_label(mono=False)
+        self.tgt_saved.setWordWrap(True)
+        self.tgt_status = QtWidgets.QLabel('')
+        self.tgt_status.setWordWrap(True)
+        self.tgt_status.setStyleSheet(f'color:#c80;'
+                                      f'font-size:{self._small_pt}pt;')
+        tg = QtWidgets.QGridLayout()
+        for r, (name, w) in enumerate((
+                ('Next', self.tgt_kind),
+                ('Tray (local)', self.tgt_local),
+                ('Global', self.tgt_global),
+                ('Left', self.tgt_remaining),
+                ('Tray markers\n(camera 2)', self.tgt_markers),
+                ('Saved to\nfiles', self.tgt_saved))):
+            n = QtWidgets.QLabel(name)
+            n.setStyleSheet('color:#888;')
+            n.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+            tg.addWidget(n, r, 0)
+            tg.addWidget(w, r, 1)
+        tg.addWidget(self.tgt_status, 6, 0, 1, 2)
+        tg.setColumnStretch(1, 1)
+        tgt_box = QtWidgets.QGroupBox(
+            'Target  (screw -> bolt -> washer, mm)')
+        tgt_box.setToolTip(
+            'Camera 1 picks ONE piece: screws first, then bolts (nuts), '
+            'then washers,\nnearest the robot first. Tray (local) = mm '
+            'from the centre of marker 0.\nGlobal = robot mm (base marker '
+            '= (0,0)), from camera 2.')
+        tgt_box.setLayout(tg)
+        self._tgt_coords = None      # last camera 1 'coords'
+        self._tgt_cam2 = None        # last camera 2 tray data
+
         self.det_list = QtWidgets.QListWidget()
         list_box = QtWidgets.QGroupBox('Details')
         lb = QtWidgets.QVBoxLayout()
@@ -798,14 +1304,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.timing_lbl = QtWidgets.QLabel('')
         self.timing_lbl.setStyleSheet('font-family:monospace;')
+        self.timing_lbl.setWordWrap(True)
         self.state_lbl = QtWidgets.QLabel('Idle')
         self.state_lbl.setWordWrap(True)
 
         right = QtWidgets.QVBoxLayout()
         right.addWidget(src_box)
+        right.addWidget(tgt_box)
         right.addWidget(aruco_box)
         right.addWidget(cnt_box)
-        list_box.setMinimumHeight(140)
+        list_box.setMinimumHeight(8 * em)
         right.addWidget(list_box, 1)
         right.addWidget(self.timing_lbl)
         right.addWidget(self.state_lbl)
@@ -816,37 +1324,143 @@ class MainWindow(QtWidgets.QMainWindow):
         right_w.setWidget(inner)
         right_w.setWidgetResizable(True)
         right_w.setFrameShape(QtWidgets.QFrame.NoFrame)
-        right_w.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        right_w.setFixedWidth(420)
+        right_w.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        # wide enough for every control at the current font / DPI scale
+        panel_w = inner.sizeHint().width() + \
+            right_w.verticalScrollBar().sizeHint().width() + 4
+        right_w.setMinimumWidth(min(panel_w, 30 * em))
 
-        central = QtWidgets.QWidget()
-        lay = QtWidgets.QHBoxLayout(central)
-        lay.addLayout(left, 1)
-        lay.addWidget(right_w)
-        self.setCentralWidget(central)
+        left_w = QtWidgets.QWidget()
+        left_w.setLayout(left)
+        left.setContentsMargins(6, 6, 0, 6)
+        # drag the divider to give the panel or the video more room
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        split.addWidget(left_w)
+        split.addWidget(right_w)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setChildrenCollapsible(False)
+        split.splitterMoved.connect(lambda *_: self._repaint_all())
+        self.setCentralWidget(split)
+
+        # start at ~85% of the screen, never bigger than it
+        scr = QtWidgets.QApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr is not None else \
+            QtCore.QRect(0, 0, 1280, 800)
+        win_w = min(int(avail.width() * 0.85),
+                    max(panel_w + 40 * em, int(avail.width() * 0.6)))
+        win_h = int(avail.height() * 0.85)
+        self.resize(win_w, win_h)
+        split.setSizes([max(win_w - panel_w, 16 * em), panel_w])
 
         self.refresh_cameras()
         self._mode_changed()
+        self._update_two_cam_ui()
+        self._show_parts_state()
+
+    # ---------------- helpers ----------------
+    def _show_coord_windows(self):
+        for w in (self.local_win, self.global_win):
+            w.show()
+            w.raise_()
+        g = self.geometry()
+        self.local_win.move(g.right() + 10, g.top())
+        self.global_win.move(g.right() + 10,
+                             g.top() + self.local_win.frameGeometry().height()
+                             + 10)
+
+    def _set_role(self, name, value):
+        self.ros.roles[name] = bool(value)
+        self._show_parts_state()
+
+    def _show_parts_state(self):
+        """'-' in the count column of a camera that isn't looking for
+        parts."""
+        for i in range(NUM_SOURCES):
+            on = self.ros.roles.get(f'cam{i + 1}_detect_parts', True)
+            for labels in self.count_labels.values():
+                if not on:
+                    labels[i].setText('–')
+                elif labels[i].text() == '–':
+                    labels[i].setText('0')
+
+    def _set_all(self, name, value):
+        for w in self.workers:
+            setattr(w, name, value)
+
+    def _running(self, i):
+        t = self.workers[i].thread
+        return t is not None and t.is_alive()
+
+    def _show_two(self):
+        """Second pane / column visible? (ticked, or still running)"""
+        return self.two_running or \
+            (self.cam2_cb.isChecked() and self.rb_cam.isChecked())
+
+    def _update_two_cam_ui(self):
+        two = self._show_two()
+        self.video_panes[1].setVisible(two)
+        self.video_titles[0].setVisible(two or bool(self._names[0]))
+        self.layout_combo.setVisible(two)
+        for h in self.count_hdrs:
+            h.setVisible(two)
+        for labels in list(self.count_labels.values()) + [self.aruco_counts]:
+            labels[1].setVisible(two)
+        self._refresh_details()
+        self._refresh_timing()
+        QtCore.QTimer.singleShot(0, self._repaint_all)
+
+    def _layout_changed(self, _):
+        self.video_split.setOrientation(self.layout_combo.currentData())
+        QtCore.QTimer.singleShot(0, self._repaint_all)
+
+    def _repaint_all(self):
+        for i, frame in enumerate(self.last_frames):
+            if frame is not None and self.videos[i].isVisible():
+                self.videos[i].setPixmap(
+                    bgr_to_qpixmap(frame, self.videos[i].size()))
 
     # ---------------- source controls ----------------
     def refresh_cameras(self):
-        self.cam_combo.clear()
+        keep = [self.cam_combo.currentData(), self.cam2_combo.currentData()]
         cams = list_cameras()
-        for name, src in cams:
-            self.cam_combo.addItem(name, src)
-        if not cams:
-            self.cam_combo.addItem('No cameras found', '')
+        for k, combo in enumerate((self.cam_combo, self.cam2_combo)):
+            combo.blockSignals(True)
+            combo.clear()
+            for name, src in cams:
+                combo.addItem(name, src)
+            if not cams:
+                combo.addItem('No cameras found', '')
+            i = combo.findData(keep[k]) if keep[k] else -1
+            if i < 0:
+                # default: first camera for 1, the next one for 2
+                i = min(k, max(0, combo.count() - 1))
+            combo.setCurrentIndex(i)
+            combo.blockSignals(False)
         self.statusBar().showMessage(f'{len(cams)} camera(s) found', 3000)
 
     def _mode_changed(self):
         cam = self.rb_cam.isChecked()
         self.cam_combo.setEnabled(cam)
         self.cam_refresh.setEnabled(cam)
+        self.cam2_cb.setEnabled(cam)
+        self.cam2_combo.setEnabled(cam and self.cam2_cb.isChecked())
+        self.cam2_parts_cb.setEnabled(cam and self.cam2_cb.isChecked())
         self.file_edit.setEnabled(not cam)
         self.file_btn.setEnabled(not cam)
         self.loop_cb.setEnabled(not cam)
         self.realtime_cb.setEnabled(not cam)
         self.shrink_cb.setEnabled(not cam)
+        self._update_two_cam_ui()
+
+    def _cam2_toggled(self, on):
+        self.cam2_combo.setEnabled(on and self.rb_cam.isChecked())
+        self.cam2_parts_cb.setEnabled(on and self.rb_cam.isChecked())
+        if on and self.cam2_combo.currentData() == \
+                self.cam_combo.currentData() and self.cam2_combo.count() > 1:
+            self.cam2_combo.setCurrentIndex(
+                1 if self.cam_combo.currentIndex() == 0 else 0)
+        self._update_two_cam_ui()
 
     def _browse(self):
         start = os.path.dirname(self.file_edit.text()) or \
@@ -858,11 +1472,25 @@ class MainWindow(QtWidgets.QMainWindow):
             self.rb_file.setChecked(True)
 
     def _start(self):
+        sources = []
         if self.rb_cam.isChecked():
             source = self.cam_combo.currentData() or ''
             if not source:
                 self.statusBar().showMessage('No camera selected', 4000)
                 return
+            sources.append((source, self.cam_combo.currentText()))
+            if self.cam2_cb.isChecked():
+                s2 = self.cam2_combo.currentData() or ''
+                if not s2:
+                    self.statusBar().showMessage('No 2nd camera selected',
+                                                 4000)
+                    return
+                if os.path.realpath(s2.split(':', 1)[1]) == \
+                        os.path.realpath(source.split(':', 1)[1]):
+                    self.statusBar().showMessage(
+                        'Pick two different cameras', 5000)
+                    return
+                sources.append((s2, self.cam2_combo.currentText()))
         else:
             source = os.path.abspath(os.path.expanduser(
                 self.file_edit.text().strip()))
@@ -870,18 +1498,50 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.statusBar().showMessage(f'File not found: {source}',
                                              5000)
                 return
+            sources.append((source, os.path.basename(source)))
+
+        for w in self.workers:
+            w.stop()
+        self.last_frames = [None] * NUM_SOURCES
+        self._last_data = [None] * NUM_SOURCES
+        self._details = [[] for _ in range(NUM_SOURCES)]
+        self._tgt_coords = self._tgt_cam2 = None
+        self._update_target_box()
+        self._timing = [''] * NUM_SOURCES
+        self._names = [''] * NUM_SOURCES
+        for labels in list(self.count_labels.values()) + [self.aruco_counts]:
+            for lbl in labels:
+                lbl.setText('0')
+        self._show_parts_state()
+        self.two_running = len(sources) > 1
+        for i, (src, name) in enumerate(sources):
+            self._names[i] = name
+            self.video_titles[i].setText(f'Camera {i + 1}: {name}'
+                                         if src.startswith('camera:')
+                                         else f'Video: {name}')
+            self.videos[i].clear()
+            self.videos[i].setText('Starting...')
         self.btn_pause.setText('Pause')
-        self.state_lbl.setText(f'Running: {source}')
-        self.worker.start(source)
+        self.state_lbl.setText('Running: ' + ', '.join(s for s, _ in sources))
+        self._update_two_cam_ui()
+        for i, (src, _) in enumerate(sources):
+            self.workers[i].start(src)
+        if self.ros.roles.get('cam1_coordinates') and \
+                not self.local_win.isVisible():
+            self._show_coord_windows()
 
     def _pause(self):
-        self.worker.paused = not self.worker.paused
-        self.btn_pause.setText('Resume' if self.worker.paused else 'Pause')
+        paused = not self.worker.paused
+        self._set_all('paused', paused)
+        self.btn_pause.setText('Resume' if paused else 'Pause')
 
     def _stop(self):
-        self.worker.stop()
+        for w in self.workers:
+            w.stop()
+        self.two_running = False
         self.btn_pause.setText('Pause')
         self.state_lbl.setText('Stopped')
+        self._update_two_cam_ui()
 
     def _conf_changed(self, value):
         # takes effect from the next check
@@ -890,9 +1550,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ros.yolo.conf = float(value)
 
     def _width_changed(self, _):
-        self.worker.max_width = int(self.width_combo.currentData())
-        if self.worker.thread is not None and \
-                self.worker.thread.is_alive() and self.rb_file.isChecked() and \
+        self._set_all('max_width', int(self.width_combo.currentData()))
+        if self._running(0) and self.rb_file.isChecked() and \
                 self.shrink_cb.isChecked():
             self.statusBar().showMessage(
                 'Press Start again to re-shrink the video at the new width',
@@ -910,40 +1569,141 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setValue(min(done, total))
         self.progress.setFormat('shrinking %p%' if total else 'shrinking...')
 
-    def _on_finished(self, reason):
-        self.state_lbl.setText(reason.capitalize())
-        self.statusBar().showMessage(reason, 6000)
+    def _on_finished(self, i, reason):
+        who = f'Camera {i + 1}: ' if self.two_running else ''
+        self.state_lbl.setText(who + reason.capitalize())
+        self.statusBar().showMessage(who + reason, 6000)
+        if self.last_frames[i] is None:
+            self.videos[i].setText(reason)
 
     # ---------------- worker -> UI ----------------
-    def _on_result(self, img, info):
+    def _update_target_box(self):
+        """Right-hand panel: the ONE target in tray-local and global mm,
+        and camera 2's measured tray marker centres."""
+        c = self._tgt_coords or {}
+        t = c.get('target')
+        if t:
+            b, g, r = CLASS_COLOURS.get(t['label'], (255, 255, 255))
+            self.tgt_kind.setText(t['label'].replace('_', ' ').title())
+            self.tgt_kind.setStyleSheet(
+                f'color:rgb({r},{g},{b});font-size:{self._count_pt}pt;'
+                'font-weight:bold;')
+            lx, ly = t['local_mm']
+            txt = f'x {lx:8.1f}   y {ly:8.1f}'
+            if 'local_angle_deg' in t:
+                txt += f'   {t["local_angle_deg"]:.0f}°'
+            self.tgt_local.setText(txt)
+            if 'global_mm' in t:
+                gx, gy = t['global_mm']
+                txt = f'x {gx:.1f}\ny {gy:.1f}'
+                if 'global_angle_deg' in t:
+                    txt += f'\n{t["global_angle_deg"]:.0f}°'
+                self.tgt_global.setText(txt)
+            else:
+                self.tgt_global.setText('– (needs camera 2)')
+        else:
+            self.tgt_kind.setStyleSheet(
+                f'font-size:{self._count_pt}pt;font-weight:bold;')
+            self.tgt_kind.setText('none' if c.get('remaining') is not None
+                                  else '–')
+            self.tgt_local.setText('–')
+            self.tgt_global.setText('–')
+        rem = c.get('remaining')
+        self.tgt_remaining.setText(
+            '–' if rem is None else ', '.join(
+                f'{rem.get(k, 0)} {name}{"" if rem.get(k, 0) == 1 else "s"}'
+                for k, name in (('hex_screw', 'screw'), ('hex_bolt', 'bolt'),
+                                ('washer', 'washer'))))
+        # tray marker centres: camera 2 directly, else via camera 1's copy
+        d2 = self._tgt_cam2 or {}
+        cen = d2.get('tray_marker_centres_mm')
+        if not cen:
+            cen = ((d2.get('tray') or c.get('tray') or {})
+                   .get('marker_centres_mm') or {})
+        lines = [f'{k}: x {v[0]:8.1f}  y {v[1]:8.1f}'
+                 for k, v in sorted(cen.items(), key=lambda kv: int(kv[0]))]
+        sp = d2.get('tray_spacing_mm')
+        if sp and all(sp):
+            lines.append(f'spacing {sp[0]:.1f} x {sp[1]:.1f}')
+        ms = d2.get('measured_spacing_mm')
+        if ms and all(ms):
+            lines.append(f'cam 2 sees {ms[0]:.1f} x {ms[1]:.1f}')
+        self.tgt_markers.setText('\n'.join(lines) if lines else '–')
+        rec = getattr(getattr(self, 'ros', None), 'recorder', None)
+        if rec is not None:
+            ti, pi = rec.tray_info(), rec.piece_info()
+            ok = '<span style="color:#2a2">✔</span>'
+            wait = '<span style="color:#c80">…</span>'
+            self.tgt_saved.setText(
+                f'{ok if ti["valid"] else wait} tray: {ti["status"]} '
+                f'(rev {ti["revision"]})<br>'
+                f'{ok if pi["valid"] else wait} piece: {pi["status"]}'
+                + (f' #{pi["piece_id"]}' if 'piece_id' in pi else '')
+                + f'<br><span style="color:#888">{rec.out_dir}</span>'
+                + (f'<br><span style="color:#c00">{rec.error}</span>'
+                   if rec.error else ''))
+        notes = []
+        if c.get('status') and c['status'] != 'ok':
+            notes.append('Cam 1: ' + c['status'])
+        if d2.get('tray_status') and d2['tray_status'] != 'ok':
+            notes.append('Cam 2: ' + d2['tray_status'])
+        if 'WARNING' in str(d2.get('calibration', '')):
+            notes.append('Cam 2: ' + d2['calibration'].split(' - ', 1)[-1])
+        self.tgt_status.setText('\n'.join(notes))
+
+    def _on_result(self, i, img, info):
         try:
-            self._show_result(img, info)
+            self._show_result(i, img, info)
         finally:
             # ready for the next frame (live camera only sends one at a time)
-            self.worker._gui_ready.set()
+            self.workers[i]._gui_ready.set()
 
-    def _show_result(self, img, info):
-        self.last_frame = img
-        self.video.setPixmap(bgr_to_qpixmap(img, self.video.size()))
-        self._show_timing(info)
+    def _show_result(self, i, img, info):
+        self.last_frames[i] = img
+        if self.videos[i].isVisible():
+            self.videos[i].setPixmap(bgr_to_qpixmap(img, self.videos[i].size()))
+        self._show_timing(i, info)
 
         data = info['data']
         # a live camera sends every frame; the counts and list only need
         # redrawing when a new check has finished
-        if data is None or data is self._last_data:
+        if data is None or data is self._last_data[i]:
             return
-        self._last_data = data
+        self._last_data[i] = data
+        if 'coords' in data:
+            self.local_win.update_coords(data['coords'])
+            self.global_win.update_coords(data['coords'])
+            self._tgt_coords = data['coords']
+            self._update_target_box()
+        if 'tray_status' in data:
+            self._tgt_cam2 = data
+            self._update_target_box()
+            try:
+                refs, axes_id = ref_markers_from(self.ros.param)
+            except ValueError:
+                refs, axes_id = {}, None
+            self.global_win.set_camera_view(axes_id is not None)
+            self.global_win.update_tray(data.get('tray'),
+                                        data.get('calibration', ''),
+                                        data['tray_status'], refs)
         steady = data.get('steady_counts', data['counts'])
-        for cls, lbl in self.count_labels.items():
+        parts_on = data.get('parts_enabled', True)
+        for cls, labels in self.count_labels.items():
             now = data['counts'].get(cls, 0)
-            txt = str(steady.get(cls, 0))
-            if now != steady.get(cls, 0):
-                txt += f'  <span style="font-size:12px;color:#888">' \
-                       f'(this frame {now})</span>'
-            lbl.setText(txt)
+            txt = str(steady.get(cls, 0)) if parts_on else '–'
+            if parts_on and now != steady.get(cls, 0):
+                txt += f'  <span style="font-size:{self._small_pt}pt;' \
+                       f'color:#888">(now {now})</span>'
+            labels[i].setText(txt)
         markers = data.get('aruco', [])
-        self.aruco_count.setText(str(len(markers)))
-        self.det_list.clear()
+        self.aruco_counts[i].setText(str(len(markers)))
+        lines = []
+        if parts_on and 'work_area' in data:
+            lines.append('White rectangle: ' + (
+                'not found - not looking for parts'
+                if data['work_area'] is None else
+                'found' if data.get('work_area_seen') else
+                'holding last position'))
         for m in markers:
             txt = f'ArUco {m["id"]:<6} at ({m["center"][0]:.0f}, ' \
                   f'{m["center"][1]:.0f})  {round(m["angle_deg"]) + 0:d}°'
@@ -951,7 +1711,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 txt += f'  {m["distance_m"] * 100:.1f} cm'
                 if m.get('approximate_pose'):
                     txt += ' (approx.)'
-            self.det_list.addItem(txt)
+            lines.append(txt)
         for d in data['detections']:
             di = d.get('info', {})
             extra = ''
@@ -971,24 +1731,44 @@ class MainWindow(QtWidgets.QMainWindow):
                 extra += f'  head ({di["head"][0]:.0f}, {di["head"][1]:.0f})'
             if 'reason' in di:
                 extra += f'  ({di["reason"]})'
-            self.det_list.addItem(f'{d["label"]:<13} {d["score"]:.2f}{extra}')
+            lines.append(f'{d["label"]:<13} {d["score"]:.2f}{extra}')
+        self._details[i] = lines
+        self._refresh_details()
 
-    def _show_timing(self, info):
+    def _refresh_details(self):
+        self.det_list.clear()
+        two = self._show_two()
+        for i, lines in enumerate(self._details):
+            if i > 0 and not two:
+                break
+            if two:
+                hdr = QtWidgets.QListWidgetItem(f'— Camera {i + 1} —')
+                f = hdr.font()
+                f.setBold(True)
+                hdr.setFont(f)
+                hdr.setFlags(QtCore.Qt.NoItemFlags)
+                self.det_list.addItem(hdr)
+            for line in lines:
+                self.det_list.addItem(line)
+
+    def _show_timing(self, i, info):
         if info['is_cam']:
-            self.timing_lbl.setText(
-                f'{info["size"]}, camera {info.get("cam_fps", 0):4.1f} fps\n'
-                + (f'frame age {info["age"] * 1000:4.0f} ms   '
-                   if info.get('age') is not None else '')
-                + f'old frames skipped {info.get("dropped", 0)}\n'
-                f'check every {info["every"]} frames (when free)\n'
-                f'detect {info["detect_ms"]:5.0f} ms   '
-                f'{info["rate"]:4.1f} checks/s')
+            txt = (f'{info["size"]}, camera {info.get("cam_fps", 0):4.1f} fps\n'
+                   + (f'frame age {info["age"] * 1000:4.0f} ms   '
+                      if info.get('age') is not None else '')
+                   + f'old frames skipped {info.get("dropped", 0)}\n'
+                   f'check every {info["every"]} frames (when free)\n'
+                   f'detect {info["detect_ms"]:5.0f} ms   '
+                   f'{info["rate"]:4.1f} checks/s')
         else:
-            self.timing_lbl.setText(
-                f'{info["size"]}, every {info["every"]} frames\n'
-                f'read  {info["read_ms"]:6.0f} ms   detect '
-                f'{info["detect_ms"]:4.0f} ms\ndraw  {info["draw_ms"]:6.0f}'
-                f' ms   {info["rate"]:4.1f} checks/s')
+            txt = (f'{info["size"]}, every {info["every"]} frames\n'
+                   f'read  {info["read_ms"]:6.0f} ms   detect '
+                   f'{info["detect_ms"]:4.0f} ms\ndraw  {info["draw_ms"]:6.0f}'
+                   f' ms   {info["rate"]:4.1f} checks/s')
+        self._timing[i] = txt
+        self._refresh_timing()
+        if i != 0:
+            return
         if info['total'] > 0:
             self.progress.setRange(0, info['total'])
             self.progress.setValue(min(info['pos'], info['total']))
@@ -998,19 +1778,39 @@ class MainWindow(QtWidgets.QMainWindow):
             self.progress.setValue(0)
             self.progress.setFormat('live')
 
+    def _refresh_timing(self):
+        if self._show_two():
+            parts = [f'Cam {i + 1}: {t}' for i, t in enumerate(self._timing)
+                     if t]
+            self.timing_lbl.setText('\n'.join(parts))
+        else:
+            self.timing_lbl.setText(self._timing[0])
+
     def resizeEvent(self, e):  # noqa: N802 - Qt naming
         super().resizeEvent(e)
-        if self.last_frame is not None:
-            self.video.setPixmap(bgr_to_qpixmap(self.last_frame,
-                                                self.video.size()))
+        self._repaint_all()
 
     def closeEvent(self, e):  # noqa: N802 - Qt naming
-        self.worker.stop()
+        for w in self.workers:
+            w.stop()
+        self.local_win.close()
+        self.global_win.close()
         super().closeEvent(e)
 
 
 def main(args=None):
     rclpy.init(args=args)
+    # scale the GUI on high-DPI / fractionally scaled screens
+    if hasattr(QtCore.Qt, 'AA_EnableHighDpiScaling'):
+        QtWidgets.QApplication.setAttribute(
+            QtCore.Qt.AA_EnableHighDpiScaling, True)
+    if hasattr(QtCore.Qt, 'AA_UseHighDpiPixmaps'):
+        QtWidgets.QApplication.setAttribute(
+            QtCore.Qt.AA_UseHighDpiPixmaps, True)
+    if hasattr(QtGui.QGuiApplication,
+               'setHighDpiScaleFactorRoundingPolicy'):
+        QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QtWidgets.QApplication(sys.argv)
     node = FastenerRosNode()
     executor = SingleThreadedExecutor()
@@ -1027,7 +1827,8 @@ def main(args=None):
     tick.timeout.connect(lambda: None)
 
     code = app.exec_() if hasattr(app, 'exec_') else app.exec()
-    win.worker.stop()
+    for w in win.workers:
+        w.stop()
     executor.shutdown()
     node.destroy_node()
     if rclpy.ok():

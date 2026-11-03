@@ -44,6 +44,7 @@ from .classifier import (ALL_CLASSES, ClassifierParams, CountSmoother,
                          Detection, FastenerClassifier, HEX_BOLT, HEX_SCREW,
                          WASHER, draw_detections)
 from .image_utils import cv2_to_imgmsg, imgmsg_to_bgr, to_jpeg_msg
+from .work_area import WorkAreaFinder, WorkAreaParams, draw_work_area
 
 try:
     from vision_msgs.msg import (Detection2D, Detection2DArray,
@@ -95,6 +96,14 @@ class DetectorNode(Node):
         self.declare_parameter('publish_debug_mask', False)
         self.declare_parameter('detect_every', 10)
         self.declare_parameter('smooth_checks', 5)
+        # only look for parts inside the white rectangle (sheet of paper)
+        self.declare_parameter('cam1_white_rect_only', True)
+        self.wparams = WorkAreaParams()
+        for field, value in vars(WorkAreaParams()).items():
+            self.declare_parameter('white_rect_' + field, value)
+            setattr(self.wparams, field, type(value)(
+                self.get_parameter('white_rect_' + field).value))
+        self.work_area = WorkAreaFinder(self.wparams)
         self.aparams = ArucoParams()
         for name, field in self._ARUCO_MAP.items():
             self.declare_parameter(name, getattr(self.aparams, field))
@@ -174,6 +183,15 @@ class DetectorNode(Node):
     def _on_params(self, params):
         reload = False
         for p in params:
+            if p.name.startswith('white_rect_') and \
+                    hasattr(self.wparams, p.name[len('white_rect_'):]):
+                field = p.name[len('white_rect_'):]
+                cur = getattr(self.wparams, field)
+                try:
+                    setattr(self.wparams, field, type(cur)(p.value))
+                except (TypeError, ValueError):
+                    return SetParametersResult(
+                        successful=False, reason=f'bad value for {p.name}')
             if p.name in self._ARUCO_MAP:
                 field = self._ARUCO_MAP[p.name]
                 cur = getattr(self.aparams, field)
@@ -221,23 +239,40 @@ class DetectorNode(Node):
             self._frame_no = 0
             self._last_shape = frame.shape
             self.smoother.reset()
+            self.work_area.reset()
         run = self._frame_no % every == 0
+        rect_only = bool(self.get_parameter('cam1_white_rect_only').value)
         self._frame_no += 1
         if run:
             markers = self.aruco.detect(frame)
             exclude = self.aruco.marker_mask(frame.shape, markers) \
                 if markers else None
-            if self.yolo is not None:
-                dets = self.yolo.detect(frame)
+            inside = None
+            quad = self.work_area.update(frame) if rect_only else None
+            if rect_only and quad is None:
+                dets = []                    # no white rectangle: no parts
             else:
-                dets = self.classifier.detect(frame, exclude)
+                if quad is not None:
+                    inside = self.work_area.inside_mask(frame.shape, quad)
+                    outside = cv2.bitwise_not(inside)
+                    exclude = outside if exclude is None else \
+                        cv2.bitwise_or(exclude, outside)
+                if self.yolo is not None:
+                    dets = self.yolo.detect(frame)
+                else:
+                    dets = self.classifier.detect(frame, exclude)
+                if inside is not None:
+                    dets = WorkAreaFinder.keep_inside(dets, inside)
             self._last_dets = dets
             self._last_markers = markers
             self._last_ms = (time.perf_counter() - t0) * 1000.0
         dets, ms = self._last_dets, self._last_ms
 
-        annotated = draw_markers(draw_detections(frame, dets),
-                                 self._last_markers)
+        annotated = draw_detections(frame, dets)
+        if rect_only:
+            draw_work_area(annotated, self.work_area.last,
+                           self.work_area.found_now)
+        annotated = draw_markers(annotated, self._last_markers)
         left = (every - self._frame_no % every) % every
         note = f'{self.backend_name} {ms:.0f} ms'
         if every > 1:
@@ -276,7 +311,10 @@ class DetectorNode(Node):
             'counts': counts,
             'steady_counts': self.smoother.update(counts),
             'detections': items,
-            'aruco': [m.to_dict() for m in self._last_markers]})))
+            'aruco': [m.to_dict() for m in self._last_markers],
+            'work_area': None if self.work_area.last is None or not rect_only
+            else [[round(float(x), 1), round(float(y), 1)]
+                  for x, y in self.work_area.last]})))
         self.pub_aruco.publish(String(data=json.dumps({
             'stamp': msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             'markers': [m.to_dict() for m in self._last_markers]})))

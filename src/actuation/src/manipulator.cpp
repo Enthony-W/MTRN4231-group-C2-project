@@ -713,11 +713,33 @@ private:
       "Applied software safety collision objects in base frame");
   }
 
+  // True if two poses are the same (frame and values), so a pose topic
+  // repeated at 1 Hz does not re-send the same mesh to MoveIt every time
+  static bool same_pose(
+    const geometry_msgs::msg::PoseStamped & a,
+    const geometry_msgs::msg::PoseStamped & b)
+  {
+    const auto & p = a.pose;
+    const auto & q = b.pose;
+    constexpr double eps = 1e-6;
+    return a.header.frame_id == b.header.frame_id &&
+           std::abs(p.position.x - q.position.x) < eps &&
+           std::abs(p.position.y - q.position.y) < eps &&
+           std::abs(p.position.z - q.position.z) < eps &&
+           std::abs(p.orientation.x - q.orientation.x) < eps &&
+           std::abs(p.orientation.y - q.orientation.y) < eps &&
+           std::abs(p.orientation.z - q.orientation.z) < eps &&
+           std::abs(p.orientation.w - q.orientation.w) < eps;
+  }
+
   void tray_pose_callback(
     const geometry_msgs::msg::PoseStamped::SharedPtr message)
   {
     std::lock_guard<std::mutex> lock(collision_scene_mutex_);
 
+    if (has_tray_pose_ && same_pose(tray_pose_, *message)) {
+      return;
+    }
     tray_pose_ = *message;
     has_tray_pose_ = true;
 
@@ -731,6 +753,9 @@ private:
   {
     std::lock_guard<std::mutex> lock(collision_scene_mutex_);
 
+    if (has_storage_bin_pose_ && same_pose(storage_bin_pose_, *message)) {
+      return;
+    }
     storage_bin_pose_ = *message;
     has_storage_bin_pose_ = true;
 

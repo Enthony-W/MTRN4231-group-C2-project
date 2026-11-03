@@ -23,6 +23,22 @@ Tray pose
   Centre of the tray on the table (z = table_z). Orientation is the tray's
   yaw: x along the tray (given by tray_x_axis_pairs), z up.
 
+Tray marker frame (TF base_frame -> tray_marker_frame, default tray_markers)
+  The frame the fastener detector (gui_node, camera 1) gives the pieces in:
+  origin = centre of tray marker 0, x towards marker 3, y towards marker 1,
+  z up. Broadcast on every successful /locate_tray, so the task manager can
+  turn the detector's tray-local positions into base-frame pick poses.
+
+Storage bin rack (same photo, same table homography)
+  ArUco markers stuck flat on the rack's base plate (rack_ids) at measured
+  positions in the bin_rack frame (rack_marker_xy: origin = centre of the
+  base-plate underside, +y towards the bin openings). With 2 or more seen,
+  a best-fit 2D pose (x, y, yaw) of the bin_rack frame is published on
+  rack_topic (latched). scene_visualiser and the manipulator move the rack
+  (bin frames, collision mesh) to it. If the rack markers are not seen the
+  tray result is still returned and the rack stays where it was
+  (cell_layout.yaml at start-up).
+
 Parameters
   reference_ids      ids of the reference markers on the table (4 or more)
   reference_xy       their measured [x, y] in base_frame, flattened, same order
@@ -30,6 +46,11 @@ Parameters
   tray_x_axis_pairs  [from, to, from, to]: the tray x axis is the mean
                      direction of these marker pairs (e.g. both long edges)
   table_z            height of the table surface in base_frame, in m
+  tray_marker_frame  TF frame of the detector's tray-local positions ('' = off)
+  rack_ids           ids of the rack markers ([] = do not look for the rack)
+  rack_marker_xy     their [x, y] in the bin_rack frame, flattened, same order
+  rack_dictionary    ArUco dictionary of the rack markers
+  rack_topic         where the rack pose (bin_rack frame in base) goes
   reference_dictionary  ArUco dictionary of the reference markers
   tray_dictionary       ArUco dictionary of the tray markers (may differ)
   image_topic        overhead camera images
@@ -51,12 +72,13 @@ import numpy as np
 import rclpy
 import yaml
 from custom_interfaces.srv import LocateTray
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import Image
+from tf2_ros import StaticTransformBroadcaster
 
 from .aruco import ArucoDetector, ArucoParams
 from .image_utils import imgmsg_to_bgr
@@ -74,6 +96,12 @@ DEFAULTS = {
     'table_z': 0.0,
     'reference_dictionary': 'DICT_4X4_50',          # markers 7-10
     'tray_dictionary': 'DICT_ARUCO_ORIGINAL',      # markers 0-3 (5x5)
+    # Rack: markers 4 and 5 on the base plate behind the bin panel
+    # PLACEHOLDER positions - measure on the rack (bin_rack frame, m)
+    'rack_ids': [4, 5],
+    'rack_marker_xy': [-0.100, -0.070,   # id 4
+                       0.100, -0.070],   # id 5
+    'rack_dictionary': 'DICT_4X4_50',
 }
 
 
@@ -109,6 +137,51 @@ def tray_from_corners(corners, x_axis_pairs):
             'yaw': math.atan2(direction[1], direction[0]), 'corners': corners}
 
 
+def tray_marker_frame(corners, ids=(0, 1, 2, 3)):
+    """Pose (x, y, yaw) of the detector's tray frame: origin = marker ids[0]
+    (marker 0) centre, x towards ids[3] (marker 3), y towards ids[1]. Also
+    returns whether marker 1 really is on the +y side (False = markers are
+    stuck in a different order from the detector's: 0 bottom-left, 1 top-left,
+    2 top-right, 3 bottom-right, seen from above)."""
+    o = np.asarray(corners[ids[0]], float)
+    x = np.subtract(corners[ids[3]], o)
+    yaw = math.atan2(x[1], x[0])
+    to_1 = np.subtract(corners[ids[1]], o)
+    y_ok = (x[0] * to_1[1] - x[1] * to_1[0]) > 0.0
+    return {'origin': (float(o[0]), float(o[1])), 'yaw': yaw, 'y_ok': bool(y_ok)}
+
+
+def fit_rigid_2d(local_xy, table_xy):
+    """Best-fit rotation + translation taking points in a local frame to the
+    table (2D Kabsch). Returns (x, y, yaw) of the local frame on the table."""
+    a = np.asarray(local_xy, float)
+    b = np.asarray(table_xy, float)
+    ca, cb = a.mean(axis=0), b.mean(axis=0)
+    h = (a - ca).T @ (b - cb)
+    yaw = math.atan2(h[0, 1] - h[1, 0], h[0, 0] + h[1, 1])
+    r = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
+    t = cb - r @ ca
+    return float(t[0]), float(t[1]), yaw
+
+
+def locate_rack_in_topdown(topdown, px_to_table, params, rack_detector):
+    """bin_rack frame pose {x, y, yaw, seen} from the rack markers in the
+    top-down image, or None if fewer than 2 are seen."""
+    ids = list(params.get('rack_ids', []))
+    if len(ids) < 2:
+        return None
+    local = dict(zip(ids, np.reshape(params['rack_marker_xy'], (-1, 2))))
+    seen = {m.id: m for m in rack_detector.detect(topdown) if m.id in local}
+    if len(seen) < 2:
+        return None
+    table = []
+    for i in seen:
+        x, y = cv2.perspectiveTransform(np.float32([[seen[i].center]]), px_to_table)[0][0]
+        table.append((float(x), float(y)))
+    x, y, yaw = fit_rigid_2d([local[i] for i in seen], table)
+    return {'x': x, 'y': y, 'yaw': yaw, 'seen': sorted(seen)}
+
+
 def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10):
     """Warps a photo to a top-down view of the table and finds the tray in it.
 
@@ -118,7 +191,7 @@ def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10)
     in base_frame, and topdown is the annotated top-down image. Raises
     ValueError if the reference or tray markers are not all found.
     """
-    reference_detector, tray_detector = detectors
+    reference_detector, tray_detector = detectors[0], detectors[1]
 
     # 1. Homography from the reference markers in the photo
     to_table = pixel_to_table_homography(
@@ -149,6 +222,11 @@ def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10)
         x, y = cv2.perspectiveTransform(np.float32([[seen[i].center]]), px_to_table)[0][0]
         corners[i] = (float(x), float(y))
     tray = tray_from_corners(corners, params['tray_x_axis_pairs'])
+    ids = list(params['tray_ids'])
+    tray['marker_frame'] = tray_marker_frame(corners, ids) if len(ids) == 4 else None
+    rack_detector = detectors[2] if len(detectors) > 2 else None
+    tray['rack'] = (locate_rack_in_topdown(topdown, px_to_table, params, rack_detector)
+                    if rack_detector is not None else None)
 
     # Draw the reference markers too (found with their own dictionary)
     drawn = dict(seen)
@@ -185,11 +263,13 @@ def _draw_topdown(img, table_to_px, bounds, seen, tray, params):
 
 
 def make_detectors(params):
-    """ArUco detectors for the reference markers and the tray markers, each fixed
+    """ArUco detectors for the reference, tray and rack markers, each fixed
     to its printed dictionary (they may differ, e.g. 4x4 reference markers and
     original 5x5 tray markers)."""
     return (ArucoDetector(ArucoParams(dictionary=params['reference_dictionary'])),
-            ArucoDetector(ArucoParams(dictionary=params['tray_dictionary'])))
+            ArucoDetector(ArucoParams(dictionary=params['tray_dictionary'])),
+            ArucoDetector(ArucoParams(dictionary=params.get('rack_dictionary',
+                                                            'DICT_4X4_50'))))
 
 
 class TrayLocaliserNode(Node):
@@ -201,6 +281,8 @@ class TrayLocaliserNode(Node):
         self.declare_parameter('image_topic', '/overhead_camera/image_raw')
         self.declare_parameter('frame_timeout', 3.0)
         self.declare_parameter('debug_image', '')
+        self.declare_parameter('tray_marker_frame', 'tray_markers')
+        self.declare_parameter('rack_topic', '/bin_rack_pose')
 
         # The service waits for a new frame while the image callback keeps
         # receiving them, so both run in a reentrant group on several threads
@@ -215,6 +297,10 @@ class TrayLocaliserNode(Node):
         self.srv = self.create_service(
             LocateTray, '/locate_tray', self._on_locate, callback_group=group)
         self.pub_pose = self.create_publisher(PoseStamped, '~/tray_pose', 10)
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub_rack = self.create_publisher(
+            PoseStamped, self.get_parameter('rack_topic').value, latched)
+        self.tf_static = StaticTransformBroadcaster(self)
         self.get_logger().info('Tray localiser ready on /locate_tray')
 
     def _on_image(self, msg: Image):
@@ -269,12 +355,56 @@ class TrayLocaliserNode(Node):
         pose.pose.orientation.w = math.cos(tray['yaw'] / 2.0)
         self.pub_pose.publish(pose)
 
+        self._publish_marker_frame(tray, msg.header.stamp, float(params['table_z']))
+        rack_note = self._publish_rack(tray.get('rack'), msg.header.stamp,
+                                       float(params['table_z']))
+
         response.success = True
         response.tray_pose = pose
         response.message = (f'tray centre ({x:.3f}, {y:.3f}) m, '
-                            f'yaw {math.degrees(tray["yaw"]):.1f} deg')
+                            f'yaw {math.degrees(tray["yaw"]):.1f} deg; {rack_note}')
         self.get_logger().info(response.message)
         return response
+
+
+    def _publish_marker_frame(self, tray, stamp, z):
+        """TF base -> tray_markers (the detector's tray-local frame)."""
+        name = self.get_parameter('tray_marker_frame').value
+        mf = tray.get('marker_frame')
+        if not name or mf is None:
+            return
+        if not mf['y_ok']:
+            self.get_logger().warn(
+                'tray marker 1 is not on the +y side of 0 -> 3: the tray markers are '
+                'not stuck as the detector expects (0 bottom-left, 1 top-left, '
+                '2 top-right, 3 bottom-right, seen from above)')
+        t = TransformStamped()
+        t.header.stamp = stamp
+        t.header.frame_id = self.get_parameter('base_frame').value
+        t.child_frame_id = name
+        t.transform.translation.x, t.transform.translation.y = mf['origin']
+        t.transform.translation.z = z
+        t.transform.rotation.z = math.sin(mf['yaw'] / 2.0)
+        t.transform.rotation.w = math.cos(mf['yaw'] / 2.0)
+        self.tf_static.sendTransform(t)
+
+    def _publish_rack(self, rack, stamp, z):
+        """Latched bin_rack pose in base, if the rack markers were seen."""
+        if rack is None:
+            self.get_logger().warn('rack markers not seen: rack left where it was')
+            return 'rack not seen'
+        pose = PoseStamped()
+        pose.header.stamp = stamp
+        pose.header.frame_id = self.get_parameter('base_frame').value
+        pose.pose.position.x, pose.pose.position.y = rack['x'], rack['y']
+        pose.pose.position.z = z
+        pose.pose.orientation.z = math.sin(rack['yaw'] / 2.0)
+        pose.pose.orientation.w = math.cos(rack['yaw'] / 2.0)
+        self.pub_rack.publish(pose)
+        note = (f'rack at ({rack["x"]:.3f}, {rack["y"]:.3f}) m, '
+                f'yaw {math.degrees(rack["yaw"]):.1f} deg (markers {rack["seen"]})')
+        self.get_logger().info(note)
+        return note
 
 
 def main(args=None):
@@ -332,6 +462,15 @@ def image_main():
     print(f'tray centre: ({x:+.3f}, {y:+.3f}, {params["table_z"]:+.3f}) m, '
           f'{math.hypot(x, y):.3f} m from the base')
     print(f'tray yaw:    {math.degrees(tray["yaw"]):+.1f} deg')
+    mf = tray.get('marker_frame')
+    if mf:
+        print(f'tray marker frame (marker 0): ({mf["origin"][0]:+.3f}, {mf["origin"][1]:+.3f}) m, '
+              f'yaw {math.degrees(mf["yaw"]):+.1f} deg' +
+              ('' if mf['y_ok'] else '  WARNING: markers not in 0 BL, 1 TL, 2 TR, 3 BR order'))
+    rack = tray.get('rack')
+    print('rack: not seen' if rack is None else
+          f'rack (bin_rack frame): ({rack["x"]:+.3f}, {rack["y"]:+.3f}) m, '
+          f'yaw {math.degrees(rack["yaw"]):+.1f} deg, markers {rack["seen"]}')
     out = args.out or os.path.splitext(args.image)[0] + '_topdown.png'
     cv2.imwrite(out, topdown)
     print(f'top-down image ({topdown.shape[1]} x {topdown.shape[0]} px):', out)

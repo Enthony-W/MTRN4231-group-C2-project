@@ -1,15 +1,25 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <iomanip>
 #include <memory>
+#include <regex>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/float32.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "tf2_ros/transform_broadcaster.h"
+#include "tf2_ros/static_transform_broadcaster.h"
+
+#include "bin_rack_description/bin_rack_scene.hpp"
 
 // Defines safety plane visualisation properties
 constexpr double VISUAL_XY_EXTENT{1.0};
@@ -43,6 +53,59 @@ public:
         "/storage_bin_rack_pose", rclcpp::QoS(10),
         std::bind(&SceneVisualiser::storage_bin_pose_callback, this, std::placeholders::_1));
 
+    // ---- Storage bin rack: placement, bin frames and labels ----
+    // The rack drawn above (storage_bin_assembly.obj) and the rack frame used
+    // for the bins (bin_rack_description, origin at the base-plate centre,
+    // +y towards the openings) are the same Fusion model: the OBJ frame is the
+    // bin_rack frame turned 180 deg about z and moved (-0.17, -0.1324) m.
+    // cell_layout.yaml gives the bin_rack frame in base; with publish_rack_pose
+    // this node publishes /storage_bin_rack_pose (OBJ frame) from it, which
+    // the manipulator also uses for collision. Set publish_rack_pose false
+    // once something else (a camera) publishes the rack pose.
+    rack_.x = declare_parameter("rack_x", -0.55);
+    rack_.y = declare_parameter("rack_y", -0.08);
+    rack_.z = declare_parameter("rack_z", 0.0);
+    rack_.yaw = declare_parameter("rack_yaw", -1.5707963);
+    base_frame_ = declare_parameter("base_frame", std::string("base"));
+    publish_rack_pose_ = declare_parameter("publish_rack_pose", true);
+    // Top-row bins are open on top: parts are dropped in from above with the
+    // tool pointing down (magnet face this high above the rack's underside,
+    // 35 mm over the bin walls). Lower bins only through the front slot.
+    drop_z_ = declare_parameter("top_bin_drop_z", 0.40);
+    drop_y_ = declare_parameter("top_bin_drop_y", 0.055);   // bin centre, rack frame
+    labels_ = declare_parameter(
+      "bin_labels", std::vector<std::string>(bin_rack::kNumBins, ""));
+    labels_.resize(bin_rack::kNumBins, "");
+    from_tag_.assign(bin_rack::kNumBins, false);
+
+    tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
+    static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
+    publish_bin_frames();
+
+    rack_pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
+      "/storage_bin_rack_pose", 10);
+    rack_timer_ = create_wall_timer(
+      std::chrono::milliseconds(1000), std::bind(&SceneVisualiser::publish_rack_pose, this));
+    if (publish_rack_pose_) {
+      publish_rack_pose();
+    }
+
+    // Which fastener type each bin holds: cell_layout.yaml, then the bins'
+    // ArUco tags (/cell/bin_tags from bin_tag_detector). Latched
+    labels_publisher_ = create_publisher<std_msgs::msg::String>(
+      "/cell/bin_labels", rclcpp::QoS(1).transient_local());
+    publish_labels();
+    // Rack found by the overhead camera (tray_localiser, same ArUco system as
+    // the tray): bin_rack frame in base. Replaces cell_layout.yaml's
+    // placement; the bin frames and /storage_bin_rack_pose (collision) follow
+    located_rack_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      "/bin_rack_pose", rclcpp::QoS(1).transient_local(),
+      std::bind(&SceneVisualiser::located_rack_callback, this, std::placeholders::_1));
+
+    tags_subscriber_ = create_subscription<std_msgs::msg::String>(
+      "/cell/bin_tags", rclcpp::QoS(1).transient_local(),
+      std::bind(&SceneVisualiser::bin_tags_callback, this, std::placeholders::_1));
+
     // Publishes visualisation markers at 10 Hz
     timer_ = create_wall_timer(
       std::chrono::milliseconds(100),
@@ -66,6 +129,175 @@ private:
   // Stores the latest detected storage bin rack pose, if it exists
   geometry_msgs::msg::PoseStamped storage_bin_pose_;
   bool has_storage_bin_pose_{false};
+
+  // Storage bin rack placement (bin_rack frame in base), bin labels and TF
+  bin_rack::RackPlacement rack_;
+  double drop_z_{0.40};
+  double drop_y_{0.055};
+  std::string base_frame_;
+  bool publish_rack_pose_{true};
+  std::vector<std::string> labels_;
+  std::vector<bool> from_tag_;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr rack_pose_publisher_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr labels_publisher_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tags_subscriber_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr located_rack_subscriber_;
+
+  // bin_rack pose from the overhead camera -> rack placement
+  void located_rack_callback(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+  {
+    if (msg->header.frame_id != base_frame_) {
+      RCLCPP_WARN(
+        get_logger(), "Ignoring /bin_rack_pose in '%s' (expected '%s')",
+        msg->header.frame_id.c_str(), base_frame_.c_str());
+      return;
+    }
+    const auto & q = msg->pose.orientation;
+    rack_.x = msg->pose.position.x;
+    rack_.y = msg->pose.position.y;
+    rack_.z = msg->pose.position.z;
+    rack_.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    publish_rack_pose_ = true;   // the located pose now drives the rack
+    RCLCPP_INFO(
+      get_logger(), "Rack located by the overhead camera: (%.3f, %.3f) yaw %.1f deg",
+      rack_.x, rack_.y, rack_.yaw * 180.0 / M_PI);
+    publish_bin_frames();        // bin_N_place orientation depends on the yaw
+    publish_rack_pose();
+  }
+  rclcpp::TimerBase::SharedPtr rack_timer_;
+
+  static std::string bin_frame(int i) {return "bin_" + std::to_string(i);}
+
+  // bin_rack frame expressed in the OBJ (storage_bin_assembly) frame
+  static tf2::Transform rack_in_obj()
+  {
+    tf2::Quaternion q;
+    q.setRPY(0.0, 0.0, M_PI);
+    return tf2::Transform(q, tf2::Vector3(-0.17, -0.1324, 0.0));
+  }
+
+  // Publishes /storage_bin_rack_pose (OBJ frame) from cell_layout.yaml
+  void publish_rack_pose()
+  {
+    if (!publish_rack_pose_) {
+      return;
+    }
+    const tf2::Transform obj = bin_rack::rack_tf(rack_) * rack_in_obj().inverse();
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.stamp = now();
+    pose.header.frame_id = base_frame_;
+    pose.pose.position.x = obj.getOrigin().x();
+    pose.pose.position.y = obj.getOrigin().y();
+    pose.pose.position.z = obj.getOrigin().z();
+    pose.pose.orientation.x = obj.getRotation().x();
+    pose.pose.orientation.y = obj.getRotation().y();
+    pose.pose.orientation.z = obj.getRotation().z();
+    pose.pose.orientation.w = obj.getRotation().w();
+    rack_pose_publisher_->publish(pose);
+  }
+
+  // bin_rack -> bin_i: insertion target of each bin through its front slot
+  // (fixed, from the CAD), and bin_rack -> bin_i_place: where task_manager
+  // places a part (identity pose in it). Top row: magnet face above the open
+  // bin, tool straight down, turned so the tool's x axis matches base x
+  // (the same tool orientation as the tray picks, so the wrist does not wind
+  // up). Lower rows: the same as bin_i (front slot).
+  void publish_bin_frames()
+  {
+    std::vector<geometry_msgs::msg::TransformStamped> tfs;
+    const bin_rack::RackPlacement identity{};
+    tf2::Quaternion down;
+    down.setRPY(M_PI, 0.0, -rack_.yaw);
+    down.normalize();
+    for (int i = 0; i < bin_rack::kNumBins; ++i) {
+      const auto target = bin_rack::bin_target(i, identity, "bin_rack");
+      geometry_msgs::msg::TransformStamped b;
+      b.header.stamp = now();
+      b.header.frame_id = "bin_rack";
+      b.child_frame_id = bin_frame(i);
+      b.transform.translation.x = target.pose.position.x;
+      b.transform.translation.y = target.pose.position.y;
+      b.transform.translation.z = target.pose.position.z;
+      b.transform.rotation = target.pose.orientation;
+      tfs.push_back(b);
+
+      geometry_msgs::msg::TransformStamped p = b;
+      p.child_frame_id = bin_frame(i) + "_place";
+      if (i < 3) {
+        p.transform.translation.x = bin_rack::kOpening[i][0];
+        p.transform.translation.y = drop_y_;
+        p.transform.translation.z = drop_z_;
+        p.transform.rotation.x = down.x();
+        p.transform.rotation.y = down.y();
+        p.transform.rotation.z = down.z();
+        p.transform.rotation.w = down.w();
+      }
+      tfs.push_back(p);
+    }
+    static_broadcaster_->sendTransform(tfs);
+  }
+
+  // base -> bin_rack, from the rack pose (follows the rack if it moves)
+  void broadcast_rack_frame(const geometry_msgs::msg::PoseStamped & obj_pose)
+  {
+    const auto & p = obj_pose.pose;
+    const tf2::Transform obj(
+      tf2::Quaternion(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w),
+      tf2::Vector3(p.position.x, p.position.y, p.position.z));
+    const tf2::Transform rack = obj * rack_in_obj();
+    geometry_msgs::msg::TransformStamped t;
+    t.header.stamp = now();
+    t.header.frame_id = obj_pose.header.frame_id;
+    t.child_frame_id = "bin_rack";
+    t.transform.translation.x = rack.getOrigin().x();
+    t.transform.translation.y = rack.getOrigin().y();
+    t.transform.translation.z = rack.getOrigin().z();
+    t.transform.rotation.x = rack.getRotation().x();
+    t.transform.rotation.y = rack.getRotation().y();
+    t.transform.rotation.z = rack.getRotation().z();
+    t.transform.rotation.w = rack.getRotation().w();
+    tf_broadcaster_->sendTransform(t);
+  }
+
+  void publish_labels()
+  {
+    std::string json = "{";
+    for (int i = 0; i < bin_rack::kNumBins; ++i) {
+      json += "\"" + bin_frame(i) + "\": \"" + labels_[i] + "\"";
+      json += (i + 1 < bin_rack::kNumBins) ? ", " : "}";
+    }
+    std_msgs::msg::String msg;
+    msg.data = json;
+    labels_publisher_->publish(msg);
+  }
+
+  // {"bin_0": "washer", "bin_2": "hex_screw"}: only bins with a tag seen
+  void bin_tags_callback(const std_msgs::msg::String::SharedPtr msg)
+  {
+    static const std::regex entry("\"bin_(\\d+)\"\\s*:\\s*\"([^\"]*)\"");
+    for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
+      it != end; ++it)
+    {
+      const int i = std::stoi((*it)[1].str());
+      if (i < 0 || i >= bin_rack::kNumBins) {
+        continue;
+      }
+      const std::string type = (*it)[2].str();
+      // one bin per type: clear it from any other bin first
+      for (int j = 0; j < bin_rack::kNumBins; ++j) {
+        if (labels_[j] == type) {
+          labels_[j].clear();
+          from_tag_[j] = false;
+        }
+      }
+      labels_[i] = type;
+      from_tag_[i] = true;
+    }
+    RCLCPP_INFO(get_logger(), "Bin labels updated from tags: %s", msg->data.c_str());
+    publish_labels();
+  }
 
   // Stores the most recently received magnet strength, with default as 0
   std::atomic<float> magnet_strength_{0.0F};
@@ -95,8 +327,9 @@ private:
   {
     storage_bin_pose_ = *message;
     has_storage_bin_pose_ = true;
+    broadcast_rack_frame(storage_bin_pose_);
 
-    RCLCPP_INFO(
+    RCLCPP_DEBUG(
       get_logger(),
       "Received storage bin rack pose: x=%.3f, y=%.3f, z=%.3f",
       storage_bin_pose_.pose.position.x,
@@ -260,6 +493,31 @@ private:
           "package://visualisation/meshes/storage_bin_assembly.obj",
           storage_bin_pose_,
           0.001));
+
+      // One label per bin: green = from its ArUco tag, white = from
+      // cell_layout.yaml, grey = empty
+      for (int i = 0; i < bin_rack::kNumBins; ++i) {
+        visualization_msgs::msg::Marker text;
+        text.header.frame_id = "bin_rack";
+        text.header.stamp = rclcpp::Time(0);
+        text.ns = "bin_labels";
+        text.id = i;
+        text.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        text.action = visualization_msgs::msg::Marker::ADD;
+        const auto & o = bin_rack::kOpening[i];
+        text.pose.position.x = o[0];
+        text.pose.position.y = o[1] + 0.06;   // just in front of the bin
+        text.pose.position.z = o[2] - 0.015;
+        text.pose.orientation.w = 1.0;
+        text.scale.z = 0.018;
+        const bool used = !labels_[i].empty();
+        text.text = used ? labels_[i] : bin_frame(i);
+        text.color.r = from_tag_[i] ? 0.0 : (used ? 1.0 : 0.6);
+        text.color.g = used ? (from_tag_[i] ? 0.8 : 1.0) : 0.6;
+        text.color.b = from_tag_[i] ? 0.0 : (used ? 1.0 : 0.6);
+        text.color.a = 1.0;
+        marker_array.markers.push_back(text);
+      }
     }
 
     // Creates visualisation markers for the safety exclusion zones

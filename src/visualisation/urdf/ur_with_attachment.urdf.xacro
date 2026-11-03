@@ -175,4 +175,26 @@
     <origin xyz="0 0 0" rpy="3.141592653589793 0 0"/>
   </joint>
 
+  <!-- Wrist RGB camera (reads the bin ArUco tags). Optical frame - z = viewing
+       direction (same as the magnet), x = image right, y = image down.
+       PLACEHOLDER position - beside the end effector on the flange plate
+       (universal_attachment.stl puts the camera mount about 100 mm off-axis),
+       tilted 15 deg towards the magnet axis (roll 0.26) so it sees the bin
+       tags from the scan pose. Measure on the real tool and update. -->
+  <link name="wrist_camera_optical"/>
+  <joint name="wrist_camera_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="wrist_camera_optical"/>
+    <origin xyz="-0.100 0 0.030" rpy="0.26 0 1.5707963"/>
+  </joint>
+
+  <!-- Magnet face (TCP), for RViz/TF only - the manipulator applies the same
+       offset itself (EE_OFFSET_Z = 0.1 in manipulator.cpp). Keep them equal. -->
+  <link name="magnet_tip"/>
+  <joint name="magnet_tip_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="magnet_tip"/>
+    <origin xyz="0 0 0.100" rpy="0 0 0"/>
+  </joint>
+
 </robot>

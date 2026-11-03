@@ -30,6 +30,8 @@ setup(
             'localiser = fastener_detector.localiser_node:main',
             'tray_localiser = fastener_detector.tray_localiser_node:main',
             'locate_tray = fastener_detector.tray_localiser_node:image_main',
+            'bin_tags = fastener_detector.bin_tag_node:main',
+            'sim_wrist_camera = fastener_detector.sim_wrist_camera_node:main',
         ],
     },
 )

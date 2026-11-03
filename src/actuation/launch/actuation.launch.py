@@ -263,11 +263,24 @@ def launch_setup(context, *args, **kwargs):
     # 7. GRIPPER BRIDGE NODE
     # ---------------------------------------------------------
 
+    # Simulated gripper (no Arduino) by default when the robot is fake;
+    # override with gripper_sim:=false to drive the real magnet on the bench.
+    gripper_sim = LaunchConfiguration("gripper_sim").perform(context)
+    if gripper_sim == "auto":
+        gripper_sim = use_fake_hardware
+
     gripper_bridge = Node(
         package="actuation",
         executable="gripper_bridge",
         name="gripper_bridge",
         output="screen",
+        parameters=[{
+            "port": LaunchConfiguration("gripper_port"),
+            "baud": 115200,
+            "simulate": gripper_sim == "true",
+            "service_name": "/set_magnet",      # what the manipulator calls
+            "state_topic": "/gripper/state",
+        }],
     )
 
     # ---------------------------------------------------------
@@ -344,6 +357,19 @@ def generate_launch_description():
             "safety_k_position",
             default_value="20",
             description="Safety k-position factor",
+        ),
+
+        DeclareLaunchArgument(
+            "gripper_port",
+            default_value="/dev/ttyACM0",
+            description="Serial port of the gripper Arduino",
+        ),
+
+        DeclareLaunchArgument(
+            "gripper_sim",
+            default_value="auto",
+            choices=["auto", "true", "false"],
+            description="Simulate the gripper (auto = simulate when robot hardware is fake)",
         ),
 
         OpaqueFunction(function=launch_setup),

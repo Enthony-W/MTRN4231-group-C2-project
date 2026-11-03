@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!-- Bin rack (Fusion model: Storage Bin Rack). Frame origin = centre of base-plate underside.
+     +Z up, +Y toward the bin openings. Meshes are in metres. -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="bin_rack" params="parent prefix:='' *origin">
+    <link name="${prefix}bin_rack">
+      <visual>
+        <geometry><mesh filename="package://bin_rack_description/meshes/bin_rack_visual.dae"/></geometry>
+      </visual>
+      <collision>
+        <geometry><mesh filename="package://bin_rack_description/meshes/bin_rack_collision.stl"/></geometry>
+      </collision>
+      <inertial>
+        <mass value="3.0"/>
+        <origin xyz="0 -0.01 0.12"/>
+        <inertia ixx="0.06" iyy="0.05" izz="0.04" ixy="0" ixz="0" iyz="0"/>
+      </inertial>
+    </link>
+    <joint name="${prefix}${parent}_to_bin_rack" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${prefix}bin_rack"/>
+      <xacro:insert_block name="origin"/>
+    </joint>
+  </xacro:macro>
+</robot>

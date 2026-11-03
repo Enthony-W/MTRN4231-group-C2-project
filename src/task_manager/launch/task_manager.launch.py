@@ -2,6 +2,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -24,6 +25,26 @@ def generate_launch_description():
     place_hex_screw_pose = [-0.40, -0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
     place_hex_bolt_pose = [-0.50, -0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
     place_washer_pose = [-0.60, -0.15, 0.20, 1.0, 0.0, 0.0, 0.0]
+
+    # Storage bin rack: the bin_<n>_place TF frames from scene_visualiser
+    # (visualisation/config/cell_layout.yaml). Each frame is the magnet-face
+    # target for that bin (top row: above the open bin, tool down; lower rows:
+    # inside the front slot), z along the approach, so the pose in it is
+    # identity. These replace the base-frame poses above, and the bin
+    # labels (cell_layout.yaml, then the bins' ArUco tags) override them again.
+    in_bin = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    place_hex_screw_frame, place_hex_screw_pose = 'bin_0_place', in_bin
+    place_hex_bolt_frame, place_hex_bolt_pose = 'bin_1_place', in_bin
+    place_washer_frame, place_washer_pose = 'bin_2_place', in_bin
+
+    # Where the wrist camera reads the bins' ArUco tags: magnet face 0.12 m back
+    # out of the middle top bin (bin_1), facing the rack, rolled 180 deg about
+    # the tool axis (quaternion z = 1) so the camera, beside the magnet, is
+    # below it and looks up at the tags under the slots. [] = no scan.
+    # MVP: no bin tags - bins hold what cell_layout.yaml says. To read the
+    # tags again, use the commented pose (and run bin_tags.launch.py)
+    bin_scan_frame = 'bin_1'
+    bin_scan_pose = []   # [0.0, 0.0, -0.12, 0.0, 0.0, 1.0, 0.0]
 
     # Tray frame: the tray pose returned by the /locate_tray service (overhead
     # camera), with its origin at the tray centre, so the centre is [0, 0].
@@ -48,22 +69,38 @@ def generate_launch_description():
             'tray_frame': 'tray',
             'home_frame': base_frame,
             'home_pose': home_pose,
-            'place_hex_screw_frame': base_frame,
+            'place_hex_screw_frame': place_hex_screw_frame,
             'place_hex_screw_pose': place_hex_screw_pose,
-            'place_hex_bolt_frame': base_frame,
+            'place_hex_bolt_frame': place_hex_bolt_frame,
             'place_hex_bolt_pose': place_hex_bolt_pose,
-            'place_washer_frame': base_frame,
+            'place_washer_frame': place_washer_frame,
             'place_washer_pose': place_washer_pose,
             'tray_centre': tray_centre,
             'observe_height': observe_height,
-            'pick_z_offset': 0.0,
+            # magnet face height above the tray frame (table surface) when
+            # picking = tray floor + part height. MEASURE in the lab
+            'pick_z_offset': ParameterValue(LaunchConfiguration('pick_z'), value_type=float),
             'pick_retract_dist': 0.05,
             'place_retract_dist': 0.05,
             'max_pick_attempts': 3,
             'magnet_strength': 100.0,       # % while picking, holding and placing
+            # per type, overrides magnet_strength (-1 = use it). Tune on the robot
+            'magnet_strength_hex_screw': -1.0,
+            'magnet_strength_hex_bolt': -1.0,
+            'magnet_strength_washer': -1.0,
+            'max_goal_retries': 2,          # re-sends of a failed goal (planning)
+            'tick_period': 0.1,             # s between state machine steps
+            'bin_place_suffix': '_place',
+            'bin_scan_frame': bin_scan_frame,
+            # (not passed when empty: ROS cannot type an empty list)
+            **({'bin_scan_pose': bin_scan_pose} if bin_scan_pose else {}),
+            'scan_wait': 3.0,
             'locate_timeout': 10.0,
             'detect_timeout': 5.0,
-            'detections_topic': '/fastener_localiser/detections',
+            # Tony's fastener detector (GUI, camera 1): every piece on the
+            # tray in the tray_markers frame (base -> tray_markers comes from
+            # the overhead camera's /locate_tray)
+            'detections_topic': '/fastener_detector/pieces',
             'use_sim': LaunchConfiguration('use_sim'),
             'sim_tray_pose': sim_tray_pose,
             'sim_num_fasteners': LaunchConfiguration('sim_num_fasteners'),
@@ -76,6 +113,11 @@ def generate_launch_description():
             'use_sim',
             default_value='true',
             description='Fake the overhead and wrist cameras (for RViz without cameras)',
+        ),
+        DeclareLaunchArgument(
+            'pick_z',
+            default_value='0.015',
+            description='Pick height (m) above the tray frame = table surface: tray floor + part',
         ),
         DeclareLaunchArgument(
             'sim_num_fasteners',

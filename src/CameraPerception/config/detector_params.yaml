@@ -7,10 +7,10 @@ video_source:
   ros__parameters:
     loop: true
     fps: 0.0          # 0 = native rate for files, 30 for cameras
-    width: 640        # requested webcam resolution (0 = driver default).
-    height: 480       # 640x480 is the sweet spot in a VM; raise it only if
-                      # threads aren't being detected and the rate allows
-    max_width: 960    # wider frames (e.g. 1080p video files) are scaled down
+    width: 1280       # requested webcam resolution (0 = driver default).
+    height: 720       # 720p by default; if the camera can't do it, it falls
+                      # back to the nearest mode. Use 640x480 if it's slow
+    max_width: 1280   # wider frames (e.g. 1080p video files) are scaled to 720p
     frame_id: camera
 
 tray_localiser:
@@ -35,6 +35,20 @@ tray_localiser:
     image_topic: /overhead_camera/image_raw
     frame_timeout: 3.0       # s to wait for a fresh picture
     debug_image: ""          # e.g. /tmp/tray_topdown.png to save each result
+    # base -> this frame on each /locate_tray: marker 0's centre, x towards
+    # marker 3, y towards marker 1 = the frame the fastener detector (GUI,
+    # camera 1) gives the pieces in
+    tray_marker_frame: tray_markers
+    # Storage bin rack, found in the same photo: ArUco markers (4x4_50) stuck
+    # flat on the rack's base plate behind the bin panel. rack_marker_xy =
+    # each marker CENTRE in the bin_rack frame (origin = centre of the base
+    # plate underside, +x along the rack width, +y towards the bin openings).
+    # PLACEHOLDER - measure on the rack. 2+ markers needed; far apart = better
+    rack_ids: [4, 5]
+    rack_marker_xy: [-0.100, -0.070,   # id 4
+                      0.100, -0.070]   # id 5
+    rack_dictionary: DICT_4X4_50
+    rack_topic: /bin_rack_pose         # bin_rack pose in base (latched)
 
 fastener_localiser:
   ros__parameters:
@@ -52,15 +66,112 @@ fastener_detector:
     publish_debug_mask: false
     detect_every: 10         # look for parts on every Nth frame (1 = every frame)
     # used by the GUI (it reads the camera/video itself):
-    width: 640               # requested webcam resolution
-    height: 480
+    width: 1280              # requested webcam resolution (720p)
+    height: 720
     camera_fps: 15.0         # frame rate asked of the webcam (0 = its default);
                              # lower = less for VirtualBox passthrough to push
-    max_width: 960           # wider frames are scaled down before detection
+    max_width: 1280          # wider frames are scaled to 720p before detection
                              # (also the "Max width" box in the GUI)
     shrink_videos: true      # make a small cached copy of big video files first
 
     smooth_checks: 5         # counts = most common result over this many checks
+
+    # ---- what each camera does (also tick boxes in the GUI) ----
+    cam1_detect_parts: true      # camera 1 (or video file) looks for parts...
+    cam1_white_rect_only: true   # ...only inside the white rectangle it finds
+                                 # (no rectangle in view = no parts counted)
+    cam2_detect_parts: false     # camera 2: ArUco markers only
+    cam2_find_tray: false        # camera 2 measures the tray's global pose.
+                                 # Off: the overhead camera (tray_localiser,
+                                 # /locate_tray) places the tray and publishes
+                                 # base -> tray_markers. Turning this on would
+                                 # publish that frame a second time
+    cam1_coordinates: true       # camera 1 gives tray-local + global mm of
+                                 # ONE target: screws -> bolts -> washers
+
+    # ---- coordinates (millimetres; robot base = (0, 0)) ----
+    # Robot-base marker (camera 2): the CENTRE of this ArUco marker is
+    # global (0, 0), and the axes follow camera 2's picture:
+    #   up in the picture = +x, down = -x, left = +y, right = -y
+    # (it doesn't matter which way round the marker is stuck down).
+    # Needs ref_marker_size_mm. Set -1 to use ref_markers below instead.
+    base_marker_id: 10
+    ref_marker_size_mm: 50.0     # printed black square side of the base /
+                                 # reference markers  <-- MEASURE
+                                 # The base marker sets the whole frame:
+                                 # make it 100 mm+ (in tests 50 mm gave
+                                 # 15-30 mm errors at the tray, 100 mm 2-3)
+
+    # Reference ArUco markers taped flat on the table, seen by camera 2.
+    # "id,x,y[,yaw]; ..." = marker CENTRE in global mm; yaw (deg, default 0)
+    # = which way the marker's printed top edge faces: 0 = towards +y.
+    # With ref_marker_size_mm set, ONE marker is enough; 2+ spread far apart
+    # (e.g. at opposite corners of the work area) is much more accurate.
+    # Without the size, 4 markers are needed. Don't use ids 0-3 (tablet).
+    # (Only used when base_marker_id is -1.)
+    ref_markers: "10,-100,-100,0; 11,-800,-600,0"
+
+    # Tablet markers, in order: bottom-left, top-left, top-right,
+    # bottom-right. Marker 0's CENTRE = tray (0,0); x towards marker 3,
+    # y towards marker 1.
+    tray_marker_ids: "0,1,2,3"
+    # Hand-measured centre-to-centre spacing (used for all maths). Set to
+    # 0.0 to let camera 2 measure it instead; camera 2's measurement is
+    # shown next to these in the GUI either way, as a check.
+    tray_marker_spacing_x_mm: 270.0   # centre of 0 to 3 (and 1 to 2)
+    tray_marker_spacing_y_mm: 180.0   # centre of 0 to 1 (and 3 to 2)
+    tray_marker_size_mm: 0.0        # black square side; lets camera 1 cope
+                                    # with a covered marker (0 = needs all 4)
+    global_frame: base           # frame_id of ~/target_pose (UR: "base" is
+                                 # the pendant's frame, base_link is it
+                                 # turned 180 deg about z - use the one your
+                                 # measured marker positions are in)
+    pick_z_mm: 0.0               # tray surface height in global_frame (z of
+                                 # ~/target_pose and of the tray TF frame)
+
+    # ---- saved coordinate files ----
+    # tray_global_coord.txt  (middle of the tray + angle, from camera 2) and
+    # piece_global_coord.txt (the ONE chosen piece, global mm) go here.
+    # ~/ws = the repo folder (in Docker it's the folder on your PC).
+    # Only use the numbers when the file says  valid: true
+    coord_output_dir: "~/4231/Group_C2_Build"
+    tray_move_mm: 5.0        # tray further than this from its saved
+    tray_move_deg: 2.0       # pose = moved -> files marked not valid...
+    piece_move_mm: 3.0       # (same for the piece, relative to the tray)
+    settle_checks: 5         # ...until it stays still this many checks,
+                             # then the new position is saved
+    lost_checks: 10          # unseen this many checks in a row = gone
+                             # (shorter dropouts, e.g. the arm passing
+                             # over a marker, are ignored)
+
+    # ---- TF tree (ros2 run tf2_tools view_frames / rviz2 TF display) ----
+    #   global_frame -> tray_frame -> target_frame
+    #                   tray_frame -> camera1_frame
+    # tray_markers, not tray: task_manager's 'tray' frame is the tray CENTRE
+    # (from /locate_tray); tray_localiser publishes base -> tray_markers
+    tray_frame: tray_markers     # marker 0 centre, x->marker 3, z up
+    # all pieces, tray_markers frame (Detection3DArray) - task_manager picks
+    # from this (detections_topic)
+    localiser_topic: /fastener_detector/pieces
+    target_frame: pick_target    # the ONE piece to pick next
+    camera1_frame: camera1_optical   # camera 1 (z looking down)
+    cam1_height_mm: 330.0        # camera 1 height above the tray (scanning)
+
+    # ---- finding the white rectangle ----
+    white_rect_min_area_frac: 0.05    # must cover at least 5% of the picture
+    white_rect_max_saturation: 70     # 0-255: higher accepts creamier paper
+    white_rect_relative_brightness: 0.55  # 'white' = at least this fraction
+                                      # of the brightest white in view, so it
+                                      # follows the webcam's auto-exposure.
+                                      # Lower (0.45) if the tray's dim corners
+                                      # get cut off; raise (0.65) if a light
+                                      # desk next to it gets included
+    white_rect_min_brightness: 40     # 0-255: absolute floor
+    white_rect_min_rectangularity: 0.8
+    white_rect_margin_px: 4           # ignore this strip along the edge
+    white_rect_hold_checks: 5         # keep the last position this many
+                                      # checks if it's briefly covered
+    white_rect_work_size: 320
 
     # ---- ArUco markers (also in the GUI) ----
     aruco_enabled: true

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <regex>
 
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -51,6 +52,15 @@ TaskManager::TaskManager()
   declare_parameter("place_retract_dist", 0.05);
   declare_parameter("max_pick_attempts", 3);   // failed picks in a row before giving up
   declare_parameter("magnet_strength", 100.0);  // % while picking, holding and placing
+  // Per type: overrides magnet_strength (too strong lifts several small parts,
+  // too weak drops big ones). -1 = use magnet_strength
+  for (const std::string type : FASTENER_TYPES) {
+    declare_parameter("magnet_strength_" + type, -1.0);
+  }
+  // Placing into a tagged bin uses the <bin><suffix> frame (scene_visualiser:
+  // bin_N_place = drop from above for the open top row, front slot below)
+  declare_parameter("bin_place_suffix", std::string("_place"));
+  declare_parameter("max_goal_retries", 2);    // re-sends of a failed goal (e.g. planning)
 
   // How long to wait for the cameras before giving up, in s
   declare_parameter("locate_timeout", 10.0);
@@ -64,9 +74,23 @@ TaskManager::TaskManager()
 
   // Wrist camera detections; only the latest message is kept
   const auto topic = declare_parameter(
-    "detections_topic", std::string("/fastener_localiser/detections"));
+    "detections_topic", std::string("/fastener_detector/pieces"));
   detections_sub_ = create_subscription<Detections>(
     topic, 10, [this](Detections::SharedPtr msg) { latest_detections_ = msg; });
+
+  // Bin frames (bin_0 ... from scene_visualiser) and what each bin holds
+  // (cell_layout.yaml, then the bins' ArUco tags read by the wrist camera)
+  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+  bin_labels_sub_ = create_subscription<std_msgs::msg::String>(
+    "/cell/bin_labels", rclcpp::QoS(1).transient_local(),
+    [this](std_msgs::msg::String::SharedPtr msg) { onBinLabels(msg); });
+
+  // Scan pose for reading the bins' ArUco tags: [x, y, z, qx, qy, qz, qw] in
+  // bin_scan_frame. Empty = don't scan
+  declare_parameter("bin_scan_frame", std::string("bin_1"));
+  declare_parameter("bin_scan_pose", std::vector<double>{});
+  declare_parameter("scan_wait", 2.0);   // s at the scan pose for the tags to be read
 
   // RViz only: fake both cameras so the whole loop can be tested without them
   use_sim_ = declare_parameter("use_sim", false);
@@ -74,7 +98,11 @@ TaskManager::TaskManager()
     startSimulation();
   }
 
-  timer_ = create_wall_timer(1s, [this]() { tick(); });
+  // Each state change waits for the next tick, so a slow tick adds directly
+  // to the cycle time
+  const double tick_period = declare_parameter("tick_period", 0.1);
+  timer_ = create_wall_timer(
+    std::chrono::duration<double>(tick_period), [this]() { tick(); });
 
   RCLCPP_INFO(get_logger(), "Task manager started in state %s", toString(ur5e_state_).c_str());
 }
@@ -83,9 +111,27 @@ void TaskManager::tick()
 {
   State next = ur5e_state_;
 
+  if (recovering_ && ur5e_state_ != State::DONE && ur5e_state_ != State::ERROR) {
+    // Keep holding the part if there is one (PLACING)
+    const auto home = poseFromParams("home");
+    const int retries = goal_retries_;
+    const auto status = home ?
+      runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "recovery move (home)",
+              ur5e_state_ == State::PLACING) :
+      GoalStatus::FAILED;
+    if (status == GoalStatus::IN_PROGRESS) {
+      return;
+    }
+    goal_retries_ = retries;   // runGoal resets it on success
+    recovering_ = false;
+  }
+
   switch (ur5e_state_) {
     case State::IDLE:
       next = handleIdle();
+      break;
+    case State::SCANNING_BINS:
+      next = handleScanningBins();
       break;
     case State::LOCATING_TRAY:
       next = handleLocatingTray();
@@ -125,6 +171,29 @@ void TaskManager::transitionTo(State next)
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
   ur5e_state_ = next;
   state_entered_ = now();
+  goal_retries_ = 0;
+}
+
+TaskManager::State TaskManager::retryOrError(State current, const std::string & what)
+{
+  const int max_retries = static_cast<int>(get_parameter("max_goal_retries").as_int());
+  if (goal_retries_ < max_retries) {
+    ++goal_retries_;
+    RCLCPP_WARN(
+      get_logger(), "Retrying %s (%d/%d), via home", what.c_str(), goal_retries_, max_retries);
+    recovering_ = true;
+    return current;
+  }
+  return State::ERROR;
+}
+
+double TaskManager::strengthFor(const std::string & label) const
+{
+  const std::string name = "magnet_strength_" + label;
+  if (has_parameter(name) && get_parameter(name).as_double() >= 0.0) {
+    return get_parameter(name).as_double();
+  }
+  return get_parameter("magnet_strength").as_double();
 }
 
 TaskManager::State TaskManager::handleIdle()
@@ -135,10 +204,91 @@ TaskManager::State TaskManager::handleIdle()
   }
   switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", false)) {
     case GoalStatus::IN_PROGRESS: return State::IDLE;
-    case GoalStatus::SUCCEEDED:   return State::LOCATING_TRAY;
-    case GoalStatus::FAILED:      return State::ERROR;
+    case GoalStatus::SUCCEEDED:   return State::SCANNING_BINS;
+    case GoalStatus::FAILED:      return retryOrError(State::IDLE, "home");
   }
   return State::ERROR;
+}
+
+TaskManager::State TaskManager::handleScanningBins()
+{
+  if (get_parameter("bin_scan_pose").as_double_array().empty()) {
+    return State::LOCATING_TRAY;
+  }
+  if (!scan_moved_) {
+    // The bin frames come from scene_visualiser; wait for them, then scan
+    const auto scan_frame = get_parameter("bin_scan_frame").as_string();
+    if (!tf_buffer_->canTransform(base_frame_, scan_frame, tf2::TimePointZero)) {
+      if (timedOut("locate_timeout")) {
+        RCLCPP_WARN(
+          get_logger(), "No %s frame (is scene_visualiser running?): not scanning bin tags",
+          scan_frame.c_str());
+        return State::LOCATING_TRAY;
+      }
+      return State::SCANNING_BINS;
+    }
+    auto scan = poseFromParams("bin_scan");
+    if (scan) {
+      scan = toBaseFrame(*scan);
+    }
+    if (!scan) {
+      return State::ERROR;
+    }
+    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan, 0.0, "bin scan", false)) {
+      case GoalStatus::IN_PROGRESS:
+        return State::SCANNING_BINS;
+      case GoalStatus::SUCCEEDED:
+        scan_moved_ = true;
+        arrived_at_ = now();
+        return State::SCANNING_BINS;
+      case GoalStatus::FAILED:
+        // Not worth stopping for: carry on with the labels we already have
+        if (retryOrError(State::SCANNING_BINS, "bin scan") == State::ERROR) {
+          RCLCPP_WARN(
+            get_logger(), "Could not reach the bin scan pose: using the current bin labels");
+          return State::LOCATING_TRAY;
+        }
+        return State::SCANNING_BINS;
+    }
+  }
+  if ((now() - arrived_at_).seconds() < get_parameter("scan_wait").as_double()) {
+    return State::SCANNING_BINS;
+  }
+  scan_moved_ = false;
+  for (const std::string type : FASTENER_TYPES) {
+    const auto it = bin_for_type_.find(type);
+    RCLCPP_INFO(
+      get_logger(), "  %s -> %s", type.c_str(),
+      it != bin_for_type_.end() ? it->second.c_str() :
+      (get_parameter("place_" + type + "_frame").as_string() + " (no bin label)").c_str());
+  }
+  return State::LOCATING_TRAY;
+}
+
+void TaskManager::onBinLabels(const std_msgs::msg::String::SharedPtr msg)
+{
+  static const std::regex entry("\"(bin_\\d+)\"\\s*:\\s*\"([^\"]*)\"");
+  std::map<std::string, std::string> next;
+  std::vector<std::string> empty_bins;   // in bin order (top row first)
+  for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end; it != end; ++it) {
+    if (!(*it)[2].str().empty()) {
+      next[(*it)[2].str()] = (*it)[1].str();
+    } else {
+      empty_bins.push_back((*it)[1].str());
+    }
+  }
+  // A type with no bin (e.g. its tag was not read, and the bin cell_layout.yaml
+  // gave it now has another type's tag) goes to the first empty bin, so two
+  // types never share a bin
+  for (const std::string type : FASTENER_TYPES) {
+    if (next.count(type) == 0 && !empty_bins.empty()) {
+      next[type] = empty_bins.front();
+      empty_bins.erase(empty_bins.begin());
+      RCLCPP_WARN(
+        get_logger(), "No bin labelled %s: using empty bin %s", type.c_str(), next[type].c_str());
+    }
+  }
+  bin_for_type_ = next;
 }
 
 TaskManager::State TaskManager::handleLocatingTray()
@@ -209,7 +359,7 @@ TaskManager::State TaskManager::handleMovingToTray()
       arrived_at_ = now();
       return State::DETECTING;
     case GoalStatus::FAILED:
-      return State::ERROR;
+      return retryOrError(State::MOVING_TO_TRAY, "observe");
   }
   return State::ERROR;
 }
@@ -253,7 +403,7 @@ TaskManager::State TaskManager::handlePicking()
       }
       return State::RETURNING;
     case GoalStatus::FAILED:
-      return State::ERROR;
+      return retryOrError(State::PICKING, "pick");
   }
   return State::ERROR;
 }
@@ -268,7 +418,7 @@ TaskManager::State TaskManager::handleReturning()
       arrived_at_ = now();
       return State::VERIFYING;
     case GoalStatus::FAILED:
-      return State::ERROR;
+      return retryOrError(State::RETURNING, "return");
   }
   return State::ERROR;
 }
@@ -305,15 +455,33 @@ TaskManager::State TaskManager::handleVerifying()
 
 TaskManager::State TaskManager::handlePlacing()
 {
-  const auto bin = poseFromParams("place_" + target_.label);
+  auto bin = poseFromParams("place_" + target_.label);
+  // The bin labels (ArUco tags / cell_layout.yaml, via /cell/bin_labels) say
+  // which bin holds this type: an identity pose in that bin's place frame is
+  // the target (from scene_visualiser)
+  const auto tagged = bin_for_type_.find(target_.label);
+  if (bin && tagged != bin_for_type_.end()) {
+    bin->header.frame_id = tagged->second + get_parameter("bin_place_suffix").as_string();
+    bin->pose = geometry_msgs::msg::Pose();
+    bin->pose.orientation.w = 1.0;
+  }
+  if (bin) {
+    bin = toBaseFrame(*bin);
+  }
   if (!bin) {
     return State::ERROR;
+  }
+  if (!goal_future_.valid() && !result_future_.valid()) {
+    RCLCPP_INFO(
+      get_logger(), "Placing %s in %s", target_.label.c_str(),
+      tagged != bin_for_type_.end() ? tagged->second.c_str() :
+      get_parameter("place_" + target_.label + "_frame").as_string().c_str());
   }
   const double retract_dist = get_parameter("place_retract_dist").as_double();
   switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place", true)) {
     case GoalStatus::IN_PROGRESS: return State::PLACING;
     case GoalStatus::SUCCEEDED:   return State::MOVING_TO_TRAY;
-    case GoalStatus::FAILED:      return State::ERROR;
+    case GoalStatus::FAILED:      return retryOrError(State::PLACING, "place");
   }
   return State::ERROR;
 }
@@ -336,6 +504,7 @@ TaskManager::GoalStatus TaskManager::runGoal(
         result.result ? result.result->message.c_str() : "no result");
       return GoalStatus::FAILED;
     }
+    goal_retries_ = 0;
     return GoalStatus::SUCCEEDED;
   }
 
@@ -360,8 +529,8 @@ TaskManager::GoalStatus TaskManager::runGoal(
   Manipulate::Goal goal;
   goal.operation = operation;
   goal.retract_dist = retract_dist;
-  goal.strength_percent = magnet_on ?
-    static_cast<float>(get_parameter("magnet_strength").as_double()) : 0.0F;
+  // Holding something = the current target's type (magnet_strength_<type>)
+  goal.strength_percent = magnet_on ? static_cast<float>(strengthFor(target_.label)) : 0.0F;
   goal.target_pose = target;
   goal.target_pose.header.stamp = now();
   goal_future_ = actuation_client_->async_send_goal(goal);
@@ -428,7 +597,19 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
   if (pose.header.frame_id == base_frame_) {
     return pose;
   }
-  if (pose.header.frame_id != tray_frame_ || !tray_located_) {
+  if (pose.header.frame_id != tray_frame_) {
+    // Any other frame (e.g. bin_0 from scene_visualiser) comes from TF
+    pose.header.stamp = builtin_interfaces::msg::Time();
+    try {
+      return tf_buffer_->transform(pose, base_frame_);
+    } catch (const tf2::TransformException & e) {
+      RCLCPP_ERROR(
+        get_logger(), "Cannot transform %s to %s: %s", pose.header.frame_id.c_str(),
+        base_frame_.c_str(), e.what());
+      return std::nullopt;
+    }
+  }
+  if (!tray_located_) {
     RCLCPP_ERROR(
       get_logger(), "Cannot transform %s to %s%s", pose.header.frame_id.c_str(),
       base_frame_.c_str(), tray_located_ ? "" : ": tray not located yet");
@@ -465,9 +646,14 @@ bool TaskManager::chooseTarget(const Detections & detections)
   seen.pose.position.z = get_parameter("pick_z_offset").as_double();
   seen.pose.orientation = toolDownAlongTray();
 
-  const auto pick_pose = toBaseFrame(seen);
+  auto pick_pose = toBaseFrame(seen);
   if (!pick_pose) {
     return false;
+  }
+  if (detections.header.frame_id != tray_frame_) {
+    // A frame from TF (e.g. tray_markers, the fastener detector's frame):
+    // plain tool-down in base, the smallest wrist turn from home
+    pick_pose->pose.orientation = toolDown();
   }
   target_ = {best->results[0].hypothesis.class_id, *pick_pose};
   return true;
@@ -571,6 +757,8 @@ std::string TaskManager::toString(State state)
   switch (state) {
     case State::IDLE:
       return "IDLE";
+    case State::SCANNING_BINS:
+      return "SCANNING_BINS";
     case State::LOCATING_TRAY:
       return "LOCATING_TRAY";
     case State::MOVING_TO_TRAY:

@@ -1,24 +1,22 @@
+import os
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from ament_index_python.packages import get_package_share_directory
-import os
 
 
 def generate_launch_description():
 
-    visualisation_dir = get_package_share_directory('visualisation')
-
-    rviz_config = os.path.join(
-        visualisation_dir,
-        'config',
-        'scene_visualiser.rviz'
-    )
+    # Rack placement + bin labels (also drives /storage_bin_rack_pose)
+    cell_layout = os.path.join(
+        get_package_share_directory('visualisation'), 'config', 'cell_layout.yaml')
 
     scene_visualiser_node = Node(
         package='visualisation',
         executable='scene_visualiser',
         name='scene_visualiser',
-        output='screen'
+        output='screen',
+        parameters=[cell_layout],
     )
 
     return LaunchDescription([

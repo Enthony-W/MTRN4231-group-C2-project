@@ -1,6 +1,7 @@
 #ifndef TASK_MANAGER__TASK_MANAGER_HPP_
 #define TASK_MANAGER__TASK_MANAGER_HPP_
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,7 +13,10 @@
 #include "custom_interfaces/srv/locate_tray.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "tf2_ros/buffer.h"
 #include "tf2_ros/static_transform_broadcaster.h"
+#include "tf2_ros/transform_listener.h"
 #include "vision_msgs/msg/detection3_d_array.hpp"
 
 /**
@@ -50,6 +54,7 @@ private:
   enum class State
   {
     IDLE,             // Moving to home_pose, clear of the overhead camera's view
+    SCANNING_BINS,    // Wrist camera reads the bin ArUco tags (skipped if no bin_scan_pose)
     LOCATING_TRAY,    // Waiting for the overhead camera's tray transform
     MOVING_TO_TRAY,   // Moving to the observation pose above the tray centre
     DETECTING,        // Reading the wrist camera and choosing a fastener to pick
@@ -176,6 +181,29 @@ private:
    */
   State handlePlacing();
 
+  /**
+   * @brief SCANNING_BINS: moves to bin_scan_pose (in bin_scan_frame) so the
+   *        wrist camera can read the bins' ArUco tags, then waits scan_wait s.
+   * @return LOCATING_TRAY when done, or straight away if bin_scan_pose is empty
+   *         or the bin frames never appear (labels from cell_layout.yaml are used).
+   */
+  State handleScanningBins();
+
+  /// /cell/bin_labels (JSON {"bin_0": "hex_screw", ...}) -> bin_for_type_
+  void onBinLabels(const std_msgs::msg::String::SharedPtr msg);
+
+  /**
+   * @brief Called by a state handler when its goal FAILED. Retries the goal (by
+   *        staying in @p current, so runGoal() sends it again) up to
+   *        max_goal_retries times in a row, then gives up.
+   * @return @p current to retry, or ERROR.
+   */
+  State retryOrError(State current, const std::string & what);
+
+  /// Magnet strength in % for fastener type @p label: magnet_strength_<label>
+  /// if set (>= 0), otherwise magnet_strength.
+  double strengthFor(const std::string & label) const;
+
   using Manipulate = custom_interfaces::action::Manipulate;
   using GoalHandle = rclcpp_action::ClientGoalHandle<Manipulate>;
   using Detections = vision_msgs::msg::Detection3DArray;
@@ -298,6 +326,20 @@ private:
   int count_before_pick_;
   /// Failed picks in a row, reset once a pick works.
   int failed_picks_;
+  /// Failed actuation goals in a row, reset when a goal succeeds.
+  int goal_retries_{0};
+  /// After a failed goal, go home before trying it again: a different arm
+  /// configuration usually fixes a failed straight-line move.
+  bool recovering_{false};
+  /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,
+  /// else cell_layout.yaml). Overrides place_<type>_frame when present.
+  std::map<std::string, std::string> bin_for_type_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bin_labels_sub_;
+  /// SCANNING_BINS: set once the arm has reached the scan pose.
+  bool scan_moved_{false};
+  /// TF for frames other than base/tray (the bin_<n> frames from scene_visualiser).
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
   using LocateTray = custom_interfaces::srv::LocateTray;
   /// Client for the overhead camera's /locate_tray service, and the pending

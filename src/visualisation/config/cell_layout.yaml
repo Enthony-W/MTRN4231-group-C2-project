@@ -1,0 +1,26 @@
+# Work-cell layout for scene_visualiser. All in the UR 'base' frame, metres /
+# radians. MEASURE THESE ON THE REAL CELL.
+#
+# Storage bin rack: rack_* is the bin_rack frame (centre of the base-plate
+# underside, +y towards the bin openings). rack_yaw = -pi/2 turns the openings
+# to face the robot (rack +y -> base +x). scene_visualiser publishes it as
+# /storage_bin_rack_pose (the storage_bin_assembly.obj frame), which RViz and
+# the manipulator's collision scene use, and broadcasts the bin_0 ... bin_8 TF
+# frames task_manager places into.
+# The overhead camera finds the rack from its ArUco markers (tray_localiser,
+# on every /locate_tray, -> /bin_rack_pose) and that replaces the pose below,
+# which is only the start-up / no-camera placement.
+# The manipulator keeps the arm 0.1 m inside the safety planes (x, y < 0.19).
+# Dropping into bin_0 (the +y end) failed in sim past about y = 0.05, so put
+# the rack with its centre at y = -0.08 or more negative (bin_0 at y ~0.03).
+/**:
+  ros__parameters:
+    rack_x: -0.55
+    rack_y: -0.08
+    rack_z: 0.0
+    rack_yaw: -1.5707963
+    publish_rack_pose: true
+    # Fastener type in each bin: index = row * 3 + col, row 0 = top,
+    # col 0 = most negative rack x. "" = empty. The bins' ArUco tags
+    # (bin_tags.launch.py) override these when they are read.
+    bin_labels: ["hex_screw", "hex_bolt", "washer", "", "", "", "", "", ""]
