@@ -13,6 +13,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -23,6 +24,10 @@ def generate_launch_description():
         DeclareLaunchArgument('source', default_value='camera:0',
                               description='camera:0, camera:/dev/video2, '
                                           'camera:http://... or a video/image file'),
+        DeclareLaunchArgument('max_width', default_value='960',
+                              description='frames wider than this are shrunk; '
+                                          'raise it (e.g. 1280) if small tray '
+                                          'markers are missed'),
 
         # max_width 960: full-size phone frames (~6 MB raw) are dropped between
         # nodes with best-effort camera QoS, so the localiser never gets one
@@ -30,7 +35,8 @@ def generate_launch_description():
              name='overhead_video_source', output='screen',
              parameters=[{'source': LaunchConfiguration('source'),
                           'frame_id': 'overhead_camera',
-                          'max_width': 960}],
+                          'max_width': ParameterValue(
+                              LaunchConfiguration('max_width'), value_type=int)}],
              remappings=[('~/image_raw', '/overhead_camera/image_raw')]),
 
         Node(package='fastener_detector', executable='tray_localiser',

@@ -1,38 +1,50 @@
 """Fastener localiser node.
 
 Turns the detector's pixel detections into positions in metres on the tray,
-using one ArUco marker lying flat on the tray as a ruler.
+using the four ArUco markers on the tray's corners (ids 0-3) as a ruler.
 
 Subscribes:  /fastener_detector/detections_json  std_msgs/String
 Publishes:   ~/detections  vision_msgs/Detection3DArray  label, score, pose
+                           (remapped to /fastener_detector/pieces, which
+                           task_manager listens to)
              ~/poses       geometry_msgs/PoseArray       same poses, for RViz
 
 How it works
-  The marker's 4 corners are seen in pixels and their real positions are
-  known from marker_length_m. That gives a homography: a mapping from any
-  pixel on the tray plane to metres on that plane. Each detection's centre
-  pixel is pushed through it. No camera calibration is needed and the camera
-  may move, as long as the marker stays in view.
+  The four marker centres are seen in pixels and their real positions on
+  the tray are known from the measured spacing. That gives a homography: a
+  mapping from any pixel on the tray plane to metres on that plane. Each
+  detection's centre pixel is pushed through it. No camera calibration is
+  needed and the camera may move, as long as the markers stay in view.
 
-Output frame (frame_id, default "tray")
-  Origin at the centre of the reference marker. x along the marker's top
-  edge (left to right), y towards its top edge, z up out of the tray.
-  Orientation is identity: only the position is measured.
+Output frame (frame_id, default "tray_markers")
+  Origin at the centre of tray marker 0, x towards marker 3, y towards
+  marker 1, z up out of the tray. This is the frame tray_localiser (overhead
+  camera) publishes as TF base -> tray_markers, so task_manager can turn
+  every pose into the robot's base frame. Orientation is identity: only the
+  position is measured.
+
+Stamp
+  The image's time, so task_manager can ignore frames taken before the arm
+  stopped above the tray.
 
 Assumptions
-  Parts lie flat on the same plane as the marker. Accuracy drops further
-  from the marker, so use a big marker (5 cm or more) close to the parts.
+  Parts lie flat on the same plane as the markers. Parts outside the marker
+  rectangle (plus margin_m) are dropped: they are on the table, not the tray.
 
 Parameters
-  marker_length_m  printed black-square side in metres (must be set, > 0)
-  marker_id        id of the reference marker; -1 = first one seen
+  tray_marker_ids  [origin, +y, far corner, +x] = [0, 1, 2, 3]
+  spacing_x_m      centre spacing marker 0 -> 3 (and 1 -> 2), metres
+  spacing_y_m      centre spacing marker 0 -> 1 (and 3 -> 2), metres
+  marker_size_m    printed black-square side; when set, 1-3 markers in view
+                   are enough (their corners are used). 0 = all 4 needed
+  margin_m         how far outside the marker rectangle a part may be
   frame_id         frame of the output poses
   labels           classes to output
 """
 import json
+from types import SimpleNamespace
+from typing import List, Optional, Tuple
 
-import cv2
-import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose, PoseArray
 from rclpy.executors import ExternalShutdownException
@@ -42,58 +54,96 @@ from std_msgs.msg import Header, String
 from vision_msgs.msg import (Detection3D, Detection3DArray,
                              ObjectHypothesisWithPose)
 
+from .coordinates import TrayMarkers, apply_h, local_h_from_markers
+
+
+def pieces_on_tray(detections, markers, tm: TrayMarkers, margin_mm: float,
+                   labels) -> Tuple[Optional[List[tuple]], List[int]]:
+    """Tray positions of the detections, from detections_json data.
+
+    @param detections  detections_json 'detections' (label, score, bbox px)
+    @param markers     detections_json 'aruco' (id, corners px)
+    @param tm          tray marker ids and spacing, in mm
+    @param margin_mm   parts further outside the marker rectangle are dropped
+    @param labels      classes to keep
+    @return ([(label, score, x_mm, y_mm)], marker ids seen), or
+            (None, ids seen) if too few tray markers are in view
+    """
+    seen = [SimpleNamespace(id=m['id'], corners=m['corners']) for m in markers]
+    H, ids = local_h_from_markers(seen, tm)
+    if H is None:
+        return None, ids
+    out = []
+    for d in detections:
+        if d['label'] not in labels:
+            continue
+        x, y, w, h = d['bbox']
+        lx, ly = apply_h(H, [(x + w / 2.0, y + h / 2.0)])[0]
+        if -margin_mm <= lx <= tm.dx + margin_mm and \
+                -margin_mm <= ly <= tm.dy + margin_mm:
+            out.append((d['label'], float(d['score']), float(lx), float(ly)))
+    return out, ids
+
 
 class LocaliserNode(Node):
     def __init__(self):
         super().__init__('fastener_localiser')
-        self.declare_parameter('marker_length_m', 0.0)
-        self.declare_parameter('marker_id', -1)
-        self.declare_parameter('frame_id', 'tray')
+        self.declare_parameter('tray_marker_ids', [0, 1, 2, 3])
+        self.declare_parameter('spacing_x_m', 0.270)
+        self.declare_parameter('spacing_y_m', 0.180)
+        self.declare_parameter('marker_size_m', 0.0)
+        self.declare_parameter('margin_m', 0.03)
+        self.declare_parameter('frame_id', 'tray_markers')
         self.declare_parameter('labels', ['hex_screw', 'hex_bolt', 'washer'])
 
         self.sub = self.create_subscription(
             String, '/fastener_detector/detections_json', self._on_detections, 10)
         self.pub_det = self.create_publisher(Detection3DArray, '~/detections', 10)
         self.pub_poses = self.create_publisher(PoseArray, '~/poses', 10)
-        self.get_logger().info('Fastener localiser started')
+        self.get_logger().info(
+            f'Fastener localiser started: tray markers '
+            f'{list(self.get_parameter("tray_marker_ids").value)}, '
+            f'poses in {self.get_parameter("frame_id").value}')
 
     # -------------------------------------------------------------- #
+    def _tray_markers(self) -> TrayMarkers:
+        """Tray marker layout from the parameters, in mm (coordinates.py)."""
+        ids = tuple(int(i) for i in self.get_parameter('tray_marker_ids').value)
+        return TrayMarkers(
+            ids,
+            1000.0 * float(self.get_parameter('spacing_x_m').value),
+            1000.0 * float(self.get_parameter('spacing_y_m').value),
+            1000.0 * float(self.get_parameter('marker_size_m').value))
+
     def _on_detections(self, msg: String):
         data = json.loads(msg.data)
-
-        length = float(self.get_parameter('marker_length_m').value)
-        if length <= 0.0:
+        tm = self._tray_markers()
+        pieces, ids = pieces_on_tray(
+            data.get('detections', []), data.get('aruco', []), tm,
+            1000.0 * float(self.get_parameter('margin_m').value),
+            set(self.get_parameter('labels').value))
+        if pieces is None:
             self.get_logger().warn(
-                'Set marker_length_m to the printed marker size in metres',
-                throttle_duration_sec=5.0)
+                f'Tray markers {list(tm.ids)} not all in view (saw {ids}), '
+                'cannot localise', throttle_duration_sec=5.0)
             return
 
-        marker = self._reference_marker(data.get('aruco', []))
-        if marker is None:
-            self.get_logger().warn(
-                'Reference ArUco marker not in view, cannot localise',
-                throttle_duration_sec=5.0)
-            return
-
-        to_tray = self._pixel_to_tray(marker['corners'], length)
-        labels = set(self.get_parameter('labels').value)
         header = Header(
             stamp=Time(seconds=data['stamp']).to_msg(),
             frame_id=self.get_parameter('frame_id').value)
-
         detections = Detection3DArray(header=header)
         poses = PoseArray(header=header)
-        for d in data.get('detections', []):
-            if d['label'] not in labels:
-                continue
-            x, y, w, h = d['bbox']
-            pose = self._tray_pose(to_tray, x + w / 2.0, y + h / 2.0)
+        for label, score, x_mm, y_mm in pieces:
+            pose = Pose()
+            pose.position.x = x_mm / 1000.0
+            pose.position.y = y_mm / 1000.0
+            pose.orientation.w = 1.0
 
-            det = Detection3D(header=header, id=d['label'])
+            det = Detection3D(header=header, id=label)
             det.bbox.center = pose
             hyp = ObjectHypothesisWithPose()
-            hyp.hypothesis.class_id = d['label']
-            hyp.hypothesis.score = float(d['score'])
+            hyp.hypothesis.class_id = label
+            hyp.hypothesis.score = score
             hyp.pose.pose = pose
             det.results.append(hyp)
 
@@ -102,36 +152,6 @@ class LocaliserNode(Node):
 
         self.pub_det.publish(detections)
         self.pub_poses.publish(poses)
-
-    def _reference_marker(self, markers):
-        """Returns the marker to measure from, or None if it is not in view."""
-        wanted = int(self.get_parameter('marker_id').value)
-        for m in markers:
-            if wanted < 0 or m['id'] == wanted:
-                return m
-        return None
-
-    @staticmethod
-    def _pixel_to_tray(corners_px, length):
-        """Homography from image pixels to metres in the marker's frame.
-
-        ArUco corners are clockwise from the marker's top-left, so they map to
-        (-h, h), (h, h), (h, -h), (-h, -h) with h = half the marker length.
-        """
-        h = length / 2.0
-        src = np.float32(corners_px)
-        dst = np.float32([[-h, h], [h, h], [h, -h], [-h, -h]])
-        return cv2.getPerspectiveTransform(src, dst)
-
-    @staticmethod
-    def _tray_pose(to_tray, u, v) -> Pose:
-        """Pose on the tray (z = 0, identity orientation) under pixel (u, v)."""
-        x, y = cv2.perspectiveTransform(np.float32([[[u, v]]]), to_tray)[0][0]
-        pose = Pose()
-        pose.position.x = float(x)
-        pose.position.y = float(y)
-        pose.orientation.w = 1.0
-        return pose
 
 
 def main(args=None):

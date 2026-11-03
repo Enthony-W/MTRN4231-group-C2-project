@@ -52,10 +52,15 @@ tray_localiser:
 
 fastener_localiser:
   ros__parameters:
-    marker_length_m: 0.0     # printed black-square side in metres (e.g. 0.05).
-                             # Must be set, or no poses are published
-    marker_id: -1            # reference marker id; -1 = first one seen
-    frame_id: tray           # poses are relative to the marker's centre
+    # Wrist camera: pieces in metres on the tray, from tray markers 0-3
+    # (the same frame tray_localiser publishes as TF base -> tray_markers)
+    tray_marker_ids: [0, 1, 2, 3]   # origin, +y, far corner, +x
+    spacing_x_m: 0.270       # centre 0 -> 3 (checked: 268-270 mm)
+    spacing_y_m: 0.180       # centre 0 -> 1 (checked: 178-183 mm)
+    marker_size_m: 0.0       # black square side; set (e.g. 0.07) to cope
+                             # with a covered marker. 0 = all 4 needed
+    margin_m: 0.03           # parts further outside the markers are dropped
+    frame_id: tray_markers
     labels: [hex_screw, hex_bolt, washer]
 
 fastener_detector:

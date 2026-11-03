@@ -7,8 +7,10 @@ Headless, as separate ROS nodes (no GUI):
   ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=camera:0
   ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=/home/me/parts.mp4
 
-Both modes also start fastener_localiser, which turns detections into poses
-in metres (needs an ArUco marker on the tray, see localiser_node.py).
+nodes mode also starts fastener_localiser, which turns detections into
+poses in metres on the tray (from tray markers 0-3) on
+/fastener_detector/pieces - what task_manager picks from. The GUI publishes
+that topic itself.
 """
 import os
 
@@ -56,11 +58,15 @@ def generate_launch_description():
              name='fastener_detector', output='screen', condition=nodes_mode,
              parameters=[params,
                          {'backend': LaunchConfiguration('backend'),
-                          'yolo_model': LaunchConfiguration('yolo_model')}],
+                          'yolo_model': LaunchConfiguration('yolo_model'),
+                          # the tray markers 0-3; 'auto' could lock onto the
+                          # 4x4 reference markers instead
+                          'aruco_dictionary': 'DICT_ARUCO_ORIGINAL'}],
              remappings=[('image', '/camera/image_raw')]),
 
-        # ---- pixel detections -> poses on the tray (both modes) ----
+        # ---- pixel detections -> poses on the tray (nodes mode) ----
         Node(package='fastener_detector', executable='localiser',
-             name='fastener_localiser', output='screen',
-             parameters=[params]),
+             name='fastener_localiser', output='screen', condition=nodes_mode,
+             parameters=[params],
+             remappings=[('~/detections', '/fastener_detector/pieces')]),
     ])
