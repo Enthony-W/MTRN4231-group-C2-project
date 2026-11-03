@@ -1,0 +1,568 @@
+#include "c2_control_panel/control_panel.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <regex>
+
+#include <QDateTime>
+#include <QFont>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSlider>
+#include <QTabWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include "pluginlib/class_list_macros.hpp"
+#include "rviz_common/display_context.hpp"
+#include "rviz_common/ros_integration/ros_node_abstraction_iface.hpp"
+
+namespace c2_control_panel
+{
+
+namespace
+{
+const char * const TYPES[] = {"hex_screw", "hex_bolt", "washer"};
+const char * const TYPE_NAMES[] = {"Screws (hex_screw)", "Bolts (hex_bolt)", "Washers"};
+// Nodes whose log lines are shown in the Log tab
+const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge",
+  "tray_localiser", "scene_visualiser", "fastener_detector"};
+
+QPushButton * button(const QString & text, const QString & tip, const QString & style = "")
+{
+  auto * b = new QPushButton(text);
+  b->setToolTip(tip);
+  b->setMinimumHeight(30);
+  if (!style.isEmpty()) {b->setStyleSheet(style);}
+  return b;
+}
+
+QImage toQImage(const sensor_msgs::msg::Image & m)
+{
+  const auto * d = m.data.data();
+  const int w = static_cast<int>(m.width), h = static_cast<int>(m.height);
+  const int step = static_cast<int>(m.step);
+  if (m.encoding == "rgb8") {
+    return QImage(d, w, h, step, QImage::Format_RGB888).copy();
+  }
+  if (m.encoding == "bgr8") {
+    return QImage(d, w, h, step, QImage::Format_RGB888).rgbSwapped();
+  }
+  if (m.encoding == "mono8") {
+    return QImage(d, w, h, step, QImage::Format_Grayscale8).copy();
+  }
+  if (m.encoding == "rgba8") {
+    return QImage(d, w, h, step, QImage::Format_RGBA8888).copy();
+  }
+  if (m.encoding == "bgra8") {
+    return QImage(d, w, h, step, QImage::Format_ARGB32).copy();
+  }
+  return QImage();
+}
+}  // namespace
+
+ControlPanel::ControlPanel(QWidget * parent)
+: rviz_common::Panel(parent)
+{
+  cams_[0].title = "Camera 1 - pieces (fastener detector GUI)";
+  cams_[0].topic = "/fastener_detector/annotated_image/compressed";
+  cams_[1].title = "Overhead camera - tray + rack";
+  cams_[1].topic = "/overhead_camera/image_raw";
+
+  auto * layout = new QVBoxLayout(this);
+  layout->setContentsMargins(4, 4, 4, 4);
+
+  // ---- state + main buttons, always visible ----
+  state_label_ = new QLabel("waiting for task_manager...");
+  QFont f = state_label_->font();
+  f.setPointSize(f.pointSize() + 4);
+  f.setBold(true);
+  state_label_->setFont(f);
+  state_label_->setAlignment(Qt::AlignCenter);
+  state_label_->setStyleSheet("padding:6px; border-radius:4px; background:#ddd;");
+  layout->addWidget(state_label_);
+
+  status_label_ = new QLabel("");
+  status_label_->setWordWrap(true);
+  status_label_->setStyleSheet("color:#333;");
+  layout->addWidget(status_label_);
+
+  auto * run = new QHBoxLayout();
+  start_btn_ = button("Start", "Sort the whole tray",
+      "background:#2e7d32; color:white; font-weight:bold;");
+  stop_btn_ = button("Stop", "Finish the fastener in hand, then wait");
+  auto * abort_btn = button("ABORT", "Cancel the arm's move now (the hardware E-stop is still the real stop)",
+      "background:#c62828; color:white; font-weight:bold;");
+  auto * reset_btn = button("Reset", "Clear ERROR / DONE so tests or Start can run");
+  run->addWidget(start_btn_);
+  run->addWidget(stop_btn_);
+  run->addWidget(abort_btn);
+  run->addWidget(reset_btn);
+  layout->addLayout(run);
+  connect(start_btn_, &QPushButton::clicked, this, [this]() {sendCommand("start");});
+  connect(stop_btn_, &QPushButton::clicked, this, [this]() {sendCommand("stop");});
+  connect(abort_btn, &QPushButton::clicked, this, [this]() {sendCommand("abort");});
+  connect(reset_btn, &QPushButton::clicked, this, [this]() {sendCommand("reset");});
+
+  // Counts always visible; cameras / tests / log in tabs (cameras first)
+  layout->addWidget(buildRunTab());
+  auto * tabs = new QTabWidget();
+  tabs->addTab(buildCameraTab(), "Cameras");
+  tabs->addTab(buildTestTab(), "Test parts");
+  tabs->addTab(buildLogTab(), "Log");
+  layout->addWidget(tabs, 1);
+  setMinimumWidth(430);
+
+  timer_ = new QTimer(this);
+  connect(timer_, &QTimer::timeout, this, &ControlPanel::refresh);
+}
+
+ControlPanel::~ControlPanel() = default;
+
+QWidget * ControlPanel::buildRunTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  v->setContentsMargins(0, 0, 0, 0);
+  auto * box = new QGroupBox("Fasteners");
+  auto * g = new QGridLayout(box);
+  auto * h1 = new QLabel("<b>On tray</b>");
+  auto * h2 = new QLabel("<b>Sorted</b>");
+  h1->setAlignment(Qt::AlignCenter);
+  h2->setAlignment(Qt::AlignCenter);
+  g->addWidget(h1, 0, 1);
+  g->addWidget(h2, 0, 2);
+  QFont big;
+  big.setPointSize(big.pointSize() + 3);
+  big.setBold(true);
+  int row = 1;
+  for (int i = 0; i < 3; ++i, ++row) {
+    g->addWidget(new QLabel(TYPE_NAMES[i]), row, 0);
+    auto * a = new QLabel("-");
+    auto * b = new QLabel("0");
+    a->setFont(big);
+    b->setFont(big);
+    a->setAlignment(Qt::AlignCenter);
+    b->setAlignment(Qt::AlignCenter);
+    g->addWidget(a, row, 1);
+    g->addWidget(b, row, 2);
+    tray_labels_[TYPES[i]] = a;
+    sorted_labels_[TYPES[i]] = b;
+  }
+  g->addWidget(new QLabel("<b>Total</b>"), row, 0);
+  tray_total_ = new QLabel("-");
+  sorted_total_ = new QLabel("0");
+  tray_total_->setFont(big);
+  sorted_total_->setFont(big);
+  tray_total_->setAlignment(Qt::AlignCenter);
+  sorted_total_->setAlignment(Qt::AlignCenter);
+  g->addWidget(tray_total_, row, 1);
+  g->addWidget(sorted_total_, row, 2);
+  v->addWidget(box);
+
+  auto * row2 = new QHBoxLayout();
+  magnet_label_ = new QLabel("Magnet: -");
+  magnet_label_->setFont(big);
+  row2->addWidget(magnet_label_, 1);
+  auto * reset_counts = button("Reset sorted", "Zero the 'Sorted' column");
+  connect(reset_counts, &QPushButton::clicked, this, [this]() {sendCommand("reset_counts");});
+  row2->addWidget(reset_counts);
+  v->addLayout(row2);
+  pieces_age_ = new QLabel("camera 1: no pieces message yet");
+  pieces_age_->setStyleSheet("color:#666;");
+  v->addWidget(pieces_age_);
+  return w;
+}
+
+QWidget * ControlPanel::buildCameraTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  for (int i = 0; i < 2; ++i) {
+    auto & c = cams_[i];
+    auto * box = new QGroupBox(c.title);
+    auto * bv = new QVBoxLayout(box);
+    c.view = new QLabel("no image yet");
+    c.view->setAlignment(Qt::AlignCenter);
+    c.view->setMinimumSize(240, 160);
+    c.view->setStyleSheet("background:#222; color:#aaa;");
+    c.view->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    bv->addWidget(c.view, 1);
+    auto * row = new QHBoxLayout();
+    c.topic_edit = new QLineEdit(c.topic);
+    c.topic_edit->setToolTip("Image topic (ending in /compressed = JPEG). Enter to apply");
+    connect(c.topic_edit, &QLineEdit::returnPressed, this, &ControlPanel::resubscribeCameras);
+    row->addWidget(c.topic_edit, 1);
+    c.info = new QLabel("");
+    c.info->setStyleSheet("color:#666;");
+    row->addWidget(c.info);
+    bv->addLayout(row);
+    v->addWidget(box, 1);
+  }
+  return w;
+}
+
+QWidget * ControlPanel::buildTestTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  auto * note = new QLabel(
+    "Each test runs on its own. Only available when the task is READY, DONE or ERROR "
+    "(press Stop / Reset first). Keep a hand on the E-stop.");
+  note->setWordWrap(true);
+  note->setStyleSheet("color:#555;");
+  v->addWidget(note);
+
+  // Gripper
+  auto * g1 = new QGroupBox("1. Electromagnet (gripper_bridge -> Arduino)");
+  auto * l1 = new QVBoxLayout(g1);
+  auto * r1 = new QHBoxLayout();
+  magnet_slider_ = new QSlider(Qt::Horizontal);
+  magnet_slider_->setRange(0, 100);
+  magnet_slider_->setValue(50);
+  magnet_slider_value_ = new QLabel("50%");
+  connect(magnet_slider_, &QSlider::valueChanged, this,
+    [this](int val) {magnet_slider_value_->setText(QString::number(val) + "%");});
+  r1->addWidget(magnet_slider_, 1);
+  r1->addWidget(magnet_slider_value_);
+  l1->addLayout(r1);
+  auto * r1b = new QHBoxLayout();
+  auto * set = button("Set", "Magnet to the slider value");
+  auto * on = button("On 100%", "Magnet fully on");
+  auto * off = button("Off", "Magnet off", "font-weight:bold;");
+  connect(set, &QPushButton::clicked, this, [this]() {setMagnet(magnet_slider_->value());});
+  connect(on, &QPushButton::clicked, this, [this]() {setMagnet(100.0);});
+  connect(off, &QPushButton::clicked, this, [this]() {setMagnet(0.0);});
+  r1b->addWidget(set);
+  r1b->addWidget(on);
+  r1b->addWidget(off);
+  l1->addLayout(r1b);
+  v->addWidget(g1);
+  test_buttons_.insert(test_buttons_.end(), {set, on});   // Off is always allowed
+
+  // Cameras / localisation
+  auto * g2 = new QGroupBox("2. Overhead camera");
+  auto * l2 = new QVBoxLayout(g2);
+  auto * loc = button("Locate tray + rack",
+      "One overhead photo -> tray pose, tray_markers frame and rack pose (no arm motion)");
+  connect(loc, &QPushButton::clicked, this, [this]() {sendCommand("locate");});
+  l2->addWidget(loc);
+  v->addWidget(g2);
+  test_buttons_.push_back(loc);
+
+  // Arm
+  auto * g3 = new QGroupBox("3. Arm motion (MoveIt)");
+  auto * l3 = new QGridLayout(g3);
+  auto * home = button("Home", "Move to the home pose");
+  auto * observe = button("Above tray", "Move to the camera pose above the tray (locates it first)");
+  connect(home, &QPushButton::clicked, this, [this]() {sendCommand("home");});
+  connect(observe, &QPushButton::clicked, this, [this]() {sendCommand("observe");});
+  l3->addWidget(home, 0, 0);
+  l3->addWidget(observe, 0, 1);
+  const char * bin_names[] = {"Bin 0 (screws)", "Bin 1 (bolts)", "Bin 2 (washers)"};
+  for (int i = 0; i < 3; ++i) {
+    auto * b = button(bin_names[i], "Move above this bin's drop pose, magnet off");
+    connect(b, &QPushButton::clicked, this, [this, i]() {sendCommand(QString("bin:%1").arg(i));});
+    l3->addWidget(b, 1, i);
+    test_buttons_.push_back(b);
+  }
+  v->addWidget(g3);
+  test_buttons_.insert(test_buttons_.end(), {home, observe});
+
+  // Sorting
+  auto * g4 = new QGroupBox("4. Pick and place");
+  auto * l4 = new QVBoxLayout(g4);
+  auto * one = button("Sort ONE fastener",
+      "Locate, look, pick the best piece, check it left the tray, drop it in its bin, stop");
+  connect(one, &QPushButton::clicked, this, [this]() {sendCommand("sort_one");});
+  l4->addWidget(one);
+  v->addWidget(g4);
+  test_buttons_.push_back(one);
+
+  v->addStretch(1);
+  auto * scroll = new QScrollArea();
+  scroll->setWidget(w);
+  scroll->setWidgetResizable(true);
+  return scroll;
+}
+
+QWidget * ControlPanel::buildLogTab()
+{
+  log_ = new QPlainTextEdit();
+  log_->setReadOnly(true);
+  log_->setMaximumBlockCount(500);
+  QFont mono("Monospace");
+  mono.setStyleHint(QFont::TypeWriter);
+  mono.setPointSize(8);
+  log_->setFont(mono);
+  return log_;
+}
+
+void ControlPanel::onInitialize()
+{
+  node_ = getDisplayContext()->getRosNodeAbstraction().lock()->get_raw_node();
+  subscribe();
+  timer_->start(100);
+}
+
+void ControlPanel::subscribe()
+{
+  using std::placeholders::_1;
+  cmd_client_ = node_->create_client<custom_interfaces::srv::TaskCommand>("/task_manager/command");
+  magnet_client_ = node_->create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
+  const auto latched = rclcpp::QoS(1).transient_local();
+
+  state_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/task_manager/state", latched, [this](std_msgs::msg::String::SharedPtr m) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      state_ = m->data;
+      state_time_ = node_->now();
+    });
+  sorted_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/task_manager/sorted", latched, [this](std_msgs::msg::String::SharedPtr m) {
+      static const std::regex entry("\"(\\w+)\"\\s*:\\s*(\\d+)");
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (std::sregex_iterator it(m->data.begin(), m->data.end(), entry), end; it != end; ++it) {
+        sorted_[(*it)[1].str()] = std::stoi((*it)[2].str());
+      }
+    });
+  pieces_sub_ = node_->create_subscription<vision_msgs::msg::Detection3DArray>(
+    "/fastener_detector/pieces", 10, [this](vision_msgs::msg::Detection3DArray::SharedPtr m) {
+      std::map<std::string, int> n;
+      for (const auto & d : m->detections) {
+        if (!d.results.empty()) {++n[d.results[0].hypothesis.class_id];}
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      on_tray_ = n;
+      have_pieces_ = true;
+      pieces_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
+  magnet_sub_ = node_->create_subscription<std_msgs::msg::Float32>(
+    "/gripper/state", 10, [this](std_msgs::msg::Float32::SharedPtr m) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      magnet_ = m->data;
+    });
+  log_sub_ = node_->create_subscription<rcl_interfaces::msg::Log>(
+    "/rosout", rclcpp::QoS(100), [this](rcl_interfaces::msg::Log::SharedPtr m) {
+      bool ours = false;
+      for (const char * n : LOG_NODES) {
+        if (m->name == n) {ours = true;}
+      }
+      if (!ours || m->level < rcl_interfaces::msg::Log::INFO) {return;}
+      const char * lvl = m->level >= rcl_interfaces::msg::Log::ERROR ? "ERROR" :
+      (m->level >= rcl_interfaces::msg::Log::WARN ? "WARN " : "INFO ");
+      const auto t = QDateTime::fromMSecsSinceEpoch(
+        static_cast<qint64>(m->stamp.sec) * 1000 + m->stamp.nanosec / 1000000);
+      addLog(t.toString("HH:mm:ss").toStdString() + " " + lvl + " [" + m->name + "] " + m->msg);
+    });
+  subscribeCamera(0);
+  subscribeCamera(1);
+}
+
+void ControlPanel::subscribeCamera(int i)
+{
+  auto & c = cams_[i];
+  c.compressed_sub.reset();
+  c.raw_sub.reset();
+  const std::string topic = c.topic.toStdString();
+  if (topic.empty()) {return;}
+  const auto qos = rclcpp::SensorDataQoS();
+  if (c.topic.endsWith("/compressed")) {
+    c.compressed_sub = node_->create_subscription<sensor_msgs::msg::CompressedImage>(
+      topic, qos, [this, i](sensor_msgs::msg::CompressedImage::SharedPtr m) {
+        QImage img;
+        img.loadFromData(m->data.data(), static_cast<int>(m->data.size()));
+        if (img.isNull()) {return;}
+        std::lock_guard<std::mutex> lock(mutex_);
+        cams_[i].image = img;
+        cams_[i].fresh = true;
+        cams_[i].stamp = rclcpp::Clock(RCL_STEADY_TIME).now();
+      });
+  } else {
+    c.raw_sub = node_->create_subscription<sensor_msgs::msg::Image>(
+      topic, qos, [this, i](sensor_msgs::msg::Image::SharedPtr m) {
+        QImage img = toQImage(*m);
+        if (img.isNull()) {return;}
+        if (img.width() > 960) {img = img.scaledToWidth(960, Qt::SmoothTransformation);}
+        std::lock_guard<std::mutex> lock(mutex_);
+        cams_[i].image = img;
+        cams_[i].fresh = true;
+        cams_[i].stamp = rclcpp::Clock(RCL_STEADY_TIME).now();
+      });
+  }
+}
+
+void ControlPanel::resubscribeCameras()
+{
+  for (int i = 0; i < 2; ++i) {
+    if (cams_[i].topic_edit->text() != cams_[i].topic) {
+      cams_[i].topic = cams_[i].topic_edit->text().trimmed();
+      if (node_) {subscribeCamera(i);}
+      Q_EMIT configChanged();
+    }
+  }
+}
+
+void ControlPanel::addLog(const std::string & line)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  new_logs_.push_back(line);
+  last_status_ = line;
+}
+
+bool ControlPanel::taskIdle() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return state_.rfind("READY", 0) == 0 || state_.rfind("DONE", 0) == 0 ||
+         state_.rfind("ERROR", 0) == 0 || state_ == "no task_manager";
+}
+
+void ControlPanel::sendCommand(const QString & cmd)
+{
+  if (!cmd_client_ || !cmd_client_->service_is_ready()) {
+    addLog("panel: task_manager is not running (/task_manager/command)");
+    return;
+  }
+  auto req = std::make_shared<custom_interfaces::srv::TaskCommand::Request>();
+  req->command = cmd.toStdString();
+  const std::string c = req->command;
+  cmd_client_->async_send_request(
+    req, [this, c](rclcpp::Client<custom_interfaces::srv::TaskCommand>::SharedFuture f) {
+      const auto r = f.get();
+      addLog(std::string("panel: ") + c + " -> " + (r->success ? "" : "REFUSED: ") + r->message);
+    });
+}
+
+void ControlPanel::setMagnet(double pct)
+{
+  if (pct > 0.0 && !taskIdle()) {
+    addLog("panel: magnet test refused - the task is running");
+    return;
+  }
+  if (!magnet_client_ || !magnet_client_->service_is_ready()) {
+    addLog("panel: /set_magnet not available (is gripper_bridge running?)");
+    return;
+  }
+  auto req = std::make_shared<custom_interfaces::srv::SetMagnet::Request>();
+  req->strength_percent = static_cast<float>(pct);
+  magnet_client_->async_send_request(
+    req, [this](rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedFuture f) {
+      const auto r = f.get();
+      addLog(std::string("panel: magnet -> ") + (r->success ? "" : "FAILED: ") + r->message);
+    });
+}
+
+void ControlPanel::refresh()
+{
+  std::string state, status;
+  std::map<std::string, int> tray, sorted;
+  bool have_pieces;
+  double pieces_age = 1e9;
+  float magnet;
+  std::vector<std::string> logs;
+  QImage imgs[2];
+  bool fresh[2];
+  double cam_age[2];
+  const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state = state_;
+    status = last_status_;
+    tray = on_tray_;
+    sorted = sorted_;
+    have_pieces = have_pieces_;
+    if (have_pieces_) {pieces_age = (now - pieces_time_).seconds();}
+    magnet = magnet_;
+    logs.swap(new_logs_);
+    for (int i = 0; i < 2; ++i) {
+      fresh[i] = cams_[i].fresh;
+      if (fresh[i]) {imgs[i] = cams_[i].image;}
+      cams_[i].fresh = false;
+      cam_age[i] = cams_[i].stamp.nanoseconds() ? (now - cams_[i].stamp).seconds() : -1.0;
+    }
+  }
+
+  // state colour
+  QString bg = "#ddd";
+  if (state.rfind("ERROR", 0) == 0) {bg = "#ef9a9a";}
+  else if (state.rfind("DONE", 0) == 0) {bg = "#a5d6a7";}
+  else if (state.rfind("READY", 0) == 0) {bg = "#fff59d";}
+  else if (state.rfind("TESTING", 0) == 0) {bg = "#b3e5fc";}
+  else if (state != "no task_manager") {bg = "#c8e6c9";}
+  state_label_->setText(QString::fromStdString(state));
+  state_label_->setStyleSheet("padding:6px; border-radius:4px; background:" + bg + ";");
+  status_label_->setText(QString::fromStdString(status));
+
+  const bool idle = taskIdle();
+  start_btn_->setEnabled(idle);
+  stop_btn_->setEnabled(!idle);
+  for (auto * b : test_buttons_) {b->setEnabled(idle);}
+
+  int t_tot = 0, s_tot = 0;
+  const bool stale = !have_pieces || pieces_age > 3.0;
+  for (const char * t : TYPES) {
+    const int n = tray.count(t) ? tray[t] : 0;
+    const int s = sorted.count(t) ? sorted[t] : 0;
+    t_tot += n;
+    s_tot += s;
+    tray_labels_[t]->setText(stale && !have_pieces ? "-" : QString::number(n));
+    tray_labels_[t]->setStyleSheet(stale ? "color:#999;" : "");
+    sorted_labels_[t]->setText(QString::number(s));
+  }
+  tray_total_->setText(!have_pieces ? "-" : QString::number(t_tot));
+  tray_total_->setStyleSheet(stale ? "color:#999;" : "");
+  sorted_total_->setText(QString::number(s_tot));
+  pieces_age_->setText(!have_pieces ? "camera 1: no /fastener_detector/pieces yet" :
+    (stale ? QString("camera 1: last count %1 s ago (tray covered or GUI stopped)")
+    .arg(pieces_age, 0, 'f', 0) : "camera 1: live"));
+
+  magnet_label_->setText(magnet < 0 ? "Magnet: no /gripper/state" :
+    QString("Magnet: %1%").arg(magnet, 0, 'f', 0));
+  magnet_label_->setStyleSheet(magnet > 0 ? "color:#c62828;" : "");
+
+  for (const auto & l : logs) {
+    QString line = QString::fromStdString(l);
+    if (line.contains(" ERROR ")) {line = "<span style='color:#c62828'>" + line.toHtmlEscaped() + "</span>";}
+    else if (line.contains(" WARN ")) {line = "<span style='color:#e65100'>" + line.toHtmlEscaped() + "</span>";}
+    else {line = line.toHtmlEscaped();}
+    log_->appendHtml(line);
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    auto & c = cams_[i];
+    if (fresh[i] && c.view->width() > 10) {
+      c.view->setPixmap(QPixmap::fromImage(imgs[i]).scaled(
+          c.view->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    }
+    c.info->setText(cam_age[i] < 0 ? "no image" :
+      (cam_age[i] > 3.0 ? QString("%1 s old").arg(cam_age[i], 0, 'f', 0) : "live"));
+  }
+}
+
+void ControlPanel::save(rviz_common::Config config) const
+{
+  rviz_common::Panel::save(config);
+  config.mapSetValue("Camera1Topic", cams_[0].topic);
+  config.mapSetValue("OverheadTopic", cams_[1].topic);
+}
+
+void ControlPanel::load(const rviz_common::Config & config)
+{
+  rviz_common::Panel::load(config);
+  QString t;
+  if (config.mapGetString("Camera1Topic", &t)) {cams_[0].topic = t; cams_[0].topic_edit->setText(t);}
+  if (config.mapGetString("OverheadTopic", &t)) {cams_[1].topic = t; cams_[1].topic_edit->setText(t);}
+  if (node_) {subscribeCamera(0); subscribeCamera(1);}
+}
+
+}  // namespace c2_control_panel
+
+PLUGINLIB_EXPORT_CLASS(c2_control_panel::ControlPanel, rviz_common::Panel)

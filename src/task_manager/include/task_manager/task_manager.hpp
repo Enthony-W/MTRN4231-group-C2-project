@@ -11,6 +11,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
 #include "custom_interfaces/srv/locate_tray.hpp"
+#include "custom_interfaces/srv/task_command.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -63,7 +64,9 @@ private:
     VERIFYING,        // Re-detecting to check the fastener left the tray
     PLACING,          // Sending a MOVE_PLACE goal to the bin for its type
     DONE,             // Task complete, the tray is empty
-    ERROR             // Task failed, no more progress possible
+    ERROR,            // Task failed, no more progress possible
+    READY,            // Waiting for an operator command (start / a test)
+    TESTING           // Running a single test move from the control panel
   };
 
   /// Progress of an actuation goal started by runGoal().
@@ -331,6 +334,29 @@ private:
   /// After a failed goal, go home before trying it again: a different arm
   /// configuration usually fixes a failed straight-line move.
   bool recovering_{false};
+
+  // ---- operator control (RViz control panel, /task_manager/command) ----
+  using TaskCommand = custom_interfaces::srv::TaskCommand;
+  void onCommand(const std::shared_ptr<TaskCommand::Request> req,
+                 std::shared_ptr<TaskCommand::Response> res);
+  State handleTesting();
+  void publishStatus();
+  void publishSorted();
+  bool idleForTests() const;
+  /// Finish the current fastener, then READY.
+  bool stop_requested_{false};
+  /// sort_one: back to READY after one successful place.
+  bool one_cycle_{false};
+  /// locate / observe tests: go READY on entering this state.
+  std::optional<State> stop_at_;
+  /// TESTING: where to move and what to call it.
+  geometry_msgs::msg::PoseStamped test_pose_;
+  std::string test_name_;
+  std::map<std::string, int> sorted_;
+  rclcpp::Service<TaskCommand>::SharedPtr command_srv_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sorted_pub_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,
   /// else cell_layout.yaml). Overrides place_<type>_frame when present.
   std::map<std::string, std::string> bin_for_type_;

@@ -117,7 +117,7 @@ def launch_setup(context, *args, **kwargs):
             "safety_k_position": LaunchConfiguration("safety_k_position"),
             "prefix": prefix,
             "launch_servo": "false",
-            "launch_rviz": "true",
+            "launch_rviz": LaunchConfiguration("rviz"),
         }.items(),
     )
 
@@ -311,6 +311,12 @@ def launch_setup(context, *args, **kwargs):
 def generate_launch_description():
 
     return LaunchDescription([
+
+        DeclareLaunchArgument(
+            "rviz",
+            default_value="true",
+            description="Start MoveIt's RViz (false when using the C2 control GUI)",
+        ),
 
         DeclareLaunchArgument(
             "robot_ip",

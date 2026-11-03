@@ -32,7 +32,9 @@ Tray marker frame (TF base_frame -> tray_marker_frame, default tray_markers)
 Storage bin rack (same photo, same table homography)
   ArUco markers stuck flat on the rack's base plate (rack_ids) at measured
   positions in the bin_rack frame (rack_marker_xy: origin = centre of the
-  base-plate underside, +y towards the bin openings). With 2 or more seen,
+  base-plate underside, +y towards the bin openings): a pair behind the bin
+  panel and a pair in front of the bins, so whichever way the rack is turned
+  the panel cannot hide them all. With any 2 or more seen,
   a best-fit 2D pose (x, y, yaw) of the bin_rack frame is published on
   rack_topic (latched). scene_visualiser and the manipulator move the rack
   (bin frames, collision mesh) to it. If the rack markers are not seen the
@@ -96,11 +98,15 @@ DEFAULTS = {
     'table_z': 0.0,
     'reference_dictionary': 'DICT_4X4_50',          # markers 7-10
     'tray_dictionary': 'DICT_ARUCO_ORIGINAL',      # markers 0-3 (5x5)
-    # Rack: markers 4 and 5 on the base plate behind the bin panel
-    # PLACEHOLDER positions - measure on the rack (bin_rack frame, m)
-    'rack_ids': [4, 5],
-    'rack_marker_xy': [-0.100, -0.070,   # id 4
-                       0.100, -0.070],   # id 5
+    # Rack: 4 markers on the base plate (any 2 seen are enough, so the bin
+    # panel can hide one pair): 4, 5 behind the panel (50 mm), 14, 15 on the
+    # front strip in front of the bins (25 mm). Centres in the bin_rack frame, m
+    # (markers/rack_markers_ids_4-5-14-15.pdf, page 2)
+    'rack_ids': [4, 5, 14, 15],
+    'rack_marker_xy': [-0.120, -0.083,   # id 4  back, hex_screw end
+                       0.120, -0.083,    # id 5  back, washer end
+                       -0.120, 0.117,    # id 14 front, hex_screw end
+                       0.120, 0.117],    # id 15 front, washer end
     'rack_dictionary': 'DICT_4X4_50',
 }
 

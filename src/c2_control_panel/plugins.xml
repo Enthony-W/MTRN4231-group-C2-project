@@ -1,0 +1,5 @@
+<library path="c2_control_panel">
+  <class name="c2_control_panel/ControlPanel" type="c2_control_panel::ControlPanel" base_class_type="rviz_common::Panel">
+    <description>C2 fastener sorter: start/stop, counts, cameras and part tests</description>
+  </class>
+</library>

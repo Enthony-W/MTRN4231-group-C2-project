@@ -98,6 +98,23 @@ TaskManager::TaskManager()
     startSimulation();
   }
 
+  // Operator control: RViz control panel. auto_start false = wait in READY
+  // for "start" (or a test); true = sort straight away (tests, old scripts)
+  if (!declare_parameter("auto_start", true)) {
+    ur5e_state_ = State::READY;
+  }
+  for (const std::string type : FASTENER_TYPES) {sorted_[type] = 0;}
+  state_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/state", rclcpp::QoS(1).transient_local());
+  sorted_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/sorted", rclcpp::QoS(1).transient_local());
+  command_srv_ = create_service<TaskCommand>(
+    "/task_manager/command",
+    [this](const std::shared_ptr<TaskCommand::Request> req,
+    std::shared_ptr<TaskCommand::Response> res) {onCommand(req, res);});
+  status_timer_ = create_wall_timer(1s, [this]() {publishStatus();});
+  publishSorted();
+
   // Each state change waits for the next tick, so a slow tick adds directly
   // to the cycle time
   const double tick_period = declare_parameter("tick_period", 0.1);
@@ -154,9 +171,13 @@ void TaskManager::tick()
     case State::PLACING:
       next = handlePlacing();
       break;
+    case State::TESTING:
+      next = handleTesting();
+      break;
+    case State::READY:
     case State::DONE:
     case State::ERROR:
-      // Terminal states: nothing more to do
+      // Waiting for the operator: nothing to do
       return;
   }
 
@@ -167,11 +188,29 @@ void TaskManager::tick()
 
 void TaskManager::transitionTo(State next)
 {
+  // Stop button / single-step tests: only stop where nothing is held
+  const bool safe_stop = next == State::IDLE || next == State::SCANNING_BINS ||
+    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING;
+  if (stop_requested_ && safe_stop) {
+    RCLCPP_INFO(get_logger(), "Stopped by the operator");
+    stop_requested_ = false;
+    next = State::READY;
+  } else if (stop_at_ && next == *stop_at_) {
+    stop_at_.reset();
+    next = State::READY;
+  }
+  if (next == State::READY || next == State::DONE || next == State::ERROR) {
+    one_cycle_ = false;
+    stop_requested_ = false;
+    stop_at_.reset();
+    recovering_ = false;
+  }
   RCLCPP_INFO(
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
   ur5e_state_ = next;
   state_entered_ = now();
   goal_retries_ = 0;
+  publishStatus();
 }
 
 TaskManager::State TaskManager::retryOrError(State current, const std::string & what)
@@ -480,7 +519,14 @@ TaskManager::State TaskManager::handlePlacing()
   const double retract_dist = get_parameter("place_retract_dist").as_double();
   switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place", true)) {
     case GoalStatus::IN_PROGRESS: return State::PLACING;
-    case GoalStatus::SUCCEEDED:   return State::MOVING_TO_TRAY;
+    case GoalStatus::SUCCEEDED:
+      ++sorted_[target_.label];
+      publishSorted();
+      if (one_cycle_) {
+        RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+        return State::READY;
+      }
+      return State::MOVING_TO_TRAY;
     case GoalStatus::FAILED:      return retryOrError(State::PLACING, "place");
   }
   return State::ERROR;
@@ -523,6 +569,11 @@ TaskManager::GoalStatus TaskManager::runGoal(
   }
 
   if (!actuation_client_->action_server_is_ready()) {
+    if ((now() - state_entered_).seconds() > 15.0) {
+      RCLCPP_ERROR(
+        get_logger(), "%s: the manipulator (manipulate action) is not running", what.c_str());
+      return GoalStatus::FAILED;
+    }
     return GoalStatus::IN_PROGRESS;
   }
 
@@ -777,6 +828,133 @@ std::string TaskManager::toString(State state)
       return "DONE";
     case State::ERROR:
       return "ERROR";
+    case State::READY:
+      return "READY";
+    case State::TESTING:
+      return "TESTING";
   }
   return "UNKNOWN";
+}
+
+
+// ------------------------------------------------------------------ //
+// Operator control (RViz control panel)
+
+bool TaskManager::idleForTests() const
+{
+  return ur5e_state_ == State::READY || ur5e_state_ == State::DONE ||
+         ur5e_state_ == State::ERROR;
+}
+
+void TaskManager::publishStatus()
+{
+  std_msgs::msg::String msg;
+  msg.data = toString(ur5e_state_);
+  if (ur5e_state_ == State::TESTING) {msg.data += " " + test_name_;}
+  if (stop_requested_) {msg.data += " (stopping after this fastener)";}
+  state_pub_->publish(msg);
+}
+
+void TaskManager::publishSorted()
+{
+  std::string json = "{";
+  for (const std::string type : FASTENER_TYPES) {
+    if (json.size() > 1) {json += ", ";}
+    json += "\"" + type + "\": " + std::to_string(sorted_[type]);
+  }
+  std_msgs::msg::String msg;
+  msg.data = json + "}";
+  sorted_pub_->publish(msg);
+}
+
+void TaskManager::onCommand(
+  const std::shared_ptr<TaskCommand::Request> req,
+  std::shared_ptr<TaskCommand::Response> res)
+{
+  const std::string cmd = req->command;
+  res->success = true;
+  auto refuse = [&res](const std::string & why) {
+      res->success = false;
+      res->message = why;
+    };
+  const bool busy = !idleForTests();
+
+  if (cmd == "stop") {
+    if (!busy) {return refuse("not running");}
+    stop_requested_ = true;
+    res->message = "stopping after the current fastener";
+  } else if (cmd == "abort") {
+    actuation_client_->async_cancel_all_goals();
+    goal_future_ = {};
+    result_future_ = {};
+    recovering_ = false;
+    transitionTo(State::READY);
+    res->message = "arm move cancelled - check the magnet (it may still be holding a part)";
+    RCLCPP_WARN(get_logger(), "Aborted by the operator");
+  } else if (cmd == "reset") {
+    if (busy) {return refuse("busy - stop or abort first");}
+    failed_picks_ = 0;
+    transitionTo(State::READY);
+    res->message = "ready";
+  } else if (cmd == "reset_counts") {
+    for (auto & kv : sorted_) {kv.second = 0;}
+    publishSorted();
+    res->message = "sorted counters cleared";
+  } else if (busy) {
+    return refuse("busy (" + toString(ur5e_state_) + ") - stop first");
+  } else if (cmd == "start") {
+    failed_picks_ = 0;
+    transitionTo(State::IDLE);
+    res->message = "sorting started";
+  } else if (cmd == "locate") {
+    tray_located_ = false;
+    stop_at_ = State::MOVING_TO_TRAY;
+    transitionTo(State::LOCATING_TRAY);
+    res->message = "locating tray and rack";
+  } else if (cmd == "observe") {
+    stop_at_ = State::DETECTING;
+    transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
+    res->message = "moving above the tray";
+  } else if (cmd == "sort_one") {
+    failed_picks_ = 0;
+    one_cycle_ = true;
+    transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
+    res->message = "sorting one fastener";
+  } else if (cmd == "home") {
+    const auto home = poseFromParams("home");
+    if (!home) {return refuse("no home_pose");}
+    test_pose_ = *home;
+    test_name_ = "home";
+    transitionTo(State::TESTING);
+    res->message = "moving home";
+  } else if (cmd.rfind("bin:", 0) == 0) {
+    geometry_msgs::msg::PoseStamped p;
+    p.header.frame_id = "bin_" + cmd.substr(4) + get_parameter("bin_place_suffix").as_string();
+    // place_retract_dist back along the approach (the frame's z), as MOVE_PLACE would
+    p.pose.position.z = -get_parameter("place_retract_dist").as_double();
+    p.pose.orientation.w = 1.0;
+    const auto in_base = toBaseFrame(p);
+    if (!in_base) {return refuse("no TF for " + p.header.frame_id);}
+    test_pose_ = *in_base;
+    test_name_ = cmd;
+    transitionTo(State::TESTING);
+    res->message = "moving above " + p.header.frame_id;
+  } else {
+    return refuse("unknown command '" + cmd + "'");
+  }
+  RCLCPP_INFO(get_logger(), "Operator: %s -> %s", cmd.c_str(), res->message.c_str());
+}
+
+TaskManager::State TaskManager::handleTesting()
+{
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, test_pose_, 0.0, test_name_, false)) {
+    case GoalStatus::IN_PROGRESS: return State::TESTING;
+    case GoalStatus::SUCCEEDED:
+      RCLCPP_INFO(get_logger(), "Test '%s' done", test_name_.c_str());
+      return State::READY;
+    case GoalStatus::FAILED:
+      RCLCPP_ERROR(get_logger(), "Test '%s' failed", test_name_.c_str());
+      return State::READY;
+  }
+  return State::READY;
 }

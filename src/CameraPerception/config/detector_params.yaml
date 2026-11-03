@@ -40,13 +40,19 @@ tray_localiser:
     # camera 1) gives the pieces in
     tray_marker_frame: tray_markers
     # Storage bin rack, found in the same photo: ArUco markers (4x4_50) stuck
-    # flat on the rack's base plate behind the bin panel. rack_marker_xy =
-    # each marker CENTRE in the bin_rack frame (origin = centre of the base
-    # plate underside, +x along the rack width, +y towards the bin openings).
-    # PLACEHOLDER - measure on the rack. 2+ markers needed; far apart = better
-    rack_ids: [4, 5]
-    rack_marker_xy: [-0.100, -0.070,   # id 4
-                      0.100, -0.070]   # id 5
+    # flat on the rack's base plate - 4 and 5 (50 mm) behind the bin panel,
+    # 14 and 15 (25 mm) on the strip in front of the bins. Any 2 seen give the
+    # rack pose, so the panel can hide one pair. rack_marker_xy = each marker
+    # CENTRE in the bin_rack frame (origin = centre of the base plate underside,
+    # +x along the rack width, +y towards the bin openings), metres. Back pair:
+    # 50 mm in from the back + side edges; front pair: 16 mm in from the front
+    # edge, 50 mm in from the sides (markers/rack_markers_ids_4-5-14-15.pdf).
+    # Re-measure if stuck elsewhere
+    rack_ids: [4, 5, 14, 15]
+    rack_marker_xy: [-0.120, -0.083,   # id 4  back, hex_screw end
+                      0.120, -0.083,   # id 5  back, washer end
+                     -0.120,  0.117,   # id 14 front, hex_screw end
+                      0.120,  0.117]   # id 15 front, washer end
     rack_dictionary: DICT_4X4_50
     rack_topic: /bin_rack_pose         # bin_rack pose in base (latched)
 

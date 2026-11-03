@@ -108,7 +108,7 @@ private:
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto reply = transact("M" + std::to_string(pct));
+    const auto reply = transact("M" + std::to_string(pct), "OK M" + std::to_string(pct));
 
     if (reply && *reply == "OK M" + std::to_string(pct)) {
       res->success = true;
@@ -128,7 +128,7 @@ private:
     if (simulate_) { publish_state(sim_pct_); return; }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto reply = transact("?");
+    const auto reply = transact("?", "STATE M");
     const std::string prefix = "STATE M";
     if (reply && reply->rfind(prefix, 0) == 0) {
       try {
@@ -245,12 +245,36 @@ private:
     return true;
   }
 
-  // Send a command and return the first reply line (OK / STATE / ERR).
-  // Reconnects once if the port is closed or the write fails.
-  std::optional<std::string> transact(const std::string & cmd)
+  // Handle any lines already waiting (unsolicited TIMEOUT / READY, or late
+  // replies to an earlier command that timed out) before a new command.
+  void drain_pending()
+  {
+    while (const auto line = read_line(std::chrono::milliseconds(0))) {
+      note_unsolicited(*line);
+    }
+  }
+
+  void note_unsolicited(const std::string & line)
+  {
+    if (line == "TIMEOUT") {
+      RCLCPP_WARN(get_logger(), "Arduino watchdog fired - magnet was switched off");
+    } else if (line == "READY") {
+      RCLCPP_WARN(get_logger(), "Arduino reset detected - magnet is off");
+    } else if (!line.empty()) {
+      RCLCPP_DEBUG(get_logger(), "Ignoring stale line from Arduino: '%s'", line.c_str());
+    }
+  }
+
+  // Send a command and return its reply: the first line starting with
+  // `expect` (exactly "OK M65" for "M65"; starting "STATE M" for "?") or an ERR line.
+  // Stale replies to earlier commands are skipped, so a late answer is never
+  // taken for this one. Reconnects once if the port is closed or the write fails.
+  std::optional<std::string> transact(const std::string & cmd, const std::string & expect)
   {
     for (int attempt = 0; attempt < 2; ++attempt) {
       if (fd_ < 0 && !connect()) { return std::nullopt; }
+      drain_pending();
+      if (fd_ < 0) { continue; }
       if (!write_line(cmd)) { connect(); continue; }
 
       const auto deadline = Clock::now() + std::chrono::milliseconds(reply_timeout_ms_);
@@ -259,16 +283,12 @@ private:
           deadline - Clock::now());
         const auto line = read_line(remaining);
         if (!line) { break; }
-        if (line->rfind("OK", 0) == 0 || line->rfind("STATE", 0) == 0 ||
-            line->rfind("ERR", 0) == 0) {
+        // "OK M65" must match exactly ("OK M6" is not it); "STATE M" is a prefix
+        const bool match = expect.back() == 'M' ? line->rfind(expect, 0) == 0 : *line == expect;
+        if (match || line->rfind("ERR", 0) == 0) {
           return line;
         }
-        if (*line == "TIMEOUT") {
-          RCLCPP_WARN(get_logger(), "Arduino watchdog fired - magnet was switched off");
-        } else if (*line == "READY") {
-          RCLCPP_WARN(get_logger(), "Arduino reset detected - magnet is off");
-        }
-        // any other unsolicited line is ignored
+        note_unsolicited(*line);
       }
       return std::nullopt;   // no reply in time
     }

@@ -102,6 +102,8 @@ def generate_launch_description():
             # the overhead camera's /locate_tray)
             'detections_topic': '/fastener_detector/pieces',
             'use_sim': LaunchConfiguration('use_sim'),
+            # false: wait for Start (or a test) from the RViz control panel
+            'auto_start': ParameterValue(LaunchConfiguration('auto_start'), value_type=bool),
             'sim_tray_pose': sim_tray_pose,
             'sim_num_fasteners': LaunchConfiguration('sim_num_fasteners'),
             'sim_drop_every_n_picks': LaunchConfiguration('sim_drop_every_n_picks'),
@@ -113,6 +115,11 @@ def generate_launch_description():
             'use_sim',
             default_value='true',
             description='Fake the overhead and wrist cameras (for RViz without cameras)',
+        ),
+        DeclareLaunchArgument(
+            'auto_start',
+            default_value='true',
+            description='true: sort straight away; false: wait for Start from the control panel',
         ),
         DeclareLaunchArgument(
             'pick_z',

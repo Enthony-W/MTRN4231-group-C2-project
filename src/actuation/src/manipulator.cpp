@@ -100,8 +100,16 @@ public:
   {
     RCLCPP_INFO(get_logger(), "Initialising electromagnet...");
 
-    // Sets the electromagnet to zero on startup
-    if (!set_magnet_strength(0.0F)) {
+    // Sets the electromagnet to zero on startup. The gripper bridge may still
+    // be opening the Arduino (it resets on connect, ~3 s), so try a few times
+    bool magnet_ok = false;
+    for (int attempt = 1; attempt <= 8 && !magnet_ok && rclcpp::ok(); ++attempt) {
+      magnet_ok = set_magnet_strength(0.0F);
+      if (!magnet_ok) {
+        RCLCPP_WARN(get_logger(), "Electromagnet not answering yet (attempt %d/8)", attempt);
+      }
+    }
+    if (!magnet_ok) {
       throw std::runtime_error("Failed to initialise electromagnet to 0% strength");
     }
 
