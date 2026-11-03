@@ -96,7 +96,9 @@ Visualization Manager:
 Window Geometry:
   C2 Control:
     collapsed: false
-  Height: 760
-  Width: 1280
+  Height: 600
+  Width: 1024
+  X: 0
+  Y: 0
   Hide Left Dock: false
   Hide Right Dock: false
