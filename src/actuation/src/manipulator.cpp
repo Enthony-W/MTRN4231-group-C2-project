@@ -28,8 +28,8 @@ constexpr int MAX_PLAN_RETRIES{3};
 constexpr double POSN_TOL{0.002};
 constexpr double ORIENT_TOL{0.2};
 constexpr double JOINT_TOL{0.1};
-constexpr double VEL_FACTOR{0.3};
-constexpr double ACCEL_FACTOR{0.3};
+constexpr double VEL_FACTOR{0.1};
+constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
 
 // Defines approximate workspace properties for safety plane exclusion zones
@@ -37,7 +37,10 @@ constexpr double XY_EXTENT{1.5};
 constexpr double XY_PLANE_OFFSET{0.3};
 constexpr double Z_MIN{-1.0};
 constexpr double Z_MAX{1.5};
-constexpr double SAFETY_MARGIN{0.01};
+constexpr double SAFETY_MARGIN{0.01};   // floor boxes: their top, above the table
+constexpr double PLANE_MARGIN{0.10};    // keeps the whole arm 10 cm from the x/y
+                                        // safety planes, clear of the robot's own
+                                        // safety limits near them
 constexpr double BASE_OPENING{0.10};
 
 // Defines /set_magnet interaction parameters
@@ -485,7 +488,7 @@ private:
     // Defines exclusion region in x
     objects.push_back(make_safety_box(
       "safety_x_positive",
-      -XY_EXTENT, -XY_PLANE_OFFSET + SAFETY_MARGIN,
+      -XY_EXTENT, -XY_PLANE_OFFSET + PLANE_MARGIN,
       -XY_EXTENT, XY_EXTENT,
       Z_MIN, Z_MAX));
 
@@ -493,7 +496,7 @@ private:
     objects.push_back(make_safety_box(
       "safety_y_positive",
       -XY_EXTENT, XY_EXTENT,
-      -XY_EXTENT, -XY_PLANE_OFFSET + SAFETY_MARGIN,
+      -XY_EXTENT, -XY_PLANE_OFFSET + PLANE_MARGIN,
       Z_MIN, Z_MAX));
 
     // Defines exclusion region in z, with an opening for the base

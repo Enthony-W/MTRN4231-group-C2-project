@@ -1,6 +1,7 @@
 #include "task_manager/task_manager.hpp"
 
 #include <chrono>
+#include <cmath>
 
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -399,8 +400,25 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::trayPoseInBase(
   pose.pose.position.x = x;
   pose.pose.position.y = y;
   pose.pose.position.z = z;
-  pose.pose.orientation = toolDown();
+  pose.pose.orientation = toolDownAlongTray();
   return toBaseFrame(pose);
+}
+
+geometry_msgs::msg::Quaternion TaskManager::toolDownAlongTray() const
+{
+  // Tool-down in the tray frame turns the tool by the tray's yaw. If that is
+  // more than 90 deg from the base frame's tool-down, face the tool the other
+  // way along the tray instead (tool-down turned 180 deg about the tray's z),
+  // which is the same tray direction but a smaller wrist turn
+  const auto & q = tray_tf_.transform.rotation;
+  const double tray_yaw = std::atan2(
+    2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  geometry_msgs::msg::Quaternion down = toolDown();
+  if (std::abs(tray_yaw) > M_PI / 2.0) {
+    down.x = 0.0;
+    down.y = 1.0;
+  }
+  return down;
 }
 
 std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
@@ -444,7 +462,7 @@ bool TaskManager::chooseTarget(const Detections & detections)
   seen.header = detections.header;
   seen.pose.position = best->results[0].pose.pose.position;
   seen.pose.position.z = get_parameter("pick_z_offset").as_double();
-  seen.pose.orientation = toolDown();
+  seen.pose.orientation = toolDownAlongTray();
 
   const auto pick_pose = toBaseFrame(seen);
   if (!pick_pose) {

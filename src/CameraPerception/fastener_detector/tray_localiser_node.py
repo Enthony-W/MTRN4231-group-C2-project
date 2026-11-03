@@ -30,7 +30,8 @@ Parameters
   tray_x_axis_pairs  [from, to, from, to]: the tray x axis is the mean
                      direction of these marker pairs (e.g. both long edges)
   table_z            height of the table surface in base_frame, in m
-  aruco_dictionary   dictionary of the printed markers
+  reference_dictionary  ArUco dictionary of the reference markers
+  tray_dictionary       ArUco dictionary of the tray markers (may differ)
   image_topic        overhead camera images
   frame_timeout      how long to wait for a fresh picture, in s
   debug_image        if set, each top-down result is saved to this path
@@ -71,7 +72,8 @@ DEFAULTS = {
     'tray_ids': [0, 1, 2, 3],
     'tray_x_axis_pairs': [2, 0, 3, 1],   # 2 -> 0 and 3 -> 1
     'table_z': 0.0,
-    'aruco_dictionary': 'DICT_4X4_50',
+    'reference_dictionary': 'DICT_4X4_50',          # markers 7-10
+    'tray_dictionary': 'DICT_ARUCO_ORIGINAL',      # markers 0-3 (5x5)
 }
 
 
@@ -107,16 +109,20 @@ def tray_from_corners(corners, x_axis_pairs):
             'yaw': math.atan2(direction[1], direction[0]), 'corners': corners}
 
 
-def locate_tray_in_photo(photo, params, detector, px_per_m=1000.0, margin=0.10):
+def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10):
     """Warps a photo to a top-down view of the table and finds the tray in it.
 
+    detectors is (reference_detector, tray_detector) from make_detectors(), as
+    the reference and tray markers can be from different ArUco dictionaries.
     Returns (tray, topdown) where tray has 'centre' (x, y), 'yaw' and 'corners'
     in base_frame, and topdown is the annotated top-down image. Raises
     ValueError if the reference or tray markers are not all found.
     """
+    reference_detector, tray_detector = detectors
+
     # 1. Homography from the reference markers in the photo
     to_table = pixel_to_table_homography(
-        detector.detect(photo), params['reference_ids'], params['reference_xy'])
+        reference_detector.detect(photo), params['reference_ids'], params['reference_xy'])
 
     # 2. Warp to a top-down image. table_to_px places the table area covered by
     #    the reference markers (plus margin) on the canvas: x right, y up
@@ -131,7 +137,7 @@ def locate_tray_in_photo(photo, params, detector, px_per_m=1000.0, margin=0.10):
     topdown = cv2.warpPerspective(photo, table_to_px @ to_table, size)
 
     # 3. Detect the tray markers again in the top-down image
-    seen = {m.id: m for m in detector.detect(topdown)}
+    seen = {m.id: m for m in tray_detector.detect(topdown) if m.id in params['tray_ids']}
     missing = [i for i in params['tray_ids'] if i not in seen]
     if missing:
         raise ValueError(f'tray markers not found in the top-down image: {missing}')
@@ -144,7 +150,11 @@ def locate_tray_in_photo(photo, params, detector, px_per_m=1000.0, margin=0.10):
         corners[i] = (float(x), float(y))
     tray = tray_from_corners(corners, params['tray_x_axis_pairs'])
 
-    _draw_topdown(topdown, table_to_px, (x_min, y_min, x_max, y_max), seen, tray, params)
+    # Draw the reference markers too (found with their own dictionary)
+    drawn = dict(seen)
+    drawn.update({m.id: m for m in reference_detector.detect(topdown)
+                  if m.id in params['reference_ids']})
+    _draw_topdown(topdown, table_to_px, (x_min, y_min, x_max, y_max), drawn, tray, params)
     return tray, topdown
 
 
@@ -174,9 +184,12 @@ def _draw_topdown(img, table_to_px, bounds, seen, tray, params):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
 
-def make_detector(params):
-    """ArUco detector fixed to the printed markers' dictionary."""
-    return ArucoDetector(ArucoParams(dictionary=params['aruco_dictionary']))
+def make_detectors(params):
+    """ArUco detectors for the reference markers and the tray markers, each fixed
+    to its printed dictionary (they may differ, e.g. 4x4 reference markers and
+    original 5x5 tray markers)."""
+    return (ArucoDetector(ArucoParams(dictionary=params['reference_dictionary'])),
+            ArucoDetector(ArucoParams(dictionary=params['tray_dictionary'])))
 
 
 class TrayLocaliserNode(Node):
@@ -235,7 +248,7 @@ class TrayLocaliserNode(Node):
 
         try:
             tray, topdown = locate_tray_in_photo(imgmsg_to_bgr(msg), params,
-                                                 make_detector(params))
+                                                 make_detectors(params))
         except ValueError as e:
             response.success = False
             response.message = f'tray not located: {e}'
@@ -307,7 +320,7 @@ def image_main():
     if photo is None:
         raise SystemExit(f'cannot read {args.image}')
     try:
-        tray, topdown = locate_tray_in_photo(photo, params, make_detector(params),
+        tray, topdown = locate_tray_in_photo(photo, params, make_detectors(params),
                                              args.px_per_m, args.margin)
     except ValueError as e:
         raise SystemExit(str(e))

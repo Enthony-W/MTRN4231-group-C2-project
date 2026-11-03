@@ -208,11 +208,21 @@ private:
 
   /**
    * @brief Returns a tool-down pose at (@p x, @p y, @p z) in the tray frame,
-   *        transformed to base_frame. Tool-down in the tray frame also turns
-   *        the tool to match the tray's yaw.
+   *        transformed to base_frame, with the tool lined up with the tray
+   *        (see toolDownAlongTray()).
    * @return The pose, or nothing (and logs why) if the transform is unavailable.
    */
   std::optional<geometry_msgs::msg::PoseStamped> trayPoseInBase(double x, double y, double z) const;
+
+  /**
+   * @brief Tool-down orientation in the tray frame, lined up with the tray.
+   *
+   * The tray is symmetric, so the tool can face either way along it (the
+   * tray's yaw, or that + 180 deg). Returns whichever is within 90 deg of the
+   * base frame's tool-down (as at home), so the wrist turns as little as
+   * possible.
+   */
+  geometry_msgs::msg::Quaternion toolDownAlongTray() const;
 
   /**
    * @brief Transforms @p pose from the tray frame (or base_frame) to base_frame,

@@ -27,7 +27,10 @@ tray_localiser:
     tray_ids: [0, 1, 2, 3]
     tray_x_axis_pairs: [2, 0, 3, 1]   # tray x axis: mean of 2 -> 0 and 3 -> 1
     table_z: 0.0             # GHOST: table surface height in 'base' (m)
-    aruco_dictionary: DICT_4X4_50
+    # ArUco dictionaries: each group of markers can be printed from a different
+    # one. Every marker in a group must use its group's dictionary
+    reference_dictionary: DICT_4X4_50        # markers 7-10
+    tray_dictionary: DICT_ARUCO_ORIGINAL     # markers 0-3 (original 5x5)
     base_frame: base
     image_topic: /overhead_camera/image_raw
     frame_timeout: 3.0       # s to wait for a fresh picture
