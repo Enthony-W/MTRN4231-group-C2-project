@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <mutex>
 
 #include "std_msgs/msg/float32.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -21,13 +22,17 @@
 #include "moveit_msgs/msg/robot_trajectory.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometric_shapes/shape_operations.h"
+#include "geometric_shapes/shape_messages.h"
+#include "shape_msgs/msg/mesh.hpp"
+#include "boost/variant/get.hpp"
 
 // Defines path planning parameters
 constexpr double MAX_PLAN_TIME{2.0};
 constexpr int MAX_PLAN_ATTEMPT{5};
-constexpr double POSN_TOL{0.001};
-constexpr double ORIENT_TOL{0.04};
-constexpr double JOINT_TOL{0.03};
+constexpr double POSN_TOL{0.002};
+constexpr double ORIENT_TOL{0.06};
+constexpr double JOINT_TOL{0.04};
 constexpr double VEL_FACTOR{0.1};
 constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
@@ -77,6 +82,14 @@ public:
         strength_message.data = current_magnet_strength_.load();
         magnet_strength_publisher_->publish(strength_message);
       });
+
+    tray_pose_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/tray_pose", rclcpp::QoS(10),
+        std::bind(&Manipulator::tray_pose_callback, this, std::placeholders::_1));
+
+    storage_bin_pose_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/storage_bin_rack_pose", rclcpp::QoS(10),
+        std::bind(&Manipulator::storage_bin_pose_callback, this, std::placeholders::_1));
   }
 
   void initialise_move_group()
@@ -109,7 +122,37 @@ public:
     move_group_->setMaxAccelerationScalingFactor(ACCEL_FACTOR);
     move_group_->setStartStateToCurrentState();
 
-    // Defines collision geometry for the UR5e safety planes, expressed in base frame
+    // Loads the static mesh geometry once
+    {
+      std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+
+      tray_mesh_ = load_collision_mesh(
+        "package://visualisation/meshes/unsorted_tray.obj",
+        0.001);
+
+      storage_bin_mesh_ = load_collision_mesh(
+        "package://visualisation/meshes/storage_bin_assembly.obj",
+        0.001);
+
+      collision_meshes_loaded_ = true;
+
+      // Applies any poses received before mesh loading completed
+      if (has_tray_pose_) {
+        update_mesh_collision_object(
+          "unsorted_tray",
+          tray_mesh_,
+          tray_pose_);
+      }
+
+      if (has_storage_bin_pose_) {
+        update_mesh_collision_object(
+          "storage_bin_rack",
+          storage_bin_mesh_,
+          storage_bin_pose_);
+      }
+    }
+
+    // Existing safety-plane collision objects remain unchanged
     install_safety_collision_objects();
 
     RCLCPP_INFO(
@@ -157,6 +200,23 @@ private:
   std::atomic<bool> cancel_requested_{false};
 
   std::thread worker_;
+
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr tray_pose_subscriber_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr storage_bin_pose_subscriber_;
+
+  // Cached collision meshes, loaded once during MoveIt initialisation
+  shape_msgs::msg::Mesh tray_mesh_;
+  shape_msgs::msg::Mesh storage_bin_mesh_;
+
+  // Latest received poses
+  geometry_msgs::msg::PoseStamped tray_pose_;
+  geometry_msgs::msg::PoseStamped storage_bin_pose_;
+
+  bool has_tray_pose_{false};
+  bool has_storage_bin_pose_{false};
+  bool collision_meshes_loaded_{false};
+
+  std::mutex collision_scene_mutex_;
 
   rclcpp_action::GoalResponse handle_goal(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const Manipulate::Goal> goal)
@@ -521,6 +581,78 @@ private:
     return object;
   }
 
+   // Loads an OBJ resource and converts its geometry into a MoveIt mesh
+  shape_msgs::msg::Mesh load_collision_mesh(
+    const std::string & resource,
+    double scale)
+  {
+    std::unique_ptr<shapes::Mesh> mesh(shapes::createMeshFromResource(resource));
+
+    if (!mesh) {
+      throw std::runtime_error("Failed to load collision mesh: " + resource);
+    }
+
+    shapes::ShapeMsg shape_msg;
+    shapes::constructMsgFromShape(mesh.get(), shape_msg);
+
+    const auto * converted_mesh = boost::get<shape_msgs::msg::Mesh>(&shape_msg);
+
+    if (!converted_mesh) {
+      throw std::runtime_error("Failed to convert resource into a mesh: " + resource);
+    }
+
+    shape_msgs::msg::Mesh result = *converted_mesh;
+
+    // Converts from mm to m
+    for (auto & vertex : result.vertices) {
+      vertex.x *= scale;
+      vertex.y *= scale;
+      vertex.z *= scale;
+    }
+
+    return result;
+  }
+
+  // Adds or updates a mesh collision object at the supplied pose
+  void update_mesh_collision_object(
+    const std::string & id,
+    const shape_msgs::msg::Mesh & mesh,
+    const geometry_msgs::msg::PoseStamped & pose)
+  {
+    if (pose.header.frame_id.empty()) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Cannot update collision object '%s': empty frame_id",
+        id.c_str());
+      return;
+    }
+
+    moveit_msgs::msg::CollisionObject object;
+    object.header.frame_id = pose.header.frame_id;
+    object.header.stamp = pose.header.stamp;
+    object.id = id;
+
+    object.meshes.push_back(mesh);
+    object.mesh_poses.push_back(pose.pose);
+    object.operation = moveit_msgs::msg::CollisionObject::ADD;
+
+    moveit::planning_interface::PlanningSceneInterface planning_scene;
+
+    if (!planning_scene.applyCollisionObject(object)) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to update collision object '%s'",
+        id.c_str());
+      return;
+    }
+
+    RCLCPP_DEBUG(
+      get_logger(),
+      "Updated collision object '%s' in frame '%s'",
+      id.c_str(),
+      pose.header.frame_id.c_str());
+  }
+
   // Approximates regions beyond safety planes with solid boxes
   void install_safety_collision_objects()
   {
@@ -575,6 +707,32 @@ private:
     RCLCPP_INFO(
       get_logger(),
       "Applied software safety collision objects in base frame");
+  }
+
+  void tray_pose_callback(
+    const geometry_msgs::msg::PoseStamped::SharedPtr message)
+  {
+    std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+
+    tray_pose_ = *message;
+    has_tray_pose_ = true;
+
+    if (collision_meshes_loaded_) {
+      update_mesh_collision_object("unsorted_tray", tray_mesh_, tray_pose_);
+    }
+  }
+
+  void storage_bin_pose_callback(
+    const geometry_msgs::msg::PoseStamped::SharedPtr message)
+  {
+    std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+
+    storage_bin_pose_ = *message;
+    has_storage_bin_pose_ = true;
+
+    if (collision_meshes_loaded_) {
+      update_mesh_collision_object("storage_bin_rack", storage_bin_mesh_, storage_bin_pose_);
+    }
   }
 
   // Generates optimised non-Cartesian motion
