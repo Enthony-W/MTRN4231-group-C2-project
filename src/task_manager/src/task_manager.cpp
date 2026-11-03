@@ -45,6 +45,13 @@ TaskManager::TaskManager()
   // above the tray the TCP goes so the wrist camera sees all 4 corner markers
   declare_parameter("tray_centre", std::vector<double>{0.0, 0.0});
   declare_parameter("observe_height", 0.35);
+  // The observe pose puts the CAMERA (not the magnet) over the tray centre.
+  // camera_frame's offset from the magnet face comes from TF (the URDF's
+  // wrist_camera_joint); camera_offset_xy [x, y] in the tool frame (m) is used
+  // if that TF is not available
+  declare_parameter("camera_frame", std::string("wrist_camera_optical"));
+  declare_parameter("tcp_frame", std::string("magnet_tip"));
+  declare_parameter("camera_offset_xy", std::vector<double>{0.0, -0.100});
 
   // Picking and placing
   declare_parameter("pick_z_offset", 0.0);   // above the tray surface, in m
@@ -386,10 +393,34 @@ TaskManager::State TaskManager::handleLocatingTray()
     RCLCPP_ERROR(get_logger(), "Set tray_centre to [x, y] in the tray frame");
     return State::ERROR;
   }
-  const auto observe = trayPoseInBase(
+  auto observe = trayPoseInBase(
     centre[0], centre[1], get_parameter("observe_height").as_double());
   if (!observe) {
     return State::ERROR;
+  }
+  // Shift the magnet so the camera, offset from it on the tool, is the one
+  // above the tray centre
+  {
+    tf2::Vector3 off(0.0, 0.0, 0.0);
+    try {
+      const auto t = tf_buffer_->lookupTransform(
+        get_parameter("tcp_frame").as_string(), get_parameter("camera_frame").as_string(),
+        tf2::TimePointZero);
+      off.setValue(t.transform.translation.x, t.transform.translation.y, 0.0);
+    } catch (const tf2::TransformException &) {
+      const auto xy = get_parameter("camera_offset_xy").as_double_array();
+      if (xy.size() == 2) {off.setValue(xy[0], xy[1], 0.0);}
+      RCLCPP_WARN(
+        get_logger(), "No TF for the camera: using camera_offset_xy (%.3f, %.3f)",
+        off.x(), off.y());
+    }
+    const auto & q = observe->pose.orientation;
+    const tf2::Vector3 shift = tf2::quatRotate(tf2::Quaternion(q.x, q.y, q.z, q.w), off);
+    observe->pose.position.x -= shift.x();
+    observe->pose.position.y -= shift.y();
+    RCLCPP_INFO(
+      get_logger(), "Observe pose: camera over the tray centre (magnet moved %.3f, %.3f)",
+      -shift.x(), -shift.y());
   }
   observe_pose_ = *observe;
   RCLCPP_INFO(
