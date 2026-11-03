@@ -1,6 +1,7 @@
 // RViz control panel for the C2 fastener sorter.
 //
 //  - Run:     Start / Stop (after this fastener) / ABORT (cancel the move now) / Reset
+//  - Devices: top-left table, Robot Cam / Overhead Cam / Robot / End Effector connected
 //  - Status:  task_manager state, last log line, magnet strength
 //  - Counts:  fasteners on the tray (camera 1, /fastener_detector/pieces) and
 //             sorted so far (/task_manager/sorted), per type
@@ -27,6 +28,7 @@
 #include "rcl_interfaces/msg/log.hpp"
 #include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/image.hpp"
+#include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "vision_msgs/msg/detection3_d_array.hpp"
@@ -77,6 +79,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr state_sub_, sorted_sub_;
   rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr pieces_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr magnet_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr log_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bins_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
@@ -113,10 +116,14 @@ private:
   bool have_pieces_ = false;
   rclcpp::Time pieces_time_{0, 0, RCL_STEADY_TIME};
   float magnet_ = -1.0F;
+  // last message from the robot (/joint_states) and the end effector (/gripper/state)
+  rclcpp::Time joint_time_{0, 0, RCL_STEADY_TIME}, magnet_time_{0, 0, RCL_STEADY_TIME};
   std::vector<std::string> new_logs_;
   std::string last_status_;
 
   // ---- widgets ----
+  // device table, top left: Robot Cam, Overhead Cam, Robot, End Effector
+  QLabel * device_labels_[4] = {nullptr, nullptr, nullptr, nullptr};
   QLabel * state_label_ = nullptr;
   QLabel * status_label_ = nullptr;
   QLabel * magnet_label_ = nullptr;

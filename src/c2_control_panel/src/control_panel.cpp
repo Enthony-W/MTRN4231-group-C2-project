@@ -100,12 +100,37 @@ ControlPanel::ControlPanel(QWidget * parent)
   state_label_->setFont(f);
   state_label_->setAlignment(Qt::AlignCenter);
   state_label_->setStyleSheet("padding:6px; border-radius:4px; background:#ddd;");
-  layout->addWidget(state_label_);
 
   status_label_ = new QLabel("");
   status_label_->setWordWrap(true);
   status_label_->setStyleSheet("color:#333;");
-  layout->addWidget(status_label_);
+
+  // ---- top row: device table (left), state + status (right) ----
+  auto * top = new QHBoxLayout();
+  auto * devices = new QGridLayout();
+  devices->setHorizontalSpacing(6);
+  devices->setVerticalSpacing(1);
+  const char * device_names[4] = {"Robot Cam", "Overhead Cam", "Robot", "End Effector"};
+  for (int i = 0; i < 4; ++i) {
+    devices->addWidget(new QLabel(device_names[i]), i, 0);
+    device_labels_[i] = new QLabel("-");
+    device_labels_[i]->setAlignment(Qt::AlignCenter);
+    device_labels_[i]->setMinimumWidth(90);
+    devices->addWidget(device_labels_[i], i, 1);
+  }
+  auto * device_box = new QWidget();
+  device_box->setLayout(devices);
+  device_box->setToolTip(
+    "Connected = a message in the last 3 s.\n"
+    "Robot Cam: camera 1 image, Overhead Cam: overhead image,\n"
+    "Robot: /joint_states, End Effector: /gripper/state (Arduino heartbeat)");
+  top->addWidget(device_box, 0, Qt::AlignTop | Qt::AlignLeft);
+  auto * state_col = new QVBoxLayout();
+  state_col->addWidget(state_label_);
+  state_col->addWidget(status_label_);
+  state_col->addStretch(1);
+  top->addLayout(state_col, 1);
+  layout->addLayout(top);
 
   auto * run = new QHBoxLayout();
   start_btn_ = button("Start", "Sort the whole tray",
@@ -438,6 +463,12 @@ void ControlPanel::subscribe()
     "/gripper/state", 10, [this](std_msgs::msg::Float32::SharedPtr m) {
       std::lock_guard<std::mutex> lock(mutex_);
       magnet_ = m->data;
+      magnet_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
+  joint_sub_ = node_->create_subscription<sensor_msgs::msg::JointState>(
+    "/joint_states", rclcpp::SensorDataQoS(), [this](sensor_msgs::msg::JointState::SharedPtr) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      joint_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
     });
   log_sub_ = node_->create_subscription<rcl_interfaces::msg::Log>(
     "/rosout", rclcpp::QoS(100), [this](rcl_interfaces::msg::Log::SharedPtr m) {
@@ -560,6 +591,7 @@ void ControlPanel::refresh()
   QImage imgs[2];
   bool fresh[2];
   double cam_age[2];
+  double joint_age = -1.0, magnet_age = -1.0;
   const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -577,6 +609,17 @@ void ControlPanel::refresh()
       cams_[i].fresh = false;
       cam_age[i] = cams_[i].stamp.nanoseconds() ? (now - cams_[i].stamp).seconds() : -1.0;
     }
+    joint_age = joint_time_.nanoseconds() ? (now - joint_time_).seconds() : -1.0;
+    magnet_age = magnet_time_.nanoseconds() ? (now - magnet_time_).seconds() : -1.0;
+  }
+
+  // device table: connected = a message in the last 3 s
+  const double dev_age[4] = {cam_age[0], cam_age[1], joint_age, magnet_age};
+  for (int i = 0; i < 4; ++i) {
+    const bool ok = dev_age[i] >= 0.0 && dev_age[i] < 3.0;
+    device_labels_[i]->setText(ok ? "Connected" : "Not connected");
+    device_labels_[i]->setStyleSheet(QString("padding:1px 4px; border-radius:3px; background:") +
+      (ok ? "#a5d6a7;" : "#ef9a9a;"));
   }
 
   // state colour

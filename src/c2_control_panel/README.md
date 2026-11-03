@@ -11,6 +11,7 @@ ros2 launch c2_control_panel control_gui.launch.py                # RViz + this 
 
 | Part | What it does |
 |---|---|
+| Devices (top left) | Robot Cam / Overhead Cam / Robot / End Effector: green "Connected" if a message came in the last 3 s (camera 1 image, overhead image, `/joint_states`, `/gripper/state` heartbeat) |
 | State bar | task_manager state (`/task_manager/state`), last log line |
 | Start / Stop / ABORT / Reset | `/task_manager/command`: sort the tray / finish the fastener in hand then wait / cancel the arm's move now / clear ERROR or DONE |
 | Fasteners | screws, bolts, washers **on the tray** (camera 1, `/fastener_detector/pieces`) and **sorted** (`/task_manager/sorted`) |
