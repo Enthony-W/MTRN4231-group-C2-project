@@ -332,6 +332,7 @@ private:
   /// Failed actuation goals in a row, reset when a goal succeeds.
   int goal_retries_{0};
   std::string last_goal_error_;   // message of the last failed manipulate goal
+  rclcpp::Time goal_sent_at_{0, 0, RCL_ROS_TIME};   // when the current goal was sent
   /// After a failed goal, go home before trying it again: a different arm
   /// configuration usually fixes a failed straight-line move.
   bool recovering_{false};

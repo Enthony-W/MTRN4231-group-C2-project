@@ -35,6 +35,11 @@ around as needed.
    counts the part and backs out via home with the magnet off (it used to
    place again, and switch the magnet back on next to the released part).
    Still worth finding why the retract fails (~1 in 10 places in the sim).
+   Also done 4 Nov (found by the error tests): if a goal's response was lost
+   on the network, the manipulator stayed "busy" and rejected every later
+   goal until restarted, and task_manager waited for that answer forever. Now
+   the manipulator only marks itself busy once a goal really starts, and
+   task_manager gives up on a goal after 10 s without an answer (and retries).
 4b. **IK fallback** (Madhav, Anthony): when the nearest IK solution is in
    collision, `move_to_pose` lets MoveIt plan to *any* valid configuration.
    In the sim that happens ~50 times per error-test run and can leave the arm

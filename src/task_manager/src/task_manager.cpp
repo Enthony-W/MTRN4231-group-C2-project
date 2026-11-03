@@ -635,6 +635,13 @@ TaskManager::GoalStatus TaskManager::runGoal(
 
   if (goal_future_.valid()) {
     if (goal_future_.wait_for(0s) != std::future_status::ready) {
+      // A lost goal response (DDS discovery race) would otherwise wait forever
+      if ((now() - goal_sent_at_).seconds() > 10.0) {
+        RCLCPP_ERROR(get_logger(), "%s: no answer from the manipulator in 10 s", what.c_str());
+        goal_future_ = {};
+        actuation_client_->async_cancel_all_goals();
+        return GoalStatus::FAILED;
+      }
       return GoalStatus::IN_PROGRESS;
     }
     const auto goal_handle = goal_future_.get();
@@ -664,6 +671,7 @@ TaskManager::GoalStatus TaskManager::runGoal(
   goal.target_pose = target;
   goal.target_pose.header.stamp = now();
   goal_future_ = actuation_client_->async_send_goal(goal);
+  goal_sent_at_ = now();
   return GoalStatus::IN_PROGRESS;
 }
 

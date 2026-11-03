@@ -284,13 +284,14 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
 
-    bool expected = false;
-    if (!busy_.compare_exchange_strong(expected, true)) {
+    // Only checked here; busy_ is set in handle_accepted. If the goal
+    // response is lost (DDS: "Failed to send goal response"), rclcpp_action
+    // never calls handle_accepted, and a busy_ set here would stay set and
+    // reject every later goal until the node is restarted
+    if (busy_.load()) {
       RCLCPP_WARN(get_logger(), "Another manipulation goal is active");
       return rclcpp_action::GoalResponse::REJECT;
     }
-
-    cancel_requested_.store(false);
 
     RCLCPP_INFO(
       get_logger(), "Accepted operation %u in frame '%s'",
@@ -315,6 +316,17 @@ private:
 
   void handle_accepted(const std::shared_ptr<GoalHandle> goal_handle)
   {
+    bool expected = false;
+    if (!busy_.compare_exchange_strong(expected, true)) {
+      // a second goal accepted at the same moment as another one
+      auto result = std::make_shared<Manipulate::Result>();
+      result->success = false;
+      result->message = "Another manipulation goal is active";
+      goal_handle->abort(result);
+      return;
+    }
+    cancel_requested_.store(false);
+
     // Joins a previously completed worker before reusing the threads
     if (worker_.joinable()) {
       worker_.join();
