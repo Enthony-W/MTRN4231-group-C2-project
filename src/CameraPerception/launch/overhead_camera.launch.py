@@ -1,5 +1,6 @@
 """Overhead camera: video source + tray localiser (/locate_tray service).
 
+  ros2 launch fastener_detector overhead_camera.launch.py     (overheadcam, :8081)
   ros2 launch fastener_detector overhead_camera.launch.py source:=camera:0
   ros2 launch fastener_detector overhead_camera.launch.py \
       source:=camera:http://172.20.10.1:4747/video        (iPhone, DroidCam)
@@ -21,8 +22,10 @@ def generate_launch_description():
     params = os.path.join(share, 'config', 'detector_params.yaml')
 
     return LaunchDescription([
-        DeclareLaunchArgument('source', default_value='camera:0',
-                              description='camera:0, camera:/dev/video2, '
+        # Default: the overhead LifeCam streamed from Windows (alias overheadcam)
+        DeclareLaunchArgument('source', default_value='camera:http://localhost:8081/video',
+                              description='camera:http://localhost:8081/video (overheadcam), '
+                                          'camera:0, camera:/dev/video2, '
                                           'camera:http://... or a video/image file'),
         DeclareLaunchArgument('max_width', default_value='960',
                               description='frames wider than this are shrunk; '

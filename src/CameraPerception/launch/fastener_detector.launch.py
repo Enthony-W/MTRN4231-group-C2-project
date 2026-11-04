@@ -33,9 +33,11 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='gui',
                               description='gui (all-in-one window) | nodes '
                                           '(headless video_source + detector)'),
-        DeclareLaunchArgument('source', default_value='',
-                              description='nodes mode: camera:0, '
-                                          'camera:/dev/video2 or a file path'),
+        # Default: the wrist RealSense streamed from Windows (alias fastenercam)
+        DeclareLaunchArgument('source', default_value='camera:http://localhost:8082/video',
+                              description='nodes mode: camera:http://localhost:8082/video '
+                                          '(fastenercam), camera:0, camera:/dev/video2 '
+                                          'or a file path'),
         DeclareLaunchArgument('backend', default_value='classical',
                               description='classical | yolo'),
         DeclareLaunchArgument('yolo_model', default_value=''),
