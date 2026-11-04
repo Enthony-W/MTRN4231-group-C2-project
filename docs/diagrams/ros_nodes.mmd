@@ -1,0 +1,71 @@
+%% ROS 2 node diagram - C2 fastener sorter (mvp_branch)
+%% thick arrow = service / action (client -> server), thin = topic, dotted = TF
+flowchart TB
+  classDef ours fill:#d6eaff,stroke:#1f5fa8,color:#000
+  classDef ext fill:#eeeeee,stroke:#777,color:#000
+  classDef hw fill:#fff1cc,stroke:#b08800,color:#000
+
+  subgraph HW_IN [Sensors]
+    CAM1[[Camera 1 - wrist camera]]:::hw
+    CAM2[[Overhead camera - tray + rack]]:::hw
+  end
+
+  subgraph PER [Perception - fastener_detector]
+    GUI(gui_node<br/>detect + classify parts):::ours
+    OVS(overhead_video_source):::ours
+    TL(tray_localiser<br/>ArUco tray + rack):::ours
+  end
+
+  subgraph CTRL [Coordination]
+    TM(task_manager<br/>state machine):::ours
+  end
+
+  subgraph UI [Visualisation + operator]
+    SV(scene_visualiser<br/>cell model, bins, parts):::ours
+    CP(C2 control panel<br/>RViz plugin):::ours
+    RV(RViz 2):::ext
+  end
+
+  subgraph ACT [Actuation]
+    MAN(manipulator<br/>Manipulate action server):::ours
+    GB(gripper_bridge):::ours
+    MG(move_group - MoveIt 2):::ext
+    DRV(ur_robot_driver):::ext
+  end
+
+  subgraph HW_OUT [Hardware]
+    UR[[UR5e]]:::hw
+    ARD[[Arduino + MOSFET + magnet]]:::hw
+  end
+
+  CAM1 -- USB --> GUI
+  CAM2 -- USB --> OVS
+  OVS -- "/overhead_camera/image_raw" --> TL
+
+  GUI -- "/fastener_detector/pieces" --> TM
+  TM == "/locate_tray" ==> TL
+  TL -. "TF tray" .-> TM
+  TL -- "/bin_rack_pose" --> SV
+
+  SV -- "/cell/bin_labels" --> TM
+  SV -. "TF bin_N_place" .-> TM
+  TM -- "/tray_pose, /task_manager/held" --> SV
+  GUI -- "/fastener_detector/pieces" --> SV
+
+  CP == "/task_manager/command" ==> TM
+  TM -- "/task_manager/state, sorted, held" --> CP
+  CP -- "/cell/set_bin_labels" --> SV
+  GUI -- "annotated image" --> CP
+  SV -- "/scene_visualiser/markers" --> RV
+  CP --- RV
+
+  TM == "manipulate action<br/>PURE_MOVE / MOVE_PICK / MOVE_PLACE" ==> MAN
+  SV -- "/storage_bin_rack_pose" --> MAN
+  MAN == "plan + Cartesian paths<br/>planning scene" ==> MG
+  MG == "FollowJointTrajectory" ==> DRV
+  DRV -- "/joint_states" --> MG
+  DRV --- UR
+  MAN == "/set_magnet" ==> GB
+  CP == "/set_magnet" ==> GB
+  GB -- "/gripper/state" --> CP
+  GB -- "USB serial 115200" --- ARD

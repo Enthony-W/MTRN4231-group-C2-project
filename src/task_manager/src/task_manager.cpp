@@ -46,6 +46,13 @@ TaskManager::TaskManager()
   // above the tray the TCP goes so the wrist camera sees all 4 corner markers
   declare_parameter("tray_centre", std::vector<double>{0.0, 0.0});
   declare_parameter("observe_height", 0.35);
+  // The observe pose puts the CAMERA (not the magnet) over the tray centre.
+  // camera_frame's offset from the magnet face comes from TF (the URDF's
+  // wrist_camera_joint); camera_offset_xy [x, y] in the tool frame (m) is used
+  // if that TF is not available
+  declare_parameter("camera_frame", std::string("wrist_camera_optical"));
+  declare_parameter("tcp_frame", std::string("magnet_tip"));
+  declare_parameter("camera_offset_xy", std::vector<double>{0.0, -0.100});
 
   // Picking and placing
   declare_parameter("pick_z_offset", 0.0);   // above the tray surface, in m
@@ -59,7 +66,7 @@ TaskManager::TaskManager()
     declare_parameter("magnet_strength_" + type, -1.0);
   }
   // Placing into a tagged bin uses the <bin><suffix> frame (scene_visualiser:
-  // bin_N_place = drop from above for the open top row, front slot below)
+  // bin_N_place = the angled approach through each bin's front slot)
   declare_parameter("bin_place_suffix", std::string("_place"));
   declare_parameter("max_goal_retries", 2);    // re-sends of a failed goal (e.g. planning)
   // A part whose pick can't be planned is skipped; detections this close to
@@ -76,17 +83,6 @@ TaskManager::TaskManager()
     declare_parameter("locate_tray_service", std::string("/locate_tray")));
   tray_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
 
-  // The located tray for RViz (scene_visualiser) and MoveIt (manipulator).
-  // unsorted_tray.obj has its long side along its y axis, the tray frame
-  // along x, so the mesh is turned by tray_mesh_yaw about z
-  declare_parameter("tray_mesh_yaw", M_PI / 2.0);
-  tray_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/tray_pose", 10);
-  tray_pose_timer_ = create_wall_timer(1s, [this]() {
-    if (tray_located_) {
-      tray_mesh_pose_.header.stamp = now();
-      tray_pose_pub_->publish(tray_mesh_pose_);
-    }
-  });
 
   // Wrist camera detections; only the latest message is kept
   const auto topic = declare_parameter(
@@ -113,6 +109,34 @@ TaskManager::TaskManager()
   if (use_sim_) {
     startSimulation();
   }
+
+  // Operator control: RViz control panel. auto_start false = wait in READY
+  // for "start" (or a test); true = sort straight away (tests, old scripts)
+  if (!declare_parameter("auto_start", true)) {
+    ur5e_state_ = State::READY;
+  }
+  for (const std::string type : FASTENER_TYPES) {sorted_[type] = 0;}
+  state_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/state", rclcpp::QoS(1).transient_local());
+  sorted_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/sorted", rclcpp::QoS(1).transient_local());
+  held_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/held", rclcpp::QoS(1).transient_local());
+  command_srv_ = create_service<TaskCommand>(
+    "/task_manager/command",
+    [this](const std::shared_ptr<TaskCommand::Request> req,
+    std::shared_ptr<TaskCommand::Response> res) {onCommand(req, res);});
+  // Tray model for RViz and the manipulator's collision scene
+  // (scene_visualiser / manipulator read /tray_pose = the unsorted_tray.obj
+  // frame). The mesh is 340 mm long along its y axis, the tray frame's x is
+  // along the tray, so the mesh is turned by tray_mesh_yaw about z
+  tray_mesh_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/tray_pose", 10);
+  declare_parameter("tray_mesh_yaw", 1.5707963);
+  status_timer_ = create_wall_timer(1s, [this]() {
+        publishStatus();
+        if (tray_located_) {publishTrayMesh();}   // late subscribers; unchanged = ignored
+      });
+  publishSorted();
 
   // Each state change waits for the next tick, so a slow tick adds directly
   // to the cycle time
@@ -170,9 +194,13 @@ void TaskManager::tick()
     case State::PLACING:
       next = handlePlacing();
       break;
+    case State::TESTING:
+      next = handleTesting();
+      break;
+    case State::READY:
     case State::DONE:
     case State::ERROR:
-      // Terminal states: nothing more to do
+      // Waiting for the operator: nothing to do
       return;
   }
 
@@ -183,11 +211,29 @@ void TaskManager::tick()
 
 void TaskManager::transitionTo(State next)
 {
+  // Stop button / single-step tests: only stop where nothing is held
+  const bool safe_stop = next == State::IDLE || next == State::SCANNING_BINS ||
+    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING;
+  if (stop_requested_ && safe_stop) {
+    RCLCPP_INFO(get_logger(), "Stopped by the operator");
+    stop_requested_ = false;
+    next = State::READY;
+  } else if (stop_at_ && next == *stop_at_) {
+    stop_at_.reset();
+    next = State::READY;
+  }
+  if (next == State::READY || next == State::DONE || next == State::ERROR) {
+    one_cycle_ = false;
+    stop_requested_ = false;
+    stop_at_.reset();
+    recovering_ = false;
+  }
   RCLCPP_INFO(
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
   ur5e_state_ = next;
   state_entered_ = now();
   goal_retries_ = 0;
+  publishStatus();
 }
 
 TaskManager::State TaskManager::retryOrError(State current, const std::string & what)
@@ -346,16 +392,7 @@ TaskManager::State TaskManager::handleLocatingTray()
   tray_tf_.transform.rotation = tray.pose.orientation;
   tray_located_ = true;
   tray_tf_broadcaster_->sendTransform(tray_tf_);
-
-  // Mesh pose: the tray frame turned by tray_mesh_yaw about its z axis
-  tf2::Quaternion tray_q, mesh_turn;
-  tf2::fromMsg(tray.pose.orientation, tray_q);
-  mesh_turn.setRPY(0.0, 0.0, get_parameter("tray_mesh_yaw").as_double());
-  tray_mesh_pose_.header.frame_id = tray.header.frame_id;
-  tray_mesh_pose_.pose.position = tray.pose.position;
-  tray_mesh_pose_.pose.orientation = tf2::toMsg((tray_q * mesh_turn).normalized());
-  tray_mesh_pose_.header.stamp = now();
-  tray_pose_pub_->publish(tray_mesh_pose_);
+  publishTrayMesh();
   RCLCPP_INFO(get_logger(), "Tray located: %s", response->message.c_str());
 
   const auto centre = get_parameter("tray_centre").as_double_array();
@@ -363,10 +400,50 @@ TaskManager::State TaskManager::handleLocatingTray()
     RCLCPP_ERROR(get_logger(), "Set tray_centre to [x, y] in the tray frame");
     return State::ERROR;
   }
-  const auto observe = trayPoseInBase(
+  auto observe = trayPoseInBase(
     centre[0], centre[1], get_parameter("observe_height").as_double());
   if (!observe) {
     return State::ERROR;
+  }
+  // Shift the magnet so the camera, offset from it on the tool, is the one
+  // above the tray centre
+  {
+    tf2::Vector3 off(0.0, 0.0, 0.0);
+    try {
+      const auto t = tf_buffer_->lookupTransform(
+        get_parameter("tcp_frame").as_string(), get_parameter("camera_frame").as_string(),
+        tf2::TimePointZero);
+      off.setValue(t.transform.translation.x, t.transform.translation.y, 0.0);
+    } catch (const tf2::TransformException &) {
+      const auto xy = get_parameter("camera_offset_xy").as_double_array();
+      if (xy.size() == 2) {off.setValue(xy[0], xy[1], 0.0);}
+      RCLCPP_WARN(
+        get_logger(), "No TF for the camera: using camera_offset_xy (%.3f, %.3f)",
+        off.x(), off.y());
+    }
+    // Turn the tool about the vertical so the camera is on the far side of
+    // the magnet (pointing away from the robot base): the magnet then sits
+    // nearer the base, keeping the pose well inside the arm's reach
+    const auto & q = observe->pose.orientation;
+    tf2::Quaternion qt(q.x, q.y, q.z, q.w);
+    tf2::Vector3 shift = tf2::quatRotate(qt, off);
+    const double cx = observe->pose.position.x, cy = observe->pose.position.y;
+    if (std::hypot(shift.x(), shift.y()) > 1e-3 && std::hypot(cx, cy) > 1e-3) {
+      tf2::Quaternion turn;
+      turn.setRPY(0.0, 0.0, std::atan2(cy, cx) - std::atan2(shift.y(), shift.x()));
+      qt = turn * qt;
+      qt.normalize();
+      shift = tf2::quatRotate(qt, off);
+      observe->pose.orientation.x = qt.x();
+      observe->pose.orientation.y = qt.y();
+      observe->pose.orientation.z = qt.z();
+      observe->pose.orientation.w = qt.w();
+    }
+    observe->pose.position.x -= shift.x();
+    observe->pose.position.y -= shift.y();
+    RCLCPP_INFO(
+      get_logger(), "Observe pose: camera over the tray centre (magnet moved %.3f, %.3f)",
+      -shift.x(), -shift.y());
   }
   observe_pose_ = *observe;
   RCLCPP_INFO(
@@ -517,8 +594,35 @@ TaskManager::State TaskManager::handlePlacing()
   const double retract_dist = get_parameter("place_retract_dist").as_double();
   switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place", true)) {
     case GoalStatus::IN_PROGRESS: return State::PLACING;
-    case GoalStatus::SUCCEEDED:   return State::MOVING_TO_TRAY;
-    case GoalStatus::FAILED:      return retryOrError(State::PLACING, "place");
+    case GoalStatus::SUCCEEDED:
+      ++sorted_[target_.label];
+      publishSorted();
+      if (one_cycle_) {
+        RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+        return State::READY;
+      }
+      return State::MOVING_TO_TRAY;
+    case GoalStatus::FAILED:
+      if (last_goal_error_.rfind("Linear retract failed", 0) == 0) {
+        // The magnet was already off in the bin: the part is placed. Don't
+        // place again (and don't switch the magnet back on next to the part);
+        // just get the arm out, via home
+        ++sorted_[target_.label];
+        publishSorted();
+        RCLCPP_WARN(
+          get_logger(), "%s placed, but the retract failed: backing out via home",
+          target_.label.c_str());
+        const auto home = poseFromParams("home");
+        if (one_cycle_ && home) {
+          RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+          test_pose_ = *home;
+          test_name_ = "home (after a failed retract)";
+          return State::TESTING;
+        }
+        recovering_ = true;   // home with the magnet off (not PLACING any more)
+        return State::MOVING_TO_TRAY;
+      }
+      return retryOrError(State::PLACING, "place");
   }
   return State::ERROR;
 }
@@ -536,9 +640,9 @@ TaskManager::GoalStatus TaskManager::runGoal(
     if (result.code != rclcpp_action::ResultCode::SUCCEEDED ||
       !result.result || !result.result->success)
     {
+      last_goal_error_ = result.result ? result.result->message : "no result";
       RCLCPP_ERROR(
-        get_logger(), "%s request failed: %s", what.c_str(),
-        result.result ? result.result->message.c_str() : "no result");
+        get_logger(), "%s request failed: %s", what.c_str(), last_goal_error_.c_str());
       return GoalStatus::FAILED;
     }
     goal_retries_ = 0;
@@ -547,6 +651,13 @@ TaskManager::GoalStatus TaskManager::runGoal(
 
   if (goal_future_.valid()) {
     if (goal_future_.wait_for(0s) != std::future_status::ready) {
+      // A lost goal response (DDS discovery race) would otherwise wait forever
+      if ((now() - goal_sent_at_).seconds() > 10.0) {
+        RCLCPP_ERROR(get_logger(), "%s: no answer from the manipulator in 10 s", what.c_str());
+        goal_future_ = {};
+        actuation_client_->async_cancel_all_goals();
+        return GoalStatus::FAILED;
+      }
       return GoalStatus::IN_PROGRESS;
     }
     const auto goal_handle = goal_future_.get();
@@ -560,6 +671,11 @@ TaskManager::GoalStatus TaskManager::runGoal(
   }
 
   if (!actuation_client_->action_server_is_ready()) {
+    if ((now() - state_entered_).seconds() > 15.0) {
+      RCLCPP_ERROR(
+        get_logger(), "%s: the manipulator (manipulate action) is not running", what.c_str());
+      return GoalStatus::FAILED;
+    }
     return GoalStatus::IN_PROGRESS;
   }
 
@@ -571,6 +687,7 @@ TaskManager::GoalStatus TaskManager::runGoal(
   goal.target_pose = target;
   goal.target_pose.header.stamp = now();
   goal_future_ = actuation_client_->async_send_goal(goal);
+  goal_sent_at_ = now();
   return GoalStatus::IN_PROGRESS;
 }
 
@@ -830,6 +947,165 @@ std::string TaskManager::toString(State state)
       return "DONE";
     case State::ERROR:
       return "ERROR";
+    case State::READY:
+      return "READY";
+    case State::TESTING:
+      return "TESTING";
   }
   return "UNKNOWN";
+}
+
+
+// ------------------------------------------------------------------ //
+// Operator control (RViz control panel)
+
+bool TaskManager::idleForTests() const
+{
+  return ur5e_state_ == State::READY || ur5e_state_ == State::DONE ||
+         ur5e_state_ == State::ERROR;
+}
+
+void TaskManager::publishStatus()
+{
+  std_msgs::msg::String msg;
+  msg.data = toString(ur5e_state_);
+  if (ur5e_state_ == State::TESTING) {msg.data += " " + test_name_;}
+  if (stop_requested_) {msg.data += " (stopping after this fastener)";}
+  state_pub_->publish(msg);
+
+  // The type on the magnet (for RViz), from the pick until it is placed;
+  // VERIFYING drops it again if camera 1 still sees the part on the tray
+  std_msgs::msg::String held;
+  if (ur5e_state_ == State::RETURNING || ur5e_state_ == State::VERIFYING ||
+    ur5e_state_ == State::PLACING)
+  {
+    held.data = target_.label;
+  }
+  held_pub_->publish(held);
+}
+
+void TaskManager::publishSorted()
+{
+  std::string json = "{";
+  for (const std::string type : FASTENER_TYPES) {
+    if (json.size() > 1) {json += ", ";}
+    json += "\"" + type + "\": " + std::to_string(sorted_[type]);
+  }
+  std_msgs::msg::String msg;
+  msg.data = json + "}";
+  sorted_pub_->publish(msg);
+}
+
+void TaskManager::onCommand(
+  const std::shared_ptr<TaskCommand::Request> req,
+  std::shared_ptr<TaskCommand::Response> res)
+{
+  const std::string cmd = req->command;
+  res->success = true;
+  auto refuse = [&res](const std::string & why) {
+      res->success = false;
+      res->message = why;
+    };
+  const bool busy = !idleForTests();
+
+  if (cmd == "stop") {
+    if (!busy) {return refuse("not running");}
+    stop_requested_ = true;
+    res->message = "stopping after the current fastener";
+  } else if (cmd == "abort") {
+    actuation_client_->async_cancel_all_goals();
+    goal_future_ = {};
+    result_future_ = {};
+    recovering_ = false;
+    transitionTo(State::READY);
+    res->message = "arm move cancelled - check the magnet (it may still be holding a part)";
+    RCLCPP_WARN(get_logger(), "Aborted by the operator");
+  } else if (cmd == "reset") {
+    if (busy) {return refuse("busy - stop or abort first");}
+    failed_picks_ = 0;
+    transitionTo(State::READY);
+    res->message = "ready";
+  } else if (cmd == "reset_counts") {
+    for (auto & kv : sorted_) {kv.second = 0;}
+    publishSorted();
+    res->message = "sorted counters cleared";
+  } else if (busy) {
+    return refuse("busy (" + toString(ur5e_state_) + ") - stop first");
+  } else if (cmd == "start") {
+    failed_picks_ = 0;
+    transitionTo(State::IDLE);
+    res->message = "sorting started";
+  } else if (cmd == "locate") {
+    tray_located_ = false;
+    stop_at_ = State::MOVING_TO_TRAY;
+    transitionTo(State::LOCATING_TRAY);
+    res->message = "locating tray and rack";
+  } else if (cmd == "observe") {
+    stop_at_ = State::DETECTING;
+    transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
+    res->message = "moving above the tray";
+  } else if (cmd == "sort_one") {
+    failed_picks_ = 0;
+    one_cycle_ = true;
+    transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
+    res->message = "sorting one fastener";
+  } else if (cmd == "home") {
+    const auto home = poseFromParams("home");
+    if (!home) {return refuse("no home_pose");}
+    test_pose_ = *home;
+    test_name_ = "home";
+    transitionTo(State::TESTING);
+    res->message = "moving home";
+  } else if (cmd.rfind("bin:", 0) == 0) {
+    geometry_msgs::msg::PoseStamped p;
+    p.header.frame_id = "bin_" + cmd.substr(4) + get_parameter("bin_place_suffix").as_string();
+    // place_retract_dist back along the approach (the frame's z), as MOVE_PLACE would
+    p.pose.position.z = -get_parameter("place_retract_dist").as_double();
+    p.pose.orientation.w = 1.0;
+    const auto in_base = toBaseFrame(p);
+    if (!in_base) {return refuse("no TF for " + p.header.frame_id);}
+    test_pose_ = *in_base;
+    test_name_ = cmd;
+    transitionTo(State::TESTING);
+    res->message = "moving above " + p.header.frame_id;
+  } else {
+    return refuse("unknown command '" + cmd + "'");
+  }
+  RCLCPP_INFO(get_logger(), "Operator: %s -> %s", cmd.c_str(), res->message.c_str());
+}
+
+TaskManager::State TaskManager::handleTesting()
+{
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, test_pose_, 0.0, test_name_, false)) {
+    case GoalStatus::IN_PROGRESS: return State::TESTING;
+    case GoalStatus::SUCCEEDED:
+      RCLCPP_INFO(get_logger(), "Test '%s' done", test_name_.c_str());
+      return State::READY;
+    case GoalStatus::FAILED:
+      RCLCPP_ERROR(get_logger(), "Test '%s' failed", test_name_.c_str());
+      return State::READY;
+  }
+  return State::READY;
+}
+
+void TaskManager::publishTrayMesh()
+{
+  tf2::Quaternion q(
+    tray_tf_.transform.rotation.x, tray_tf_.transform.rotation.y,
+    tray_tf_.transform.rotation.z, tray_tf_.transform.rotation.w);
+  tf2::Quaternion turn;
+  turn.setRPY(0.0, 0.0, get_parameter("tray_mesh_yaw").as_double());
+  q = q * turn;
+  q.normalize();
+  geometry_msgs::msg::PoseStamped p;
+  p.header.stamp = now();
+  p.header.frame_id = tray_tf_.header.frame_id;
+  p.pose.position.x = tray_tf_.transform.translation.x;
+  p.pose.position.y = tray_tf_.transform.translation.y;
+  p.pose.position.z = tray_tf_.transform.translation.z;
+  p.pose.orientation.x = q.x();
+  p.pose.orientation.y = q.y();
+  p.pose.orientation.z = q.z();
+  p.pose.orientation.w = q.w();
+  tray_mesh_pub_->publish(p);
 }

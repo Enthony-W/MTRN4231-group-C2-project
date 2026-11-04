@@ -100,8 +100,16 @@ public:
   {
     RCLCPP_INFO(get_logger(), "Initialising electromagnet...");
 
-    // Sets the electromagnet to zero on startup
-    if (!set_magnet_strength(0.0F)) {
+    // Sets the electromagnet to zero on startup. The gripper bridge may still
+    // be opening the Arduino (it resets on connect, ~3 s), so try a few times
+    bool magnet_ok = false;
+    for (int attempt = 1; attempt <= 8 && !magnet_ok && rclcpp::ok(); ++attempt) {
+      magnet_ok = set_magnet_strength(0.0F);
+      if (!magnet_ok) {
+        RCLCPP_WARN(get_logger(), "Electromagnet not answering yet (attempt %d/8)", attempt);
+      }
+    }
+    if (!magnet_ok) {
       throw std::runtime_error("Failed to initialise electromagnet to 0% strength");
     }
 
@@ -276,13 +284,14 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
 
-    bool expected = false;
-    if (!busy_.compare_exchange_strong(expected, true)) {
+    // Only checked here; busy_ is set in handle_accepted. If the goal
+    // response is lost (DDS: "Failed to send goal response"), rclcpp_action
+    // never calls handle_accepted, and a busy_ set here would stay set and
+    // reject every later goal until the node is restarted
+    if (busy_.load()) {
       RCLCPP_WARN(get_logger(), "Another manipulation goal is active");
       return rclcpp_action::GoalResponse::REJECT;
     }
-
-    cancel_requested_.store(false);
 
     RCLCPP_INFO(
       get_logger(), "Accepted operation %u in frame '%s'",
@@ -307,6 +316,17 @@ private:
 
   void handle_accepted(const std::shared_ptr<GoalHandle> goal_handle)
   {
+    bool expected = false;
+    if (!busy_.compare_exchange_strong(expected, true)) {
+      // a second goal accepted at the same moment as another one
+      auto result = std::make_shared<Manipulate::Result>();
+      result->success = false;
+      result->message = "Another manipulation goal is active";
+      goal_handle->abort(result);
+      return;
+    }
+    cancel_requested_.store(false);
+
     // Joins a previously completed worker before reusing the threads
     if (worker_.joinable()) {
       worker_.join();

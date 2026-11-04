@@ -11,6 +11,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
 #include "custom_interfaces/srv/locate_tray.hpp"
+#include "custom_interfaces/srv/task_command.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -63,7 +64,9 @@ private:
     VERIFYING,        // Re-detecting to check the fastener left the tray
     PLACING,          // Sending a MOVE_PLACE goal to the bin for its type
     DONE,             // Task complete, the tray is empty
-    ERROR             // Task failed, no more progress possible
+    ERROR,            // Task failed, no more progress possible
+    READY,            // Waiting for an operator command (start / a test)
+    TESTING           // Running a single test move from the control panel
   };
 
   /// Progress of an actuation goal started by runGoal().
@@ -336,9 +339,37 @@ private:
   std::vector<geometry_msgs::msg::Point> skipped_;
   /// Failed actuation goals in a row, reset when a goal succeeds.
   int goal_retries_{0};
+  std::string last_goal_error_;   // message of the last failed manipulate goal
+  rclcpp::Time goal_sent_at_{0, 0, RCL_ROS_TIME};   // when the current goal was sent
   /// After a failed goal, go home before trying it again: a different arm
   /// configuration usually fixes a failed straight-line move.
   bool recovering_{false};
+
+  // ---- operator control (RViz control panel, /task_manager/command) ----
+  using TaskCommand = custom_interfaces::srv::TaskCommand;
+  void onCommand(const std::shared_ptr<TaskCommand::Request> req,
+                 std::shared_ptr<TaskCommand::Response> res);
+  State handleTesting();
+  void publishStatus();
+  void publishSorted();
+  void publishTrayMesh();
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tray_mesh_pub_;
+  bool idleForTests() const;
+  /// Finish the current fastener, then READY.
+  bool stop_requested_{false};
+  /// sort_one: back to READY after one successful place.
+  bool one_cycle_{false};
+  /// locate / observe tests: go READY on entering this state.
+  std::optional<State> stop_at_;
+  /// TESTING: where to move and what to call it.
+  geometry_msgs::msg::PoseStamped test_pose_;
+  std::string test_name_;
+  std::map<std::string, int> sorted_;
+  rclcpp::Service<TaskCommand>::SharedPtr command_srv_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sorted_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr held_pub_;     // /task_manager/held
+  rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,
   /// else cell_layout.yaml). Overrides place_<type>_frame when present.
   std::map<std::string, std::string> bin_for_type_;
@@ -359,12 +390,6 @@ private:
   geometry_msgs::msg::TransformStamped tray_tf_;
   bool tray_located_;
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> tray_tf_broadcaster_;
-  /// /tray_pose, once a second after LOCATING_TRAY: scene_visualiser draws
-  /// the tray mesh from it and the manipulator adds it as a collision object.
-  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tray_pose_pub_;
-  rclcpp::TimerBase::SharedPtr tray_pose_timer_;
-  /// The tray mesh pose in base_frame: tray frame turned by tray_mesh_yaw.
-  geometry_msgs::msg::PoseStamped tray_mesh_pose_;
   /// Wrist camera detections, and the latest message received.
   rclcpp::Subscription<Detections>::SharedPtr detections_sub_;
   Detections::SharedPtr latest_detections_;

@@ -20,6 +20,19 @@
     rack_z: 0.0
     rack_yaw: -1.5707963
     publish_rack_pose: true
+    # How parts go into the bins: every bin through its front slot at the
+    # same angle (tool along the bin axis, 10 deg down). place_roll (rad)
+    # turns the tool about that axis: 1.5708 (90 deg) is the one where the
+    # attachment clears every slot (0 / 180 hit the slot edges, -90 hits the
+    # lower rows - checked against the rack and tool meshes);
+    # top_row_from_above: true = top row dropped in from above instead
+    place_roll: 1.5707963
+    # place_pullback: stop this far (m) short of the slot target, which is
+    # 12 mm inside the slot. 0 = full depth, only ~2 mm clearance at roll
+    # 90 deg; 0.012-0.016 = at the slot mouth, 5-8 mm clearance (the 10 deg
+    # slope slides the part in). Try 0.012 if inserts clip on the real rack
+    place_pullback: 0.0
+    top_row_from_above: false
     # Fastener type in each bin: index = row * 3 + col, row 0 = top,
     # col 0 = most negative rack x. "" = empty. The bins' ArUco tags
     # (bin_tags.launch.py) override these when they are read.

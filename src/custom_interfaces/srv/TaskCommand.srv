@@ -1,0 +1,16 @@
+# Operator commands for task_manager (the RViz control panel sends these).
+#   start         sort the whole tray (from READY / DONE)
+#   stop          finish the current fastener, then wait in READY
+#   abort         cancel the arm's current move now, then READY
+#   reset         ERROR / DONE -> READY
+#   reset_counts  zero the sorted counters
+# Tests (only from READY / DONE / ERROR):
+#   home          move to the home pose
+#   locate        overhead camera: find the tray and the rack
+#   observe       move above the tray (locates it first if needed)
+#   sort_one      sort one fastener, then READY
+#   bin:<n>       move above bin n's place pose (magnet off), e.g. bin:0
+string command
+---
+bool success
+string message

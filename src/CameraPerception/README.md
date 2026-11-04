@@ -130,9 +130,10 @@ each type in its tagged bin, after reading them from the scan pose.
   * the tray centre + yaw (returned to task_manager, frame `tray`),
   * `base -> tray_markers` (static TF): marker 0's centre, x towards marker 3,
     y towards marker 1 - the frame camera 1's pieces are in,
-  * the storage bin rack from markers 4 and 5 (4x4_50) on its base plate
-    (`rack_ids`, `rack_marker_xy` = their centres in the `bin_rack` frame, measure
-    on the rack; print `markers/rack_markers_ids_4-5_50mm.pdf`) -> `/bin_rack_pose`
+  * the storage bin rack from markers 4, 5 (behind the bin panel) and 14, 15
+    (in front of the bins) on its base plate - any 2 seen are enough
+    (`rack_ids`, `rack_marker_xy` = their centres in the `bin_rack` frame;
+    print `markers/rack_markers_ids_4-5-14-15.pdf`, page 2 = where) -> `/bin_rack_pose`
     (latched). scene_visualiser moves the bin frames and the manipulator's
     collision mesh to it. Not seen = the rack stays at `cell_layout.yaml`'s pose.
 * **Pieces** - the GUI (camera 1) publishes every piece on

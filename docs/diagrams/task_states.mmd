@@ -1,0 +1,42 @@
+%% task_manager state machine (src/task_manager/src/task_manager.cpp)
+stateDiagram-v2
+  direction TB
+  [*] --> READY : auto_start = false
+  [*] --> IDLE : auto_start = true
+  READY --> IDLE : Start
+  READY --> LOCATING_TRAY : Locate / Observe / Sort one
+  READY --> TESTING : Home / bin N / magnet tests
+  TESTING --> READY : move done or failed
+
+  IDLE --> SCANNING_BINS : at home
+  SCANNING_BINS --> LOCATING_TRAY : bins read (or no scan pose)
+  LOCATING_TRAY --> MOVING_TO_TRAY : /locate_tray ok<br/>tray + rack frames set,<br/>camera-centred observe pose
+  MOVING_TO_TRAY --> DETECTING : above tray
+  DETECTING --> PICKING : fresh camera-1 detections,<br/>most confident part chosen
+  DETECTING --> DONE : tray empty
+  PICKING --> RETURNING : MOVE_PICK done (magnet on)
+  RETURNING --> VERIFYING : back above tray
+  VERIFYING --> PLACING : fewer parts on tray<br/>(pick confirmed)
+  VERIFYING --> DETECTING : part still there - re-pick<br/>(up to max_pick_attempts)
+  PLACING --> MOVING_TO_TRAY : MOVE_PLACE done,<br/>sorted count +1
+  PLACING --> READY : Sort one test
+  PLACING --> MOVING_TO_TRAY : retract failed after release -<br/>counted, out via home, magnet off
+
+  LOCATING_TRAY --> ERROR : tray not found / timeout
+  DETECTING --> ERROR : no camera-1 detections
+  VERIFYING --> ERROR : dropped 3 times
+  PICKING --> ERROR : goal failed after retries via home
+  PLACING --> ERROR : goal failed after retries via home
+
+  note right of PICKING
+    Any failed move goal is retried
+    via home up to max_goal_retries (2)
+  end note
+  note left of READY
+    Stop: finish the part in hand,
+    then READY. ABORT: cancel the
+    move now -> READY. Reset clears
+    ERROR / DONE -> READY
+  end note
+  DONE --> READY : Reset
+  ERROR --> READY : Reset

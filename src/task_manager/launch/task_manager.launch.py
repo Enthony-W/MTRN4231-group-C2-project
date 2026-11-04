@@ -28,10 +28,10 @@ def generate_launch_description():
 
     # Storage bin rack: the bin_<n>_place TF frames from scene_visualiser
     # (visualisation/config/cell_layout.yaml). Each frame is the magnet-face
-    # target for that bin (top row: above the open bin, tool down; lower rows:
-    # inside the front slot), z along the approach, so the pose in it is
-    # identity. These replace the base-frame poses above, and the bin
-    # labels (cell_layout.yaml, then the bins' ArUco tags) override them again.
+    # target inside that bin's front slot, z along the angled approach (the
+    # same for every bin and row), so the pose in it is identity. Which bin
+    # each type goes to: cell_layout.yaml bin_labels, or the control panel's
+    # Bins tab while running.
     in_bin = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     place_hex_screw_frame, place_hex_screw_pose = 'bin_0_place', in_bin
     place_hex_bolt_frame, place_hex_bolt_pose = 'bin_1_place', in_bin
@@ -104,6 +104,8 @@ def generate_launch_description():
             # the overhead camera's /locate_tray)
             'detections_topic': '/fastener_detector/pieces',
             'use_sim': LaunchConfiguration('use_sim'),
+            # false: wait for Start (or a test) from the RViz control panel
+            'auto_start': ParameterValue(LaunchConfiguration('auto_start'), value_type=bool),
             'sim_tray_pose': sim_tray_pose,
             'sim_num_fasteners': LaunchConfiguration('sim_num_fasteners'),
             'sim_drop_every_n_picks': LaunchConfiguration('sim_drop_every_n_picks'),
@@ -115,6 +117,11 @@ def generate_launch_description():
             'use_sim',
             default_value='true',
             description='Fake the overhead and wrist cameras (for RViz without cameras)',
+        ),
+        DeclareLaunchArgument(
+            'auto_start',
+            default_value='true',
+            description='true: sort straight away; false: wait for Start from the control panel',
         ),
         DeclareLaunchArgument(
             'pick_z',

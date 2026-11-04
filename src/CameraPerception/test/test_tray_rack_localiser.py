@@ -29,7 +29,8 @@ def draw_marker(img, dictionary, marker_id, centre_xy, to_px, size_m=0.07):
     img[mask > 0] = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)[mask > 0]
 
 
-def make_scene(tray_c=(-0.48, -0.40), tray_yaw=0.3, rack=(-0.57, -0.03, -1.48)):
+def make_scene(tray_c=(-0.48, -0.40), tray_yaw=0.3, rack=(-0.57, -0.03, -1.48), hide='',
+               swap=False):
     params = dict(DEFAULTS)
     # camera looking down at an angle: base (x, y) -> pixels via a homography
     s = 900.0
@@ -49,15 +50,20 @@ def make_scene(tray_c=(-0.48, -0.40), tray_yaw=0.3, rack=(-0.57, -0.03, -1.48)):
     # tray markers as the detector expects: 0 BL, 1 TL, 2 TR, 3 BR (from above)
     dx, dy = 0.27 / 2, 0.18 / 2
     local = {0: (-dx, -dy), 1: (-dx, dy), 2: (dx, dy), 3: (dx, -dy)}
+    if swap:                                   # stuck in the wrong order
+        local[1], local[3] = local[3], local[1]
     R = rot(tray_yaw)
     tray_xy = {i: np.asarray(tray_c) + R @ v for i, v in local.items()}
     for i, xy in tray_xy.items():
-        draw_marker(img, params['tray_dictionary'], i, xy, to_px, 0.05)
+        if 'tray' not in hide:
+            draw_marker(img, params['tray_dictionary'], i, xy, to_px, 0.05)
     Rr = rot(rack[2])
     rack_local = np.reshape(params['rack_marker_xy'], (-1, 2))
     for i, v in zip(params['rack_ids'], rack_local):
-        draw_marker(img, params['rack_dictionary'], i, np.asarray(rack[:2]) + Rr @ v, to_px,
-                    0.05)
+        if 'rack' in hide.split() or f'rack{i}' in hide.split():
+            continue
+        size = 0.05 if v[1] < 0 else 0.025         # back pair 50 mm, front 25 mm
+        draw_marker(img, params['rack_dictionary'], i, np.asarray(rack[:2]) + Rr @ v, to_px, size)
     return img, params, tray_xy
 
 
@@ -86,7 +92,7 @@ def test_locate_tray_and_rack_in_photo():
     assert np.allclose(mf['origin'], tray_xy[0], atol=0.004)
     assert abs(mf['yaw'] - 0.3) < math.radians(1.0)
     rack = tray['rack']
-    assert rack is not None and rack['seen'] == [4, 5]
+    assert rack is not None and rack['seen'] == [4, 5, 14, 15]
     assert abs(rack['x'] + 0.57) < 0.005 and abs(rack['y'] + 0.03) < 0.005
     assert abs(rack['yaw'] + 1.48) < math.radians(1.5)
 
@@ -97,3 +103,30 @@ def test_rack_missing_still_finds_tray():
     tray, _ = locate_tray_in_photo(img, params, make_detectors(params))
     assert tray['rack'] is None
     assert np.allclose(tray['centre'], (-0.48, -0.40), atol=0.004)
+
+
+def test_wrong_marker_order_is_flagged():
+    img, params, _ = make_scene(swap=True)
+    tray, _ = locate_tray_in_photo(img, params, make_detectors(params))
+    assert not tray['marker_frame']['y_ok']
+
+
+def test_tray_hidden_raises():
+    import pytest
+    img, params, _ = make_scene(hide='tray')
+    with pytest.raises(ValueError):
+        locate_tray_in_photo(img, params, make_detectors(params))
+
+
+def test_rack_from_any_two_markers():
+    """The panel hides one pair (or one of each): any 2 markers still give the pose."""
+    for hidden in ('rack4 rack5', 'rack14 rack15', 'rack4 rack15', 'rack5 rack14 rack15'):
+        img, params, _ = make_scene(hide=hidden)
+        tray, _ = locate_tray_in_photo(img, params, make_detectors(params))
+        rack = tray['rack']
+        if hidden.count('rack') >= 3:
+            assert rack is None, hidden
+            continue
+        assert rack is not None, hidden
+        assert abs(rack['x'] + 0.57) < 0.006 and abs(rack['y'] + 0.03) < 0.006, (hidden, rack)
+        assert abs(rack['yaw'] + 1.48) < math.radians(2.0), (hidden, rack)

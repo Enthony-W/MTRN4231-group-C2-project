@@ -15,6 +15,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/Manipulate.action"
   "srv/SetMagnet.srv"
   "srv/LocateTray.srv"
+  "srv/TaskCommand.srv"
   "msg/PickupStatus.msg"
   DEPENDENCIES geometry_msgs std_msgs
 )
