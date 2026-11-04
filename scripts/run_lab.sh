@@ -21,17 +21,21 @@ ping -c1 -W2 $ROBOT_IP >/dev/null || echo "WARNING: cannot ping the robot at $RO
 rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* 2>/dev/null
 
 tmux kill-session -t c2 2>/dev/null
-tmux new-session -d -s c2 -n robot "bash -c '$SRC; ros2 launch actuation actuation.launch.py robot_ip:=$ROBOT_IP gripper_port:=$PORT rviz:=false; exec bash'"
-echo "Starting UR driver, MoveIt, manipulator and gripper bridge..."
-echo ">>> NOW press Play on the pendant (program with the External Control URCap) <<<"
-for i in $(seq 1 60); do
-  tmux capture-pane -p -S -500 -t c2:robot | grep -q "Manipulator ready" && break; sleep 3
-done
+# RViz + the control panel first, then everything else at once: nothing waits
+# for anything else. The panel's device table (top left) turns green as each
+# part connects: Robot when the UR driver talks to the robot, End Effector when
+# the Arduino answers, the cameras when they publish. Restart one part on its
+# own from its tmux window (Ctrl+C, Up, Enter) without touching the others
+tmux new-session -d -s c2 -n gui "bash -c '$SRC; ros2 launch c2_control_panel control_gui.launch.py; exec bash'"
+tmux new-window -t c2 -n robot    "bash -c '$SRC; ros2 launch actuation actuation.launch.py robot_ip:=$ROBOT_IP gripper_port:=$PORT rviz:=false; exec bash'"
 tmux new-window -t c2 -n camera   "bash -c '$SRC; ros2 launch fastener_detector fastener_detector.launch.py; exec bash'"
 tmux new-window -t c2 -n overhead "bash -c '$SRC; ros2 launch fastener_detector overhead_camera.launch.py source:=$OVERHEAD; exec bash'"
 tmux new-window -t c2 -n visual   "bash -c '$SRC; ros2 launch visualisation visualisation.launch.py; exec bash'"
 tmux new-window -t c2 -n task     "bash -c '$SRC; ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false pick_z:=$PICK_Z; exec bash'"
-tmux new-window -t c2 -n gui      "bash -c '$SRC; ros2 launch c2_control_panel control_gui.launch.py; exec bash'"
+echo "Started everything. RViz opens with the C2 Control panel."
+echo ">>> When the robot window says it is waiting for the robot (about 20 s),"
+echo ">>> press Play on the pendant (program with the External Control URCap) <<<"
+echo "    Robot turns green in the panel's device table once the driver is connected."
 echo
 echo "Started (pick_z = $PICK_Z m). In the C2 Control panel:"
 echo "  1. Test parts tab: magnet, Locate tray + rack, Home, Above tray, bins, Sort ONE"
