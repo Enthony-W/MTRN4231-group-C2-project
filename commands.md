@@ -76,6 +76,58 @@ with `echo $RMW_IMPLEMENTATION`. Start each terminal with
 `cd ~/group-C2-project`. Do not also run `setupRealur5e.sh`:
 `actuation.launch.py` already starts the UR driver and MoveIt.
 
+### Lab session that worked (2026-11-04)
+
+The sequence that got the real arm moving: pick approach test, magnet
+simulated, magnet stopping 5 cm above the parts. One terminal each, in order.
+
+```bash
+# 0. stop everything left over (wait for "all stopped")
+pkill -f "group-C2-project/install/" ; pkill -f "ros2 launch" ; pkill -f "ros2 run"
+pkill -f move_group ; pkill -f ros2_control_node ; pkill -f rviz2 ; pkill -f robot_state_publisher
+sleep 3; pgrep -af "group-C2-project/install|move_group|rviz2" || echo "all stopped"
+
+# 1. camera streams (Windows camera 1 = overhead LifeCam, 2 = wrist RealSense)
+overheadcam        # terminal A -> :8081
+fastenercam        # terminal B -> :8082
+
+# 2. robot, simulated magnet (terminal C)
+ros2 launch actuation actuation.launch.py robot_ip:=192.168.0.100 gripper_sim:=true
+#    wait for "Electromagnet initialised to 0% strength", THEN on the pendant:
+#    robot on + brakes released (Normal), External Control program -> play
+#    terminal C must then show "Robot connected to reverse interface"
+ros2 control list_controllers | grep joint_trajectory     # active
+
+# 3. scene, no rack (publish_rack_pose: false in cell_layout.yaml) (terminal D)
+ros2 launch visualisation visualisation.launch.py
+
+# 4. overhead camera, live tray every 0.5 s (terminal E), then check it
+ros2 launch fastener_detector overhead_camera.launch.py
+ros2 service call /locate_tray custom_interfaces/srv/LocateTray "{}"   # success=True
+
+# 5. wrist camera (terminal F) and its image (terminal H)
+ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes
+ros2 run rqt_image_view rqt_image_view /fastener_detector/annotated_image
+
+# 6. task manager, magnet stops 5 cm above the part (terminal G, hand on the e-stop)
+ros2 launch task_manager task_manager.launch.py use_sim:=false pick_z:=0.05
+#    Ctrl+C before PLACING while the rack / bins are not set up
+```
+
+What went wrong on the way, and the fix:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| task_manager: `the manipulator (manipulate action) is not running` | manipulator died at start-up (`Failed to initialise electromagnet`): a second actuation launch (old tmux session `c2`) had a real-Arduino `/set_magnet` | `tmux kill-session -t c2`, step 0, start ONE actuation |
+| `Tray not found by the overhead camera` with no retry lines | overhead launch not running | start step 4, check with the service call |
+| `No detections from the wrist camera` | wrist launch not running | start step 5 |
+| home: `MoveIt failed to plan to the pose`; move_group log: `Start state appears to be in collision`, `storage_bin_rack` | placeholder rack (cell_layout.yaml, rack not seen by the camera) on top of the real arm | `publish_rack_pose: false`; remove it from a running MoveIt: `ros2 topic pub --once /planning_scene moveit_msgs/msg/PlanningScene "{is_diff: true, world: {collision_objects: [{id: storage_bin_rack, operation: 1}]}}"` |
+| home: `MoveIt failed to execute the pose plan`; driver log: `Can't accept new action goals. Controller is not running` | External Control program not playing / not connected | pendant: play External Control (host 192.168.0.77) AFTER actuation is up; stop + play again after every actuation restart |
+
+Next tests: lower `pick_z` (0.03, 0.02, ...) until the magnet just touches a
+part; then the real magnet (Arduino attached to WSL, `ls /dev/ttyACM*`,
+actuation without `gripper_sim:=true`).
+
 ### Before the first run
 
 1. **Rack position.** Stick rack markers 4 and 5 on the rack
