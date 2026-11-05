@@ -2,11 +2,16 @@
 
 On request, takes a fresh picture with the overhead camera, warps it to a
 top-down view of the table and finds the tray centre and yaw in the robot's
-base frame, so the task manager can move the TCP above the tray.
+base frame, so the task manager can move the TCP above the tray. With
+live_period > 0 it also does this on the latest frame every live_period
+seconds and publishes each result, so the tray in RViz (via task_manager)
+and the tray_markers frame follow the tray if it is moved. Frames where a
+marker is hidden (e.g. by the arm) are skipped and the last result kept.
 
 Subscribes:  image_topic   sensor_msgs/Image  overhead camera frames
 Service:     /locate_tray  custom_interfaces/srv/LocateTray
-Publishes:   ~/tray_pose   geometry_msgs/PoseStamped  each result, for checking
+Publishes:   ~/tray_pose   geometry_msgs/PoseStamped  each result (service and
+                           live); task_manager follows it after LOCATING_TRAY
 
 How it works (locate_tray_in_photo)
   1. Reference markers lie on the table at measured positions in base_frame.
@@ -58,6 +63,8 @@ Parameters
   image_topic        overhead camera images
   frame_timeout      how long to wait for a fresh picture, in s
   debug_image        if set, each top-down result is saved to this path
+  live_period        s between live re-locates of the latest frame (0 = only
+                     on /locate_tray)
   base_frame
 
 Offline test on a photo (prints the result, saves the top-down image):
@@ -75,7 +82,7 @@ import rclpy
 import yaml
 from custom_interfaces.srv import LocateTray
 from geometry_msgs.msg import PoseStamped, TransformStamped
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -307,7 +314,16 @@ class TrayLocaliserNode(Node):
         self.pub_rack = self.create_publisher(
             PoseStamped, self.get_parameter('rack_topic').value, latched)
         self.tf_static = StaticTransformBroadcaster(self)
-        self.get_logger().info('Tray localiser ready on /locate_tray')
+
+        # Live tracking: re-locate the tray in the latest frame (own group, so
+        # a slow run never overlaps the next and never blocks the service)
+        live_period = float(self.declare_parameter('live_period', 0.5).value)
+        if live_period > 0.0:
+            self.live_timer = self.create_timer(
+                live_period, self._on_live, callback_group=MutuallyExclusiveCallbackGroup())
+        self.get_logger().info(
+            'Tray localiser ready on /locate_tray' +
+            (f', tracking the tray every {live_period:.1f} s' if live_period > 0.0 else ''))
 
     def _on_image(self, msg: Image):
         with self._frame_ready:
@@ -351,19 +367,8 @@ class TrayLocaliserNode(Node):
         if debug_image:
             cv2.imwrite(debug_image, topdown)
 
+        pose, rack_note = self._publish_result(tray, msg.header.stamp, params)
         x, y = tray['centre']
-        pose = PoseStamped()
-        pose.header.stamp = msg.header.stamp
-        pose.header.frame_id = self.get_parameter('base_frame').value
-        pose.pose.position.x, pose.pose.position.y = x, y
-        pose.pose.position.z = float(params['table_z'])
-        pose.pose.orientation.z = math.sin(tray['yaw'] / 2.0)
-        pose.pose.orientation.w = math.cos(tray['yaw'] / 2.0)
-        self.pub_pose.publish(pose)
-
-        self._publish_marker_frame(tray, msg.header.stamp, float(params['table_z']))
-        rack_note = self._publish_rack(tray.get('rack'), msg.header.stamp,
-                                       float(params['table_z']))
 
         response.success = True
         response.tray_pose = pose
@@ -372,6 +377,40 @@ class TrayLocaliserNode(Node):
         self.get_logger().info(response.message)
         return response
 
+
+    def _on_live(self):
+        """Live tracking: locate the tray in the latest frame (no waiting) and
+        publish it. Skipped quietly if there is no recent frame or a marker is
+        hidden, e.g. by the arm above the tray."""
+        with self._frame_ready:
+            msg, arrived = self._frame, self._frame_arrived
+        if msg is None or time.monotonic() - arrived > 2.0:
+            return
+        params = {name: self.get_parameter(name).value for name in DEFAULTS}
+        try:
+            tray, _ = locate_tray_in_photo(imgmsg_to_bgr(msg), params, make_detectors(params))
+        except ValueError as e:
+            self.get_logger().debug(f'live: tray not located: {e}')
+            return
+        self._publish_result(tray, msg.header.stamp, params, quiet=True)
+
+    def _publish_result(self, tray, stamp, params, quiet=False):
+        """Publishes a located tray: ~/tray_pose, TF base -> tray_markers and
+        the rack pose. Returns (tray pose, note about the rack)."""
+        x, y = tray['centre']
+        pose = PoseStamped()
+        pose.header.stamp = stamp
+        pose.header.frame_id = self.get_parameter('base_frame').value
+        pose.pose.position.x, pose.pose.position.y = x, y
+        pose.pose.position.z = float(params['table_z'])
+        pose.pose.orientation.z = math.sin(tray['yaw'] / 2.0)
+        pose.pose.orientation.w = math.cos(tray['yaw'] / 2.0)
+        self.pub_pose.publish(pose)
+
+        self._publish_marker_frame(tray, stamp, float(params['table_z']))
+        rack_note = self._publish_rack(tray.get('rack'), stamp,
+                                       float(params['table_z']), quiet)
+        return pose, rack_note
 
     def _publish_marker_frame(self, tray, stamp, z):
         """TF base -> tray_markers (the detector's tray-local frame)."""
@@ -383,7 +422,8 @@ class TrayLocaliserNode(Node):
             self.get_logger().warn(
                 'tray marker 1 is not on the +y side of 0 -> 3: the tray markers are '
                 'not stuck as the detector expects (0 bottom-left, 1 top-left, '
-                '2 top-right, 3 bottom-right, seen from above)')
+                '2 top-right, 3 bottom-right, seen from above)',
+                throttle_duration_sec=10.0)
         t = TransformStamped()
         t.header.stamp = stamp
         t.header.frame_id = self.get_parameter('base_frame').value
@@ -394,11 +434,20 @@ class TrayLocaliserNode(Node):
         t.transform.rotation.w = math.cos(mf['yaw'] / 2.0)
         self.tf_static.sendTransform(t)
 
-    def _publish_rack(self, rack, stamp, z):
+    def _publish_rack(self, rack, stamp, z, quiet=False):
         """Latched bin_rack pose in base, if the rack markers were seen."""
         if rack is None:
-            self.get_logger().warn('rack markers not seen: rack left where it was')
+            if not quiet:
+                self.get_logger().warn('rack markers not seen: rack left where it was')
             return 'rack not seen'
+        # Live updates: ignore camera noise, only a real move is re-published
+        # (each new rack pose rebuilds the rack in MoveIt's planning scene)
+        last = getattr(self, '_last_rack', None)
+        if quiet and last is not None and \
+                math.hypot(rack['x'] - last['x'], rack['y'] - last['y']) < 0.005 and \
+                abs(math.remainder(rack['yaw'] - last['yaw'], 2 * math.pi)) < math.radians(1.0):
+            return 'rack unchanged'
+        self._last_rack = rack
         pose = PoseStamped()
         pose.header.stamp = stamp
         pose.header.frame_id = self.get_parameter('base_frame').value
@@ -409,7 +458,8 @@ class TrayLocaliserNode(Node):
         self.pub_rack.publish(pose)
         note = (f'rack at ({rack["x"]:.3f}, {rack["y"]:.3f}) m, '
                 f'yaw {math.degrees(rack["yaw"]):.1f} deg (markers {rack["seen"]})')
-        self.get_logger().info(note)
+        if not quiet:
+            self.get_logger().info(note)
         return note
 
 

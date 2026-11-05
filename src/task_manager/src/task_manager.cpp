@@ -132,6 +132,13 @@ TaskManager::TaskManager()
   // along the tray, so the mesh is turned by tray_mesh_yaw about z
   tray_mesh_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>("/tray_pose", 10);
   declare_parameter("tray_mesh_yaw", 1.5707963);
+
+  // Live tray from the overhead camera (tray_localiser, every live_period s)
+  declare_parameter("live_tray_min_move", 0.005);     // m
+  declare_parameter("live_tray_min_turn_deg", 1.0);
+  live_tray_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+    declare_parameter("live_tray_topic", std::string("/tray_localiser/tray_pose")), 10,
+    [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) { onLiveTray(msg); });
   status_timer_ = create_wall_timer(1s, [this]() {
         publishStatus();
         if (tray_located_) {publishTrayMesh();}   // late subscribers; unchanged = ignored
@@ -1086,6 +1093,38 @@ TaskManager::State TaskManager::handleTesting()
       return State::READY;
   }
   return State::READY;
+}
+
+void TaskManager::onLiveTray(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+{
+  // Only once LOCATING_TRAY has set the tray frame (and never in simulation,
+  // where there is no overhead camera)
+  if (!tray_located_ || use_sim_ || msg->header.frame_id != tray_tf_.header.frame_id) {
+    return;
+  }
+  const auto & now_t = tray_tf_.transform;
+  const auto yaw_of = [](double z, double w) { return 2.0 * std::atan2(z, w); };
+  const double moved = std::hypot(
+    msg->pose.position.x - now_t.translation.x, msg->pose.position.y - now_t.translation.y);
+  const double turned = std::abs(std::remainder(
+    yaw_of(msg->pose.orientation.z, msg->pose.orientation.w) -
+    yaw_of(now_t.rotation.z, now_t.rotation.w), 2.0 * M_PI));
+  if (moved < get_parameter("live_tray_min_move").as_double() &&
+    turned < get_parameter("live_tray_min_turn_deg").as_double() * M_PI / 180.0)
+  {
+    return;
+  }
+
+  tray_tf_.header.stamp = now();
+  tray_tf_.transform.translation.x = msg->pose.position.x;
+  tray_tf_.transform.translation.y = msg->pose.position.y;
+  tray_tf_.transform.translation.z = msg->pose.position.z;
+  tray_tf_.transform.rotation = msg->pose.orientation;
+  tray_tf_broadcaster_->sendTransform(tray_tf_);
+  publishTrayMesh();
+  RCLCPP_INFO(
+    get_logger(), "Tray moved %.0f mm, %.1f deg: now at (%.3f, %.3f)", moved * 1000.0,
+    turned * 180.0 / M_PI, msg->pose.position.x, msg->pose.position.y);
 }
 
 void TaskManager::publishTrayMesh()

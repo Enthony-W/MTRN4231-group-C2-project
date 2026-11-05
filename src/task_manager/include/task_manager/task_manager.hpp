@@ -353,6 +353,17 @@ private:
   void publishStatus();
   void publishSorted();
   void publishTrayMesh();
+
+  /**
+   * @brief Live tray: the overhead camera re-locates the tray every
+   *        live_period s (tray_localiser ~/tray_pose). After LOCATING_TRAY, a
+   *        move of more than live_tray_min_move m or live_tray_min_turn_deg
+   *        updates the tray frame, so RViz and the collision scene follow the
+   *        tray. Smaller changes are camera noise and ignored. The observe pose
+   *        is not changed; picks follow the tray through tray_markers.
+   */
+  void onLiveTray(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr live_tray_sub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tray_mesh_pub_;
   bool idleForTests() const;
   /// Finish the current fastener, then READY.
