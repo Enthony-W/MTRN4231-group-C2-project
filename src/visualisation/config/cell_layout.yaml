@@ -19,7 +19,7 @@
     rack_y: -0.08
     rack_z: 0.0
     rack_yaw: -1.5707963
-    publish_rack_pose: true
+    publish_rack_pose: false   # no rack in RViz / MoveIt until it is measured (or markers 4-5-14-15 are seen)
     # How parts go into the bins: every bin through its front slot at the
     # same angle (tool along the bin axis, 10 deg down). place_roll (rad)
     # turns the tool about that axis: 1.5708 (90 deg) is the one where the
