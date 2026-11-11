@@ -133,20 +133,21 @@ private:
 
   /**
    * @brief MOVING_TO_TRAY: sends a PURE_MOVE goal to the observation pose and
-   *        records when the arm arrived, so only later images are trusted.
+   *        records when the arm arrived, so only images taken settle_time s
+   *        later are trusted.
    * @return MOVING_TO_TRAY while moving, DETECTING once there, or ERROR if the
    *         goal is rejected or fails.
    */
   State handleMovingToTray();
 
   /**
-   * @brief DETECTING: waits for a wrist camera image taken after the arm
-   *        stopped, counts the fasteners and chooses one to pick.
+   * @brief DETECTING: waits for a wrist camera image taken settle_time s after
+   *        the arm stopped, counts the fasteners and chooses one to pick.
    *
    * The count is kept so VERIFYING can tell whether the pick worked.
    * @return DETECTING while waiting, DONE if the tray is empty, PICKING once a
-   *         target is chosen, or ERROR after detect_timeout seconds or if the
-   *         target cannot be transformed to base_frame.
+   *         target is chosen, or ERROR if none comes within detect_timeout s
+   *         (after the settle) or the target cannot be transformed to base_frame.
    */
   State handleDetecting();
 
@@ -168,7 +169,8 @@ private:
   State handleReturning();
 
   /**
-   * @brief VERIFYING: re-detects and checks the tray count went down.
+   * @brief VERIFYING: re-detects (with an image taken settle_time s after the
+   *        arm stopped) and checks the tray count went down.
    *
    * A successful MOVE_PICK only means the arm moved; the magnet may have
    * dropped the fastener. The pick worked only if the tray count went down.
@@ -281,12 +283,24 @@ private:
    */
   bool chooseTarget(const Detections & detections);
 
+  /// When the arm has settled at the observation pose: arrived_at_ + settle_time.
+  rclcpp::Time settledAt() const;
+
   /**
-   * @brief True once a detection from an image taken after arrived_at_ has
-   *        been received, so a picture taken while the arm was moving (or
-   *        before a pick) is never trusted.
+   * @brief True once a detection from an image taken after settledAt() has
+   *        been received, so a picture taken while the arm was moving or
+   *        still shaking (or before a pick) is never trusted.
+   *
+   * The detector stamps a message when it sends it, a fraction of a second
+   * after taking the picture, so the picture can be slightly older than this.
    */
   bool haveFreshDetections() const;
+
+  /**
+   * @brief True if no fresh detection has come detect_timeout s after
+   *        settledAt(), i.e. the wrist camera (or detector) has stopped.
+   */
+  bool detectTimedOut() const;
 
   /**
    * @brief True if the current state has lasted longer than the number of
@@ -319,7 +333,8 @@ private:
   State ur5e_state_;
   /// When the current state was entered, for timeouts.
   rclcpp::Time state_entered_;
-  /// When the arm last stopped at the observation pose; older images are ignored.
+  /// When the arm last stopped at the observation pose; images from before
+  /// settledAt() (this + settle_time) are ignored.
   rclcpp::Time arrived_at_;
 
   /// Frame the arm is controlled in, and the tray frame from the cameras.

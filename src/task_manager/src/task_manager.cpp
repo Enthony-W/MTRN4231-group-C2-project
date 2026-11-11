@@ -53,6 +53,10 @@ TaskManager::TaskManager()
   declare_parameter("camera_frame", std::string("wrist_camera_optical"));
   declare_parameter("tcp_frame", std::string("magnet_tip"));
   declare_parameter("camera_offset_xy", std::vector<double>{0.0, -0.100});
+  // true: at the observe pose the camera picture is square to the tray, with
+  // the tray's long edge across the picture. false: the camera points straight
+  // away from the robot base, whatever the tray's angle
+  declare_parameter("observe_square_to_tray", true);
 
   // Picking and placing
   declare_parameter("pick_z_offset", 0.0);   // above the tray surface, in m
@@ -73,9 +77,14 @@ TaskManager::TaskManager()
   // it (m, in base) count as the same part
   declare_parameter("skip_radius", 0.02);
 
-  // How long to wait for the cameras before giving up, in s
+  // How long to wait for the cameras before giving up, in s. detect_timeout
+  // starts once settle_time is over
   declare_parameter("locate_timeout", 10.0);
   declare_parameter("detect_timeout", 5.0);
+
+  // s to wait after the arm stops above the tray before a wrist camera
+  // picture counts, so the camera has stopped shaking (DETECTING, VERIFYING)
+  declare_parameter("settle_time", 2.0);
 
   // Overhead camera: takes a picture and returns the tray centre on request.
   // The result is published as the tray frame so RViz and other nodes see it
@@ -430,14 +439,21 @@ TaskManager::State TaskManager::handleLocatingTray()
     }
     // Turn the tool about the vertical so the camera is on the far side of
     // the magnet (pointing away from the robot base): the magnet then sits
-    // nearer the base, keeping the pose well inside the arm's reach
+    // nearer the base, keeping the pose well inside the arm's reach.
+    // The tool starts lined up with the tray. With observe_square_to_tray it
+    // only turns by 0 or 180 deg, whichever is nearer to pointing away, so
+    // the camera picture stays square to the tray
     const auto & q = observe->pose.orientation;
     tf2::Quaternion qt(q.x, q.y, q.z, q.w);
     tf2::Vector3 shift = tf2::quatRotate(qt, off);
     const double cx = observe->pose.position.x, cy = observe->pose.position.y;
     if (std::hypot(shift.x(), shift.y()) > 1e-3 && std::hypot(cx, cy) > 1e-3) {
+      double turn_yaw = std::atan2(cy, cx) - std::atan2(shift.y(), shift.x());
+      if (get_parameter("observe_square_to_tray").as_bool()) {
+        turn_yaw = std::abs(std::remainder(turn_yaw, 2.0 * M_PI)) > M_PI / 2.0 ? M_PI : 0.0;
+      }
       tf2::Quaternion turn;
-      turn.setRPY(0.0, 0.0, std::atan2(cy, cx) - std::atan2(shift.y(), shift.x()));
+      turn.setRPY(0.0, 0.0, turn_yaw);
       qt = turn * qt;
       qt.normalize();
       shift = tf2::quatRotate(qt, off);
@@ -476,9 +492,10 @@ TaskManager::State TaskManager::handleMovingToTray()
 
 TaskManager::State TaskManager::handleDetecting()
 {
-  // Only trust a picture taken after the arm stopped, not one from mid-move
+  // Only trust a picture taken once the arm has stopped and settled, not one
+  // from mid-move
   if (!haveFreshDetections()) {
-    if (timedOut("detect_timeout")) {
+    if (detectTimedOut()) {
       RCLCPP_ERROR(get_logger(), "No detections from the wrist camera");
       return State::ERROR;
     }
@@ -547,7 +564,7 @@ TaskManager::State TaskManager::handleReturning()
 TaskManager::State TaskManager::handleVerifying()
 {
   if (!haveFreshDetections()) {
-    if (timedOut("detect_timeout")) {
+    if (detectTimedOut()) {
       RCLCPP_ERROR(get_logger(), "No detections from the wrist camera");
       return State::ERROR;
     }
@@ -836,9 +853,19 @@ bool TaskManager::chooseTarget(const Detections & detections)
   return true;
 }
 
+rclcpp::Time TaskManager::settledAt() const
+{
+  return arrived_at_ + rclcpp::Duration::from_seconds(get_parameter("settle_time").as_double());
+}
+
 bool TaskManager::haveFreshDetections() const
 {
-  return latest_detections_ && rclcpp::Time(latest_detections_->header.stamp) >= arrived_at_;
+  return latest_detections_ && rclcpp::Time(latest_detections_->header.stamp) >= settledAt();
+}
+
+bool TaskManager::detectTimedOut() const
+{
+  return (now() - settledAt()).seconds() > get_parameter("detect_timeout").as_double();
 }
 
 bool TaskManager::timedOut(const std::string & timeout_param) const

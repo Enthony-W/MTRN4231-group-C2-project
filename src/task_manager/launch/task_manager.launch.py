@@ -51,7 +51,7 @@ def generate_launch_description():
     # observe_height: how high above it the TCP goes so the wrist camera sees
     # all 4 markers
     tray_centre = [0.0, 0.0]
-    observe_height = 0.35
+    observe_height = 0.30
 
     # RViz only: where the simulated overhead camera says the tray centre is,
     # [x, y, z, qx, qy, qz, qw] of the tray frame in base: (-0.48, -0.48),
@@ -98,7 +98,10 @@ def generate_launch_description():
             **({'bin_scan_pose': bin_scan_pose} if bin_scan_pose else {}),
             'scan_wait': 3.0,
             'locate_timeout': 10.0,
-            'detect_timeout': 5.0,
+            'detect_timeout': 5.0,          # s, counted after settle_time
+            # s at the observe pose before a wrist camera picture counts, so
+            # the arm has stopped shaking (before DETECTING and VERIFYING)
+            'settle_time': 2.0,
             # Tony's fastener detector (GUI, camera 1): every piece on the
             # tray in the tray_markers frame (base -> tray_markers comes from
             # the overhead camera's /locate_tray)
@@ -125,7 +128,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'pick_z',
-            default_value='0.015',
+            default_value='0.017',   # measured on the real robot with the magnet
             description='Pick height (m) above the tray frame = table surface: tray floor + part',
         ),
         DeclareLaunchArgument(
