@@ -45,11 +45,10 @@ def launch_setup(context, *args, **kwargs):
     else:
         use_fake_hardware = "false"
 
-        # MoveIt sends trajectories to joint_trajectory_controller (the default
-        # in ur_moveit_config's controllers.yaml), so start that one here too.
-        # With scaled_joint_trajectory_controller the controllers had to be
-        # switched by hand after every launch.
-        initial_joint_controller = "joint_trajectory_controller"
+        # The scaled controller slows down and pauses with the robot (speed
+        # slider, pause), so its commands never run ahead of the arm. MoveIt
+        # sends to it too (ur_moveit/ur_moveit.launch.py)
+        initial_joint_controller = "scaled_joint_trajectory_controller"
         launch_dashboard_client = "true"
 
         print("\nStarting UR5e with REAL hardware at " + robot_ip + "\n")

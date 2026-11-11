@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <stdexcept>
@@ -17,6 +19,7 @@
 #include "custom_interfaces/srv/set_magnet.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
 #include "moveit/planning_scene_interface/planning_scene_interface.h"
+#include "moveit/robot_state/robot_state.h"
 #include "moveit_msgs/msg/collision_object.hpp"
 #include "shape_msgs/msg/solid_primitive.hpp"
 #include "moveit_msgs/msg/robot_trajectory.hpp"
@@ -31,9 +34,19 @@
 constexpr double MAX_PLAN_TIME{2.0};
 constexpr int MAX_PLAN_ATTEMPT{5};
 constexpr int MAX_PLAN_RETRIES{3};
-constexpr double POSN_TOL{0.002};
-constexpr double ORIENT_TOL{0.06};
-constexpr double JOINT_TOL{0.04};
+constexpr double POSN_TOL{0.004};
+constexpr double ORIENT_TOL{0.03};
+// rad each joint may end from its target. MoveIt finishes the plan at a random
+// point within this, so 0.04 (2.3 deg) left the tool up to ~5 cm off target
+constexpr double JOINT_TOL{0.001};
+// rad, used instead when the exact target configuration just touches an
+// obstacle (home: upper arm at the edge of a safety box), so the arm keeps its
+// shape and finishes up to this far from it rather than flipping
+constexpr double JOINT_TOL_NEAR_OBSTACLE{0.04};
+// Joint targets: IK solves compared to find the one nearest the current
+// joints, and the time each solve may take (s)
+constexpr int IK_SOLVES{10};
+constexpr double IK_TIMEOUT{0.05};
 constexpr double VEL_FACTOR{0.1};
 constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
@@ -784,6 +797,83 @@ private:
     }
   }
 
+  // The arm configurations (joint values) that put the tool at @p target (in
+  // base), the one that moves the arm least from @p current first. The first
+  // IK solve starts from the current joints, the others from random ones, so
+  // the arm's other shapes are found too: the nearest can be blocked (e.g.
+  // upper arm in a safety box). Each joint is turned by whole turns to the
+  // value nearest its current one: the same angle 360 deg further round looks
+  // identical but winds the cables. Empty if no solve succeeds
+  std::vector<std::vector<double>> ik_solutions_nearest_first(
+    const geometry_msgs::msg::Pose & target,
+    const moveit::core::RobotState & current)
+  {
+    // A copy of the current state has not worked out where its links are yet
+    // (frames read before this are identity), so do that first
+    moveit::core::RobotState seed(current);
+    seed.updateLinkTransforms();
+
+    const auto * group = seed.getJointModelGroup(move_group_->getName());
+    const auto & joints = group->getActiveJointModels();
+    std::vector<double> start;
+    seed.copyJointGroupPositions(group, start);
+
+    // The solver wants the pose in the robot model's root frame, not base
+    const auto & p = target.position;
+    const auto & o = target.orientation;
+    const Eigen::Isometry3d in_base =
+      Eigen::Translation3d(p.x, p.y, p.z) * Eigen::Quaterniond(o.w, o.x, o.y, o.z).normalized();
+    const Eigen::Isometry3d in_model = seed.getFrameTransform("base") * in_base;
+
+    std::vector<std::pair<double, std::vector<double>>> found;   // (travel, joints)
+    for (int i = 0; i < IK_SOLVES; ++i) {
+      moveit::core::RobotState state(seed);
+      if (i > 0) {
+        state.setToRandomPositions(group);
+      }
+      if (!state.setFromIK(group, in_model, move_group_->getEndEffectorLink(), IK_TIMEOUT)) {
+        continue;
+      }
+      std::vector<double> q;
+      state.copyJointGroupPositions(group, q);
+
+      double travel = 0.0;   // total joint movement, rad
+      for (std::size_t j = 0; j < q.size(); ++j) {
+        const double nearest = start[j] + std::remainder(q[j] - start[j], 2.0 * M_PI);
+        const auto & bounds = joints[j]->getVariableBounds()[0];
+        if (!bounds.position_bounded_ ||
+          (nearest >= bounds.min_position_ && nearest <= bounds.max_position_))
+        {
+          q[j] = nearest;
+        }
+        travel += std::abs(q[j] - start[j]);
+      }
+
+      // Different starts often give the same configuration
+      const bool seen = std::any_of(
+        found.begin(), found.end(), [&q](const auto & f) {
+          for (std::size_t j = 0; j < q.size(); ++j) {
+            if (std::abs(f.second[j] - q[j]) > 1e-3) {
+              return false;
+            }
+          }
+          return true;
+        });
+      if (!seen) {
+        found.emplace_back(travel, q);
+      }
+    }
+
+    std::sort(
+      found.begin(), found.end(),
+      [](const auto & a, const auto & b) {return a.first < b.first;});
+    std::vector<std::vector<double>> solutions;
+    for (auto & f : found) {
+      solutions.push_back(std::move(f.second));
+    }
+    return solutions;
+  }
+
   // Generates optimised non-Cartesian motion
   bool move_to_pose(
     const geometry_msgs::msg::PoseStamped & target,
@@ -793,41 +883,55 @@ private:
     move_group_->setStartStateToCurrentState();
     move_group_->clearPoseTargets();
 
-    // Solves IK seeded from the current joint state, so the arm keeps its
-    // current configuration instead of flipping its elbow or winding its wrist
-    // (a pose target lets MoveIt pick any IK solution, causing sweeping moves)
     const auto current_state = move_group_->getCurrentState(WAIT_TIME);
     if (!current_state) {
       error = "Current robot state unavailable";
       return false;
     }
-    move_group_->setJointValueTarget(*current_state);
 
-    // Retries, as a randomised planner can return a path that fails MoveIt's
-    // final collision check while another attempt succeeds
-    MoveGroup::Plan plan;
-    const auto plan_with_retries = [this, &plan]() {
-        for (int attempt = 0; attempt < MAX_PLAN_RETRIES; ++attempt) {
-          if (static_cast<bool>(move_group_->plan(plan))) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-    // First choice: the IK solution nearest the current configuration
-    bool planned = move_group_->setJointValueTarget(target) && plan_with_retries();
-
-    if (!planned) {
-      // The nearest IK solution is not collision checked, so it can be invalid
-      // (e.g. upper arm inside the floor safety box). Falls back to a pose
-      // target, which lets MoveIt choose any collision-free configuration
-      RCLCPP_WARN(
-        get_logger(),
-        "Nearest IK configuration unusable; planning to any valid configuration");
-      move_group_->setPoseTarget(target);
-      planned = plan_with_retries();
+    // Moves to the nearest arm configuration MoveIt can plan to, so the arm
+    // keeps its shape whenever it can instead of flipping its elbow or winding
+    // its wrist. (A pose target lets MoveIt pick any configuration: that swept
+    // the whole arm round and wound the wrist a full turn.) If none can be
+    // planned, the task manager retries the move via home
+    const auto solutions = ik_solutions_nearest_first(target.pose, *current_state);
+    if (solutions.empty()) {
+      error = "No IK solution for the pose";
+      return false;
     }
+
+    // In order: the nearest configuration exactly; the nearest again, allowed
+    // to finish up to JOINT_TOL_NEAR_OBSTACLE from it (it can just touch an
+    // obstacle); then the other configurations, nearest first
+    std::vector<std::pair<std::size_t, double>> options{   // (solution, joint tolerance)
+      {0, JOINT_TOL}, {0, JOINT_TOL_NEAR_OBSTACLE}};
+    for (std::size_t i = 1; i < solutions.size(); ++i) {
+      options.emplace_back(i, JOINT_TOL);
+    }
+
+    MoveGroup::Plan plan;
+    bool planned = false;
+    for (std::size_t k = 0; k < options.size() && !planned; ++k) {
+      const auto [solution, tolerance] = options[k];
+      move_group_->setGoalJointTolerance(tolerance);
+      move_group_->setJointValueTarget(solutions[solution]);
+      // Retries, as a randomised planner can return a path that fails
+      // MoveIt's final collision check while another attempt succeeds. A
+      // blocked configuration (not collision checked until here) fails every time
+      for (int attempt = 0; attempt < MAX_PLAN_RETRIES && !planned; ++attempt) {
+        planned = static_cast<bool>(move_group_->plan(plan));
+      }
+      if (planned && k == 1) {
+        RCLCPP_WARN(
+          get_logger(), "Nearest arm configuration touches an obstacle; finishing up to %.3f rad "
+          "per joint from it", JOINT_TOL_NEAR_OBSTACLE);
+      } else if (planned && k > 1) {
+        RCLCPP_WARN(
+          get_logger(), "Nearest arm configuration blocked; using the next nearest (%zu of %zu)",
+          solution + 1, solutions.size());
+      }
+    }
+    move_group_->setGoalJointTolerance(JOINT_TOL);
 
     if (!planned) {
       error = "MoveIt failed to plan to the pose";
