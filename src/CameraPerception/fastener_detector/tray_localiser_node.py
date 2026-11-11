@@ -24,6 +24,15 @@ How it works (locate_tray_in_photo)
      there are true to scale, so the mean of their centres is the tray centre.
   4. That pixel is converted back to metres in base_frame.
 
+Saved calibration (so accessories can cover reference markers)
+  The overhead camera is fixed, so the homography from step 1 stays true for
+  as long as the camera does not move. Whenever all the reference markers are
+  in view it is made from that frame and kept in calibration_file. With some
+  hidden the saved one is used, but only if the markers still in view are
+  within calibration_max_shift_px of where they were when it was made. If
+  they are not, the camera has moved: the tray is not located until all the
+  reference markers are shown again, which makes a new calibration.
+
 Tray pose
   Centre of the tray on the table (z = table_z). Orientation is the tray's
   yaw: x along the tray (given by tray_x_axis_pairs), z up.
@@ -65,6 +74,12 @@ Parameters
   debug_image        if set, each top-down result is saved to this path
   live_period        s between live re-locates of the latest frame (0 = only
                      on /locate_tray)
+  calibration_file   where the table calibration is kept ('' = never use a
+                     saved one: all reference markers must always be visible)
+  calibration_max_shift_px  a visible reference marker further than this from
+                     its calibrated position (pixels) means the camera moved
+  calibration_min_visible   reference markers that must stay visible to make
+                     that check (0 = trust the saved calibration unchecked)
   base_frame
 
 Offline test on a photo (prints the result, saves the top-down image):
@@ -115,7 +130,15 @@ DEFAULTS = {
                        -0.120, 0.117,    # id 14 front, hex_screw end
                        0.120, 0.117],    # id 15 front, washer end
     'rack_dictionary': 'DICT_4X4_50',
+    # Saved table calibration: lets accessories cover some reference markers
+    'calibration_file': '~/.ros/overhead_calibration.yaml',
+    'calibration_max_shift_px': 3.0,
+    'calibration_min_visible': 1,
 }
+
+
+class StaleCalibrationError(ValueError):
+    """The saved table calibration no longer matches the overhead camera."""
 
 
 def pixel_to_table_homography(markers, reference_ids, reference_xy):
@@ -136,6 +159,122 @@ def pixel_to_table_homography(markers, reference_ids, reference_xy):
     if to_table is None:
         raise ValueError('reference markers are degenerate (e.g. in a line)')
     return to_table
+
+
+def reference_centres(markers, reference_ids):
+    """{id: (u, v)}, the pixel centres of the reference markers in this photo."""
+    return {m.id: (float(m.center[0]), float(m.center[1]))
+            for m in markers if m.id in reference_ids}
+
+
+def calibrate_from_photo(markers, params, image_size):
+    """Table calibration from a photo showing the reference markers, or raises.
+
+    Holds the pixel -> table homography, plus where each marker was in the
+    picture and the image size (width, height), which later photos are
+    checked against.
+    """
+    return {'to_table': pixel_to_table_homography(markers, params['reference_ids'],
+                                                  params['reference_xy']),
+            'centres': reference_centres(markers, params['reference_ids']),
+            'image_size': (int(image_size[0]), int(image_size[1]))}
+
+
+def marker_shifts(calibration, centres):
+    """{id: distance in pixels} between each marker now and at calibration."""
+    return {i: math.dist(uv, calibration['centres'][i])
+            for i, uv in centres.items() if i in calibration['centres']}
+
+
+def check_saved_calibration(saved, centres, params, image_size):
+    """Raises unless the saved calibration still holds for this photo.
+
+    StaleCalibrationError: the camera image has changed, which will not fix
+    itself. Plain ValueError: too few markers in view to tell, e.g. the arm
+    is passing over the only uncovered one.
+    """
+    width, height = int(image_size[0]), int(image_size[1])
+    if tuple(saved['image_size']) != (width, height):
+        raise StaleCalibrationError(
+            f'the saved table calibration was made on {saved["image_size"][0]}x'
+            f'{saved["image_size"][1]} images but this one is {width}x{height}: '
+            'show all the reference markers once to recalibrate')
+
+    shifts = marker_shifts(saved, centres)
+    min_visible = int(params['calibration_min_visible'])
+    if len(shifts) < min_visible:
+        raise ValueError(f'only {len(shifts)} reference marker(s) in view {sorted(shifts)}, '
+                         f'need {min_visible} to confirm the overhead camera has not moved')
+
+    limit = float(params['calibration_max_shift_px'])
+    if shifts and max(shifts.values()) > limit:
+        worst = max(shifts, key=shifts.get)
+        raise StaleCalibrationError(
+            f'the overhead camera has moved: marker {worst} is {shifts[worst]:.1f} px from '
+            f'where it was calibrated (limit {limit:.1f} px). '
+            'Show all the reference markers once to recalibrate')
+
+
+def choose_calibration(markers, params, image_size, saved):
+    """The table calibration to use for this photo: (calibration, source).
+
+    All reference markers in view: a fresh one from this photo ('live').
+    Some hidden by accessories: the saved one ('saved'), if the camera has
+    not moved since it was made. Raises ValueError if neither can be used.
+    """
+    centres = reference_centres(markers, params['reference_ids'])
+    if len(centres) >= 4:
+        return calibrate_from_photo(markers, params, image_size), 'live'
+    if saved is None:
+        raise ValueError(f'need 4 reference markers, saw {sorted(centres)} of '
+                         f'{list(params["reference_ids"])}, and no saved calibration '
+                         'exists yet (show all of them once to make one)')
+    check_saved_calibration(saved, centres, params, image_size)
+    return saved, 'saved'
+
+
+def calibration_is_new(saved, fresh, max_shift_px):
+    """True if a fresh calibration should replace the saved one: there is none
+    yet, the image size changed, or a marker really moved (not camera noise,
+    so the file is not rewritten on every frame)."""
+    if saved is None or tuple(saved['image_size']) != tuple(fresh['image_size']):
+        return True
+    shifts = marker_shifts(saved, fresh['centres'])
+    return len(shifts) < len(fresh['centres']) or max(shifts.values()) > max_shift_px
+
+
+def save_calibration(path, calibration):
+    """Writes the calibration as yaml. Goes through a temporary file, so a
+    crash can never leave a half-written calibration behind."""
+    path = os.path.expanduser(path)
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    data = {'to_table': np.asarray(calibration['to_table']).tolist(),
+            'centres': {int(i): [float(u), float(v)]
+                        for i, (u, v) in calibration['centres'].items()},
+            'image_size': [int(v) for v in calibration['image_size']],
+            'saved_at': time.strftime('%Y-%m-%d %H:%M:%S')}
+    temporary = path + '.tmp'
+    with open(temporary, 'w') as f:
+        yaml.safe_dump(data, f, sort_keys=False)
+    os.replace(temporary, path)
+
+
+def load_calibration(path):
+    """The calibration saved in path, or None if there is no such file.
+    Raises ValueError if the file is not a valid calibration."""
+    path = os.path.expanduser(path)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f)
+        return {'to_table': np.array(data['to_table'], dtype=float).reshape(3, 3),
+                'centres': {int(i): (float(uv[0]), float(uv[1]))
+                            for i, uv in data['centres'].items()},
+                'image_size': (int(data['image_size'][0]), int(data['image_size'][1]))}
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError,
+            IndexError, AttributeError) as e:
+        raise ValueError(f'{path} is not a valid calibration: {e}')
 
 
 def tray_from_corners(corners, x_axis_pairs):
@@ -195,11 +334,14 @@ def locate_rack_in_topdown(topdown, px_to_table, params, rack_detector):
     return {'x': x, 'y': y, 'yaw': yaw, 'seen': sorted(seen)}
 
 
-def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10):
+def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10,
+                         calibration=None):
     """Warps a photo to a top-down view of the table and finds the tray in it.
 
     detectors is (reference_detector, tray_detector) from make_detectors(), as
     the reference and tray markers can be from different ArUco dictionaries.
+    calibration comes from choose_calibration(); None makes one from this
+    photo, which then has to show all the reference markers.
     Returns (tray, topdown) where tray has 'centre' (x, y), 'yaw' and 'corners'
     in base_frame, and topdown is the annotated top-down image. Raises
     ValueError if the reference or tray markers are not all found.
@@ -207,8 +349,10 @@ def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10)
     reference_detector, tray_detector = detectors[0], detectors[1]
 
     # 1. Homography from the reference markers in the photo
-    to_table = pixel_to_table_homography(
-        reference_detector.detect(photo), params['reference_ids'], params['reference_xy'])
+    if calibration is None:
+        calibration = calibrate_from_photo(reference_detector.detect(photo), params,
+                                           (photo.shape[1], photo.shape[0]))
+    to_table = calibration['to_table']
 
     # 2. Warp to a top-down image. table_to_px places the table area covered by
     #    the reference markers (plus margin) on the canvas: x right, y up
@@ -297,6 +441,10 @@ class TrayLocaliserNode(Node):
         self.declare_parameter('tray_marker_frame', 'tray_markers')
         self.declare_parameter('rack_topic', '/bin_rack_pose')
 
+        # The service and the live timer run on different threads
+        self._calibration_lock = threading.Lock()
+        self._calibration = self._load_saved_calibration()
+
         # The service waits for a new frame while the image callback keeps
         # receiving them, so both run in a reentrant group on several threads
         group = ReentrantCallbackGroup()
@@ -324,6 +472,55 @@ class TrayLocaliserNode(Node):
         self.get_logger().info(
             'Tray localiser ready on /locate_tray' +
             (f', tracking the tray every {live_period:.1f} s' if live_period > 0.0 else ''))
+
+    def _load_saved_calibration(self):
+        """The table calibration from calibration_file, if there is a usable one."""
+        path = self.get_parameter('calibration_file').value
+        if not path:
+            return None
+        try:
+            calibration = load_calibration(path)
+        except ValueError as e:
+            self.get_logger().warn(f'ignoring saved table calibration: {e}')
+            return None
+        self.get_logger().info(
+            f'Saved table calibration loaded from {path}' if calibration else
+            f'No saved table calibration yet ({path}): show all reference markers once')
+        return calibration
+
+    def _remember_calibration(self, fresh, params):
+        """Keeps a fresh calibration, in memory and in calibration_file, if it
+        differs from the saved one."""
+        path = params['calibration_file']
+        if not path:
+            return
+        with self._calibration_lock:
+            if not calibration_is_new(self._calibration, fresh,
+                                      float(params['calibration_max_shift_px'])):
+                return
+            self._calibration = fresh
+            try:
+                save_calibration(path, fresh)
+            except OSError as e:
+                self.get_logger().warn(f'could not save the table calibration to {path}: {e}')
+                return
+        self.get_logger().info(f'Table calibration saved to {path}')
+
+    def _locate(self, msg, params):
+        """Locates the tray in a frame with the right table calibration. Done
+        in two steps so a calibration is saved even with no tray in view (the
+        table is set up clear). Raises ValueError if the tray is not located."""
+        photo = imgmsg_to_bgr(msg)
+        detectors = make_detectors(params)
+        with self._calibration_lock:
+            saved = self._calibration
+        calibration, source = choose_calibration(detectors[0].detect(photo), params,
+                                                 (photo.shape[1], photo.shape[0]), saved)
+        if source == 'live':
+            self._remember_calibration(calibration, params)
+        tray, topdown = locate_tray_in_photo(photo, params, detectors, calibration=calibration)
+        tray['calibration_source'] = source
+        return tray, topdown
 
     def _on_image(self, msg: Image):
         with self._frame_ready:
@@ -355,8 +552,7 @@ class TrayLocaliserNode(Node):
             return response
 
         try:
-            tray, topdown = locate_tray_in_photo(imgmsg_to_bgr(msg), params,
-                                                 make_detectors(params))
+            tray, topdown = self._locate(msg, params)
         except ValueError as e:
             response.success = False
             response.message = f'tray not located: {e}'
@@ -373,7 +569,8 @@ class TrayLocaliserNode(Node):
         response.success = True
         response.tray_pose = pose
         response.message = (f'tray centre ({x:.3f}, {y:.3f}) m, '
-                            f'yaw {math.degrees(tray["yaw"]):.1f} deg; {rack_note}')
+                            f'yaw {math.degrees(tray["yaw"]):.1f} deg; '
+                            f'table calibration: {tray["calibration_source"]}; {rack_note}')
         self.get_logger().info(response.message)
         return response
 
@@ -388,7 +585,10 @@ class TrayLocaliserNode(Node):
             return
         params = {name: self.get_parameter(name).value for name in DEFAULTS}
         try:
-            tray, _ = locate_tray_in_photo(imgmsg_to_bgr(msg), params, make_detectors(params))
+            tray, _ = self._locate(msg, params)
+        except StaleCalibrationError as e:
+            self.get_logger().warn(f'live: {e}', throttle_duration_sec=10.0)
+            return
         except ValueError as e:
             self.get_logger().debug(f'live: tray not located: {e}')
             return

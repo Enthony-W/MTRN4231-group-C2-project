@@ -20,8 +20,10 @@ Topics:
 import json
 import os
 import re
+import socket
 import time
 from collections import deque
+from urllib.parse import urlsplit
 
 import cv2
 import rclpy
@@ -33,6 +35,38 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
 from .image_utils import cv2_to_imgmsg
+
+
+def parse_stream_cameras(text: str):
+    """Turn 'name=url; name=url' into [(name, url)], keeping the order.
+
+    Only the first '=' splits an entry, so a url may contain its own.
+    Raises ValueError naming the entry if one has no name or no url.
+    """
+    streams = []
+    for entry in text.split(';'):
+        if not entry.strip():
+            continue
+        name, _, url = (part.strip() for part in entry.partition('='))
+        if not name or not url:
+            raise ValueError(f'"{entry.strip()}": want name=url')
+        streams.append((name, url))
+    return streams
+
+
+def stream_is_up(url: str, timeout: float = 0.3) -> bool:
+    """True if something is listening at the url's host and port.
+
+    Only opens a connection and closes it again, so it is quick and does not
+    take a video client slot on the server.
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        with socket.create_connection((parts.hostname, port), timeout=timeout):
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def open_capture(source: str):

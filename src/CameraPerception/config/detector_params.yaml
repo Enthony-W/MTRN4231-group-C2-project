@@ -55,6 +55,14 @@ tray_localiser:
                       0.120,  0.117]   # id 15 front, washer end
     rack_dictionary: DICT_4X4_50
     rack_topic: /bin_rack_pose         # bin_rack pose in base (latched)
+    # Saved table calibration, so accessories can cover markers 7-10. Whenever
+    # all 4 are in view it is refreshed and saved here. With some hidden the
+    # saved one is used, if the visible ones have not moved in the picture
+    # (= the camera has not moved). "" = all 4 must always be visible
+    calibration_file: "~/.ros/overhead_calibration.yaml"
+    calibration_max_shift_px: 3.0    # further than this = camera moved: refuse
+    calibration_min_visible: 1       # markers that must stay visible to check
+                                     # that (0 = trust the file, no check)
 
 fastener_localiser:
   ros__parameters:
@@ -84,6 +92,10 @@ fastener_detector:
     max_width: 1280          # wider frames are scaled to 720p before detection
                              # (also the "Max width" box in the GUI)
     shrink_videos: true      # make a small cached copy of big video files first
+    # Windows camera streams shown in the GUI's Webcam list while they run
+    # (commands fastenercam, overheadcam; press Refresh after starting them).
+    # Listed first = picked for camera 1 (parts), second = camera 2 (markers)
+    stream_cameras: "Fastener RealSense=http://localhost:8082/video; Overhead LifeCam=http://localhost:8081/video"
 
     smooth_checks: 5         # counts = most common result over this many checks
 

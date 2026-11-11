@@ -77,7 +77,7 @@ from .coordinates import pick_quaternion
 from .locator import PartLocator, TrayLocator, ref_markers_from
 from .coord_files import PIECE_FILE, TRAY_FILE, CoordRecorder, RecorderParams
 from .coord_windows import TargetWindow
-from .video_source_node import open_capture
+from .video_source_node import open_capture, parse_stream_cameras, stream_is_up
 
 try:
     from .detector_node import HAVE_VISION_MSGS, DetectorNode, YoloBackend
@@ -105,9 +105,11 @@ def _read(path):
         return None
 
 
-def list_cameras():
-    """Return [(display name, source string)]."""
-    cams = []
+def list_cameras(streams=()):
+    """Return [(display name, source string)]: those of streams [(name, url)]
+    that are running, then local cameras. Streams come first because in WSL
+    they are the only cameras (no /dev/video*)."""
+    cams = [(name, f'camera:{url}') for name, url in streams if stream_is_up(url)]
     if sys.platform.startswith('linux'):
         devs = glob.glob('/dev/video*')
         devs.sort(key=lambda p: int(re.sub(r'\D', '', p) or 0))
@@ -157,6 +159,9 @@ class FastenerRosNode(Node):
         # ask the webcam for this frame rate (0 = its default). Fewer frames
         # is less for VirtualBox passthrough to push through
         self.declare_parameter('camera_fps', 15.0)
+        # 'name=url; name=url': network cameras offered in the Webcam list
+        # while they are running (Windows streams: fastenercam, overheadcam)
+        self.declare_parameter('stream_cameras', '')
         self.declare_parameter('max_width', 1280)
         self.declare_parameter('shrink_videos', True)
         self.declare_parameter('smooth_checks', 5)
@@ -1423,7 +1428,16 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------------- source controls ----------------
     def refresh_cameras(self):
         keep = [self.cam_combo.currentData(), self.cam2_combo.currentData()]
-        cams = list_cameras()
+        if keep[0] == keep[1]:
+            # both boxes on one camera means only one was found last time,
+            # so nothing was really chosen: let the default order apply
+            keep = [None, None]
+        try:
+            streams = parse_stream_cameras(str(self.ros.param('stream_cameras')))
+        except ValueError as e:
+            self.ros.get_logger().warn(f'stream_cameras: {e}')
+            streams = []
+        cams = list_cameras(streams)
         for k, combo in enumerate((self.cam_combo, self.cam2_combo)):
             combo.blockSignals(True)
             combo.clear()
