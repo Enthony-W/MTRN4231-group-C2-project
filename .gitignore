@@ -26,3 +26,10 @@ tests/results/
 tests/results_errors/
 tests/arduino_emu/fake_arduino
 docker/.env
+
+# camera recordings and test captures in the repo root (large; kept locally)
+*.avi
+/*.png
+
+# draw.io temporary file, present while a diagram is open
+*.dtmp

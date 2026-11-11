@@ -67,6 +67,59 @@ ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=ca
 ros2 run rqt_image_view rqt_image_view /fastener_detector/annotated_image
 ```
 
+## Detector GUI on the live cameras
+
+One command starts both camera streams (unless they are already running),
+waits until they answer, then opens the GUI:
+
+```bash
+bash ~/group-C2-project/scripts/start_detector.sh
+```
+
+In the GUI choose **Webcam**: Fastener RealSense is camera 1 and Overhead
+LifeCam is camera 2 (tick **2nd webcam** to use it). Then press **Start**.
+
+Ctrl+C or closing the GUI stops the streams the script started, so keep it
+open while the overhead camera launch or the control panel need the cameras.
+Streams already running from `overheadcam` / `fastenercam` are left alone.
+Extra arguments go to the launch, e.g. `mode:=nodes`. Stream output:
+`~/.ros/log/camstream_8081.log` and `camstream_8082.log`.
+
+Run this or `mode:=nodes`, not both: they share a node name and both publish
+`/fastener_detector/pieces`.
+
+The part counts can be wrong. The GUI looks for parts inside the white rectangle
+it finds, and on the wooden bench it took almost the whole frame as that
+rectangle: it reported 17 parts on the bare bench and 2-7 around an empty
+notebook tray, all on wood grain. It only publishes parts while tray markers 0-3
+are seen.
+
+## Zack's control panel with the live cameras
+
+Keep the detector terminal above running, with **Start** pressed in the detector
+GUI: it supplies the panel's Robot Cam view and the parts. No `robot_ip` means a
+fake robot and simulated magnet.
+
+```bash
+# Terminal 4
+ros2 launch actuation actuation.launch.py rviz:=false
+
+# Terminal 5
+ros2 launch visualisation visualisation.launch.py
+
+# Terminal 6
+ros2 launch fastener_detector overhead_camera.launch.py
+
+# Terminal 7
+ros2 launch c2_control_panel control_gui.launch.py
+
+# Terminal 8, last: it needs the overhead camera already running
+ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false
+```
+
+Until the rack is set up, **Start** ends in ERROR at PLACING because there are
+no `bin_N_place` frames. **Reset** clears it.
+
 ## Running on the physical hardware
 
 Every terminal must use CycloneDDS (in `~/.bashrc`: `export
@@ -87,7 +140,7 @@ pkill -f "group-C2-project/install/" ; pkill -f "ros2 launch" ; pkill -f "ros2 r
 pkill -f move_group ; pkill -f ros2_control_node ; pkill -f rviz2 ; pkill -f robot_state_publisher
 sleep 3; pgrep -af "group-C2-project/install|move_group|rviz2" || echo "all stopped"
 
-# 1. camera streams (Windows camera 1 = overhead LifeCam, 2 = wrist RealSense)
+# 1. camera streams (picked by name, so Windows' camera numbers don't matter)
 overheadcam        # terminal A -> :8081
 fastenercam        # terminal B -> :8082
 
@@ -96,7 +149,7 @@ ros2 launch actuation actuation.launch.py robot_ip:=192.168.0.100 gripper_sim:=t
 #    wait for "Electromagnet initialised to 0% strength", THEN on the pendant:
 #    robot on + brakes released (Normal), External Control program -> play
 #    terminal C must then show "Robot connected to reverse interface"
-ros2 control list_controllers | grep joint_trajectory     # active
+ros2 control list_controllers | grep trajectory   # scaled_joint_trajectory_controller active
 
 # 3. scene, no rack (publish_rack_pose: false in cell_layout.yaml) (terminal D)
 ros2 launch visualisation visualisation.launch.py
@@ -128,6 +181,76 @@ Next tests: lower `pick_z` (0.03, 0.02, ...) until the magnet just touches a
 part; then the real magnet (Arduino attached to WSL, `ls /dev/ttyACM*`,
 actuation without `gripper_sim:=true`).
 
+### Robot with Zack's control panel, magnet simulated (2026-11-11)
+
+The same cell run from the control panel, with the magnet simulated
+(`gripper_sim:=true`). One terminal each, in order. Restart actuation after
+any change to the actuation package (manipulator, launch files).
+
+```bash
+# 0. stop everything left over (wait for "all stopped")
+pkill -f "group-C2-project/install/" ; pkill -f "ros2 launch" ; pkill -f "ros2 run"
+pkill -f move_group ; pkill -f ros2_control_node ; pkill -f rviz2 ; pkill -f robot_state_publisher
+sleep 3; pgrep -af "group-C2-project/install|move_group|rviz2" || echo "all stopped"
+
+# 1. camera streams + Tony's detector GUI (Webcam, Fastener RealSense = camera 1, Start)
+#    keep it open: it supplies the parts and the panel's Robot Cam view
+bash ~/group-C2-project/scripts/start_detector.sh
+
+# 2. robot, simulated magnet
+ros2 launch actuation actuation.launch.py robot_ip:=192.168.0.100 gripper_sim:=true rviz:=false
+#    wait for "Electromagnet initialised to 0% strength", THEN on the pendant:
+#    External Control program -> play; this terminal must show
+#    "Robot connected to reverse interface"
+ros2 control list_controllers | grep trajectory   # scaled_joint_trajectory_controller active
+
+# 3. scene
+ros2 launch visualisation visualisation.launch.py
+
+# 4. overhead camera, then check it
+ros2 launch fastener_detector overhead_camera.launch.py
+ros2 service call /locate_tray custom_interfaces/srv/LocateTray "{}"   # success=True
+
+# 5. Zack's control panel
+ros2 launch c2_control_panel control_gui.launch.py
+
+# 6. task manager, last (it needs the overhead camera running)
+ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false pick_z:=0.05
+
+# optional: record the run (Ctrl+C to stop); replay on another domain:
+#   ROS_DOMAIN_ID=77 ros2 bag play <bag> --clock
+mkdir -p ~/bags && cd ~/bags && ros2 bag record -o run_$(date +%H%M) /task_manager/state /rosout /joint_states /tf /tf_static /fastener_detector/pieces /speed_scaling_state_broadcaster/speed_scaling /io_and_status_controller/robot_program_running
+```
+
+In the panel: **Locate**, then **Observe**, then **Sort one** or **Start**,
+hand on the e-stop. Each cycle ends in ERROR at PLACING until the rack is set
+up; **Reset** clears it.
+
+Do not also run `gripper.launch.py`: its real `/gripper_bridge` answers
+`/set_magnet` too, so the real magnet would switch on during the run.
+
+| Message | Meaning | What to do |
+|---|---|---|
+| pendant: `External Control speed limit` | ROS commanded a joint jump the robot refused | pendant: **Stop Program** (not Continue), then play; panel: **Reset** |
+| manipulator: `Nearest arm configuration touches an obstacle; finishing up to 0.040 rad per joint from it` | normal on home moves (upper arm at the edge of a safety box) | nothing |
+| manipulator: `Nearest arm configuration blocked; using the next nearest` | the arm is changing configuration for this move | watch that move, hand on the e-stop |
+
+### Saved table calibration (accessories can cover markers 7-10)
+
+The overhead camera is fixed, so markers 7-10 only all need to be seen once.
+Start step 4 with all four in view: `tray_localiser` logs `Table calibration
+saved to ~/.ros/overhead_calibration.yaml`. After that accessories can cover
+them, as long as **one stays visible**: that is how the node knows the camera
+has not moved. The `/locate_tray` reply says `table calibration: live` (all
+four seen) or `saved` (using the file).
+
+| Message | Meaning | Fix |
+|---|---|---|
+| `the overhead camera has moved: marker N is X px from ...` | camera bumped since the calibration | uncover all four once: it recalibrates by itself |
+| `only 0 reference marker(s) in view` | none left to check the camera with | uncover one |
+| `no saved calibration exists yet` | never calibrated, or the file was removed | show all four once |
+| `the saved table calibration was made on WxH images` | `max_width` changed | show all four once, or go back to the same `max_width` |
+
 ### Before the first run
 
 1. **Rack position.** Stick rack markers 4 and 5 on the rack
@@ -138,8 +261,8 @@ actuation without `gripper_sim:=true`).
 2. **Wrist camera view.** At the observe pose the RealSense must see all four
    tray markers 0-3 (check in `rqt_image_view`). If one is cut off, raise
    `observe_height` or set `marker_size_m: 0.07` (`fastener_localiser`).
-3. **`pick_z`.** 0.015 m is a test value. Set it so the magnet just touches a
-   part: tray surface + part height.
+3. **`pick_z`.** 0.017 m (the default, measured on the real robot with the
+   magnet): the magnet just touches a part. Tray surface + part height.
 4. **Tray distance.** Keep the tray centre about 0.5 m from the base.
 
 ### Commands
@@ -156,8 +279,9 @@ fastenercam      # RealSense (wrist) -> http://localhost:8082/video
 ros2 launch actuation actuation.launch.py robot_ip:=192.168.0.100
 #    no Arduino / dry run without the magnet? add gripper_sim:=true
 #    then press play on the External Control program on the teach pendant
-#    check: joint_trajectory_controller active (no manual switching needed)
-ros2 control list_controllers | grep joint_trajectory
+#    check: scaled_joint_trajectory_controller active (no manual switching
+#    needed; it slows down and pauses with the robot, MoveIt sends to it)
+ros2 control list_controllers | grep trajectory
 
 # 2. scene: tray + rack meshes, bin frames PLACING drops into (required)
 ros2 launch visualisation visualisation.launch.py
