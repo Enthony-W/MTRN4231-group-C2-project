@@ -30,6 +30,7 @@
 // Defines path planning parameters
 constexpr double MAX_PLAN_TIME{2.0};
 constexpr int MAX_PLAN_ATTEMPT{5};
+constexpr int MAX_PLAN_RETRIES{3};
 constexpr double POSN_TOL{0.002};
 constexpr double ORIENT_TOL{0.06};
 constexpr double JOINT_TOL{0.04};
@@ -42,7 +43,10 @@ constexpr double XY_EXTENT{1.0};
 constexpr double XY_PLANE_OFFSET{0.3};
 constexpr double Z_MIN{-0.75};
 constexpr double Z_MAX{1.25};
-constexpr double SAFETY_MARGIN{0.003};
+constexpr double SAFETY_MARGIN{0.003};  // floor boxes: their top, above the table
+constexpr double PLANE_MARGIN{0.10};    // keeps the whole arm 10 cm from the x/y
+                                        // safety planes, clear of the robot's own
+                                        // safety limits near them
 constexpr double BASE_OPENING{0.10};
 
 // Defines /set_magnet interaction parameters
@@ -96,8 +100,16 @@ public:
   {
     RCLCPP_INFO(get_logger(), "Initialising electromagnet...");
 
-    // Sets the electromagnet to zero on startup
-    if (!set_magnet_strength(0.0F)) {
+    // Sets the electromagnet to zero on startup. The gripper bridge may still
+    // be opening the Arduino (it resets on connect, ~3 s), so try a few times
+    bool magnet_ok = false;
+    for (int attempt = 1; attempt <= 8 && !magnet_ok && rclcpp::ok(); ++attempt) {
+      magnet_ok = set_magnet_strength(0.0F);
+      if (!magnet_ok) {
+        RCLCPP_WARN(get_logger(), "Electromagnet not answering yet (attempt %d/8)", attempt);
+      }
+    }
+    if (!magnet_ok) {
       throw std::runtime_error("Failed to initialise electromagnet to 0% strength");
     }
 
@@ -105,11 +117,11 @@ public:
     
     RCLCPP_INFO(get_logger(), "Connecting to MoveIt...");
 
-    // Defines path planner settings, using OMPL and RRT*
+    // Defines path planner settings, using OMPL and RRTConnect
     move_group_ = std::make_shared<MoveGroup>(shared_from_this(), "ur_manipulator");
 
     move_group_->setPlanningPipelineId("move_group");
-    move_group_->setPlannerId("RRTstarkConfigDefault");
+    move_group_->setPlannerId("RRTConnectkConfigDefault");
 
     move_group_->setPlanningTime(MAX_PLAN_TIME);
     move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
@@ -272,13 +284,14 @@ private:
       return rclcpp_action::GoalResponse::REJECT;
     }
 
-    bool expected = false;
-    if (!busy_.compare_exchange_strong(expected, true)) {
+    // Only checked here; busy_ is set in handle_accepted. If the goal
+    // response is lost (DDS: "Failed to send goal response"), rclcpp_action
+    // never calls handle_accepted, and a busy_ set here would stay set and
+    // reject every later goal until the node is restarted
+    if (busy_.load()) {
       RCLCPP_WARN(get_logger(), "Another manipulation goal is active");
       return rclcpp_action::GoalResponse::REJECT;
     }
-
-    cancel_requested_.store(false);
 
     RCLCPP_INFO(
       get_logger(), "Accepted operation %u in frame '%s'",
@@ -303,6 +316,17 @@ private:
 
   void handle_accepted(const std::shared_ptr<GoalHandle> goal_handle)
   {
+    bool expected = false;
+    if (!busy_.compare_exchange_strong(expected, true)) {
+      // a second goal accepted at the same moment as another one
+      auto result = std::make_shared<Manipulate::Result>();
+      result->success = false;
+      result->message = "Another manipulation goal is active";
+      goal_handle->abort(result);
+      return;
+    }
+    cancel_requested_.store(false);
+
     // Joins a previously completed worker before reusing the threads
     if (worker_.joinable()) {
       worker_.join();
@@ -662,7 +686,7 @@ private:
     // Defines exclusion region in x
     objects.push_back(make_safety_box(
       "safety_x_positive",
-      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      XY_PLANE_OFFSET - PLANE_MARGIN, XY_EXTENT,
       -XY_EXTENT, XY_EXTENT,
       Z_MIN, Z_MAX));
 
@@ -670,7 +694,7 @@ private:
     objects.push_back(make_safety_box(
       "safety_y_positive",
       -XY_EXTENT, XY_EXTENT,
-      XY_PLANE_OFFSET - SAFETY_MARGIN, XY_EXTENT,
+      XY_PLANE_OFFSET - PLANE_MARGIN, XY_EXTENT,
       Z_MIN, Z_MAX));
 
     // Defines exclusion region in z, with an opening for the base
@@ -709,11 +733,33 @@ private:
       "Applied software safety collision objects in base frame");
   }
 
+  // True if two poses are the same (frame and values), so a pose topic
+  // repeated at 1 Hz does not re-send the same mesh to MoveIt every time
+  static bool same_pose(
+    const geometry_msgs::msg::PoseStamped & a,
+    const geometry_msgs::msg::PoseStamped & b)
+  {
+    const auto & p = a.pose;
+    const auto & q = b.pose;
+    constexpr double eps = 1e-6;
+    return a.header.frame_id == b.header.frame_id &&
+           std::abs(p.position.x - q.position.x) < eps &&
+           std::abs(p.position.y - q.position.y) < eps &&
+           std::abs(p.position.z - q.position.z) < eps &&
+           std::abs(p.orientation.x - q.orientation.x) < eps &&
+           std::abs(p.orientation.y - q.orientation.y) < eps &&
+           std::abs(p.orientation.z - q.orientation.z) < eps &&
+           std::abs(p.orientation.w - q.orientation.w) < eps;
+  }
+
   void tray_pose_callback(
     const geometry_msgs::msg::PoseStamped::SharedPtr message)
   {
     std::lock_guard<std::mutex> lock(collision_scene_mutex_);
 
+    if (has_tray_pose_ && same_pose(tray_pose_, *message)) {
+      return;
+    }
     tray_pose_ = *message;
     has_tray_pose_ = true;
 
@@ -727,6 +773,9 @@ private:
   {
     std::lock_guard<std::mutex> lock(collision_scene_mutex_);
 
+    if (has_storage_bin_pose_ && same_pose(storage_bin_pose_, *message)) {
+      return;
+    }
     storage_bin_pose_ = *message;
     has_storage_bin_pose_ = true;
 
@@ -744,13 +793,41 @@ private:
     move_group_->setStartStateToCurrentState();
     move_group_->clearPoseTargets();
 
-    if (!move_group_->setPoseTarget(target)) {
-      error = "MoveIt rejected the pose target";
+    // Solves IK seeded from the current joint state, so the arm keeps its
+    // current configuration instead of flipping its elbow or winding its wrist
+    // (a pose target lets MoveIt pick any IK solution, causing sweeping moves)
+    const auto current_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!current_state) {
+      error = "Current robot state unavailable";
       return false;
     }
+    move_group_->setJointValueTarget(*current_state);
 
+    // Retries, as a randomised planner can return a path that fails MoveIt's
+    // final collision check while another attempt succeeds
     MoveGroup::Plan plan;
-    const bool planned = static_cast<bool>(move_group_->plan(plan));
+    const auto plan_with_retries = [this, &plan]() {
+        for (int attempt = 0; attempt < MAX_PLAN_RETRIES; ++attempt) {
+          if (static_cast<bool>(move_group_->plan(plan))) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+    // First choice: the IK solution nearest the current configuration
+    bool planned = move_group_->setJointValueTarget(target) && plan_with_retries();
+
+    if (!planned) {
+      // The nearest IK solution is not collision checked, so it can be invalid
+      // (e.g. upper arm inside the floor safety box). Falls back to a pose
+      // target, which lets MoveIt choose any collision-free configuration
+      RCLCPP_WARN(
+        get_logger(),
+        "Nearest IK configuration unusable; planning to any valid configuration");
+      move_group_->setPoseTarget(target);
+      planned = plan_with_retries();
+    }
 
     if (!planned) {
       error = "MoveIt failed to plan to the pose";

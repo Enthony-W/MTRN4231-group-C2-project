@@ -37,6 +37,7 @@ ament_target_dependencies(manipulator
 
 ament_target_dependencies(gripper_bridge
   rclcpp
+  std_msgs
   custom_interfaces
 )
 

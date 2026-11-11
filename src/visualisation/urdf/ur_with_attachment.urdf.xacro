@@ -126,8 +126,10 @@
      trajectory_port="$(arg trajectory_port)"
      ur_type="$(arg ur_type)"
      verify_robot_model="$(arg verify_robot_model)"
-     use_currents_as_efforts="$(arg use_currents_as_efforts)"
      >
+     <!-- use_currents_as_efforts is not passed: ur_description older than 2.14
+          rejects it, and 2.14+ already defaults it to true -->
+
      <origin xyz="0 0 0" rpy="0 0 0" />          <!-- position robot in the world -->
    </xacro:ur_robot>
 
@@ -171,6 +173,30 @@
     <parent link="tool0"/>
     <child link="tool_attachment"/>
     <origin xyz="0 0 0" rpy="3.141592653589793 0 1.57079632679"/>
+  </joint>
+
+  <!-- Wrist RGB camera (reads the bin ArUco tags). Optical frame - z = viewing
+       direction (same as the magnet), x = image right, y = image down.
+       PLACEHOLDER position - beside the end effector on the flange plate
+       (universal_attachment.stl puts the camera mount about 100 mm off-axis,
+       along tool0 -y since the attachment is turned 90 deg about z),
+       looking straight down the magnet direction (no tilt), 30 mm below the
+       flange (70 mm above the magnet face). Measure on the real tool and
+       update. -->
+  <link name="wrist_camera_optical"/>
+  <joint name="wrist_camera_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="wrist_camera_optical"/>
+    <origin xyz="0 -0.100 0.030" rpy="0 0 3.1415927"/>
+  </joint>
+
+  <!-- Magnet face (TCP), for RViz/TF only - the manipulator applies the same
+       offset itself (EE_OFFSET_Z = 0.1 in manipulator.cpp). Keep them equal. -->
+  <link name="magnet_tip"/>
+  <joint name="magnet_tip_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="magnet_tip"/>
+    <origin xyz="0 0 0.100" rpy="0 0 0"/>
   </joint>
 
 </robot>

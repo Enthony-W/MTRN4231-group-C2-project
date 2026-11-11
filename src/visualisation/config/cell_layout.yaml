@@ -1,0 +1,39 @@
+# Work-cell layout for scene_visualiser. All in the UR 'base' frame, metres /
+# radians. MEASURE THESE ON THE REAL CELL.
+#
+# Storage bin rack: rack_* is the bin_rack frame (centre of the base-plate
+# underside, +y towards the bin openings). rack_yaw = -pi/2 turns the openings
+# to face the robot (rack +y -> base +x). scene_visualiser publishes it as
+# /storage_bin_rack_pose (the storage_bin_assembly.obj frame), which RViz and
+# the manipulator's collision scene use, and broadcasts the bin_0 ... bin_8 TF
+# frames task_manager places into.
+# The overhead camera finds the rack from its ArUco markers (tray_localiser,
+# on every /locate_tray, -> /bin_rack_pose) and that replaces the pose below,
+# which is only the start-up / no-camera placement.
+# The manipulator keeps the arm 0.1 m inside the safety planes (x, y < 0.19).
+# Dropping into bin_0 (the +y end) failed in sim past about y = 0.05, so put
+# the rack with its centre at y = -0.08 or more negative (bin_0 at y ~0.03).
+/**:
+  ros__parameters:
+    rack_x: -0.55
+    rack_y: -0.08
+    rack_z: 0.0
+    rack_yaw: -1.5707963
+    publish_rack_pose: false   # no rack in RViz / MoveIt until it is measured (or markers 4-5-14-15 are seen)
+    # How parts go into the bins: every bin through its front slot at the
+    # same angle (tool along the bin axis, 10 deg down). place_roll (rad)
+    # turns the tool about that axis: 1.5708 (90 deg) is the one where the
+    # attachment clears every slot (0 / 180 hit the slot edges, -90 hits the
+    # lower rows - checked against the rack and tool meshes);
+    # top_row_from_above: true = top row dropped in from above instead
+    place_roll: 1.5707963
+    # place_pullback: stop this far (m) short of the slot target, which is
+    # 12 mm inside the slot. 0 = full depth, only ~2 mm clearance at roll
+    # 90 deg; 0.012-0.016 = at the slot mouth, 5-8 mm clearance (the 10 deg
+    # slope slides the part in). Try 0.012 if inserts clip on the real rack
+    place_pullback: 0.0
+    top_row_from_above: false
+    # Fastener type in each bin: index = row * 3 + col, row 0 = top,
+    # col 0 = most negative rack x. "" = empty. The bins' ArUco tags
+    # (bin_tags.launch.py) override these when they are read.
+    bin_labels: ["hex_screw", "hex_bolt", "washer", "", "", "", "", "", ""]

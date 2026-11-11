@@ -45,7 +45,11 @@ def launch_setup(context, *args, **kwargs):
     else:
         use_fake_hardware = "false"
 
-        initial_joint_controller = "scaled_joint_trajectory_controller"
+        # MoveIt sends trajectories to joint_trajectory_controller (the default
+        # in ur_moveit_config's controllers.yaml), so start that one here too.
+        # With scaled_joint_trajectory_controller the controllers had to be
+        # switched by hand after every launch.
+        initial_joint_controller = "joint_trajectory_controller"
         launch_dashboard_client = "true"
 
         print("\nStarting UR5e with REAL hardware at " + robot_ip + "\n")
@@ -117,7 +121,7 @@ def launch_setup(context, *args, **kwargs):
             "safety_k_position": LaunchConfiguration("safety_k_position"),
             "prefix": prefix,
             "launch_servo": "false",
-            "launch_rviz": "true",
+            "launch_rviz": LaunchConfiguration("rviz"),
         }.items(),
     )
 
@@ -263,11 +267,24 @@ def launch_setup(context, *args, **kwargs):
     # 7. GRIPPER BRIDGE NODE
     # ---------------------------------------------------------
 
+    # Simulated gripper (no Arduino) by default when the robot is fake;
+    # override with gripper_sim:=false to drive the real magnet on the bench.
+    gripper_sim = LaunchConfiguration("gripper_sim").perform(context)
+    if gripper_sim == "auto":
+        gripper_sim = use_fake_hardware
+
     gripper_bridge = Node(
         package="actuation",
         executable="gripper_bridge",
         name="gripper_bridge",
         output="screen",
+        parameters=[{
+            "port": LaunchConfiguration("gripper_port"),
+            "baud": 115200,
+            "simulate": gripper_sim == "true",
+            "service_name": "/set_magnet",      # what the manipulator calls
+            "state_topic": "/gripper/state",
+        }],
     )
 
     # ---------------------------------------------------------
@@ -298,6 +315,12 @@ def launch_setup(context, *args, **kwargs):
 def generate_launch_description():
 
     return LaunchDescription([
+
+        DeclareLaunchArgument(
+            "rviz",
+            default_value="true",
+            description="Start MoveIt's RViz (false when using the C2 control GUI)",
+        ),
 
         DeclareLaunchArgument(
             "robot_ip",
@@ -344,6 +367,19 @@ def generate_launch_description():
             "safety_k_position",
             default_value="20",
             description="Safety k-position factor",
+        ),
+
+        DeclareLaunchArgument(
+            "gripper_port",
+            default_value="/dev/ttyACM0",
+            description="Serial port of the gripper Arduino",
+        ),
+
+        DeclareLaunchArgument(
+            "gripper_sim",
+            default_value="auto",
+            choices=["auto", "true", "false"],
+            description="Simulate the gripper (auto = simulate when robot hardware is fake)",
         ),
 
         OpaqueFunction(function=launch_setup),

@@ -11,11 +11,13 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(vision_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(custom_interfaces REQUIRED)
+find_package(bin_rack_description REQUIRED)
 
 add_executable(scene_visualiser
   src/scene_visualiser.cpp
@@ -23,11 +25,13 @@ add_executable(scene_visualiser
 
 ament_target_dependencies(scene_visualiser
   rclcpp
-  visualization_msgs
-  geometry_msgs
   std_msgs
+  visualization_msgs
+  vision_msgs
+  geometry_msgs
   tf2
   tf2_ros
+  bin_rack_description
 )
 
 install(TARGETS
