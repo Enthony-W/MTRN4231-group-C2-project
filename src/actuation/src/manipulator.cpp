@@ -1,14 +1,22 @@
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <condition_variable>
 #include <cmath>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 #include <mutex>
+#include <utility>
+
+#include <Eigen/Geometry>
 
 #include "std_msgs/msg/float32.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -17,6 +25,7 @@
 #include "custom_interfaces/srv/set_magnet.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
 #include "moveit/planning_scene_interface/planning_scene_interface.h"
+#include "moveit/robot_state/robot_state.h"
 #include "moveit_msgs/msg/collision_object.hpp"
 #include "shape_msgs/msg/solid_primitive.hpp"
 #include "moveit_msgs/msg/robot_trajectory.hpp"
@@ -27,16 +36,58 @@
 #include "shape_msgs/msg/mesh.hpp"
 #include "boost/variant/get.hpp"
 
+/*
+ * Global transfer planning assumptions:
+ * - /observe_pose and /storage_bin_rack_pose are PoseStamped in frame "base".
+ * - The storage-local offset is XYZ in mm followed by quaternion XYZW.
+ * - The three cached waypoints are converted from the custom end-effector tip
+ *   reference to tool0 using the same EE_OFFSET_Z as action targets.
+ * - Pilz PTP is used for local MoveJ-like segments when that pipeline is loaded;
+ *   waypoint access falls back to OMPL if PTP cannot produce a valid motion.
+ */
+
 // Defines path planning parameters
 constexpr double MAX_PLAN_TIME{2.0};
 constexpr int MAX_PLAN_ATTEMPT{5};
 constexpr int MAX_PLAN_RETRIES{3};
-constexpr double POSN_TOL{0.002};
-constexpr double ORIENT_TOL{0.06};
-constexpr double JOINT_TOL{0.04};
+constexpr double POSN_TOL{0.004};
+constexpr double ORIENT_TOL{0.03};
+// rad each joint may end from its target. MoveIt finishes the plan at a random
+// point within this, so 0.04 (2.3 deg) left the tool up to ~5 cm off target
+constexpr double JOINT_TOL{0.001};
+// rad, used instead when the exact target configuration just touches an
+// obstacle (home: upper arm at the edge of a safety box), so the arm keeps its
+// shape and finishes up to this far from it rather than flipping
+constexpr double JOINT_TOL_NEAR_OBSTACLE{0.04};
+// Joint targets: IK solves compared to find the one nearest the current
+// joints, and the time each solve may take (s)
+constexpr int IK_SOLVES{10};
+constexpr double IK_TIMEOUT{0.05};
 constexpr double VEL_FACTOR{0.1};
 constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
+
+// Global transfers are deliberately planned more thoroughly than local moves.
+// RRTstar is used for the cached paths; several candidate trajectories are
+// generated and ranked with the application-specific cost below.
+constexpr double GLOBAL_PLAN_TIME{8.0};
+constexpr int GLOBAL_PLAN_CANDIDATES{2};
+constexpr double GLOBAL_WAYPOINT_RADIUS{0.20};
+constexpr double POSE_REPLAN_POSITION_THRESHOLD{0.01};       // metres
+constexpr double POSE_REPLAN_ORIENTATION_THRESHOLD{0.034906585}; // 2 degrees
+constexpr double REPLAN_DEBOUNCE_SECONDS{0.30};
+constexpr double PREPLAN_WAIT_WHEN_BUSY_SECONDS{0.10};
+
+// Soft posture preferences, expressed in the base frame. These are starting
+// values and should be tuned against the actual UR5e cell geometry.
+constexpr double SOFT_ARM_HEIGHT_Z{0.75};
+constexpr double ARM_HEIGHT_PENALTY_WEIGHT{35.0};
+constexpr double ELBOW_SOFT_MIN_Z{0.16};
+constexpr double ELBOW_HARD_MIN_Z{0.08};
+constexpr double ELBOW_PENALTY_WEIGHT{250.0};
+constexpr double WRIST_JOINT_WEIGHT{4.0};
+constexpr double WRIST_DELTA_SQUARED_WEIGHT{2.0};
+constexpr double PREPLANNED_START_TOLERANCE{0.05};
 
 // Defines approximate workspace properties for safety plane exclusion zones
 constexpr double XY_EXTENT{1.0};
@@ -94,6 +145,10 @@ public:
     storage_bin_pose_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         "/storage_bin_rack_pose", rclcpp::QoS(10),
         std::bind(&Manipulator::storage_bin_pose_callback, this, std::placeholders::_1));
+
+    observe_pose_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/observe_pose", rclcpp::QoS(10),
+        std::bind(&Manipulator::observe_pose_callback, this, std::placeholders::_1));
   }
 
   void initialise_move_group()
@@ -181,6 +236,13 @@ public:
 
     ready_.store(true);
 
+    // The pre-planner starts immediately. If the pose publishers have not
+    // supplied all required poses yet, it waits until they arrive. Action
+    // requests remain available; until the cache is ready they use the existing
+    // collision-aware online MoveIt planning path.
+    start_replanning_worker();
+    request_replanning();
+
     RCLCPP_INFO(
       get_logger(), "MoveIt interface initialised. Planning group: ur_manipulator");
   }
@@ -188,9 +250,15 @@ public:
   ~Manipulator() override
   {
     ready_.store(false);
+    shutdown_requested_.store(true);
+    replan_cv_.notify_all();
 
     if (move_group_) {
       move_group_->stop();
+    }
+
+    if (replanning_worker_.joinable()) {
+      replanning_worker_.join();
     }
 
     if (worker_.joinable()) {
@@ -215,6 +283,7 @@ private:
 
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr tray_pose_subscriber_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr storage_bin_pose_subscriber_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr observe_pose_subscriber_;
 
   // Cached collision meshes, loaded once during MoveIt initialisation
   shape_msgs::msg::Mesh tray_mesh_;
@@ -223,12 +292,60 @@ private:
   // Latest received poses
   geometry_msgs::msg::PoseStamped tray_pose_;
   geometry_msgs::msg::PoseStamped storage_bin_pose_;
+  geometry_msgs::msg::PoseStamped observe_pose_;
+
+  // The last poses actually applied to the collision scene / planner trigger.
+  // Incoming high-rate pose noise is ignored until it moves beyond the threshold.
+  geometry_msgs::msg::PoseStamped last_applied_tray_pose_;
+  geometry_msgs::msg::PoseStamped last_applied_storage_pose_;
+  geometry_msgs::msg::PoseStamped last_planned_observe_pose_;
 
   bool has_tray_pose_{false};
   bool has_storage_bin_pose_{false};
+  bool has_observe_pose_{false};
+  bool has_applied_tray_pose_{false};
+  bool has_applied_storage_pose_{false};
+  bool has_planned_observe_pose_{false};
   bool collision_meshes_loaded_{false};
 
   std::mutex collision_scene_mutex_;
+
+  struct StoredGlobalPath
+  {
+    bool valid{false};
+    moveit_msgs::msg::RobotTrajectory trajectory;
+    std::vector<double> start_joints;
+    std::vector<double> end_joints;
+    double cost{std::numeric_limits<double>::infinity()};
+    std::uint64_t scene_generation{0};
+  };
+
+  struct AtomicFlagResetGuard
+  {
+    explicit AtomicFlagResetGuard(std::atomic<bool> & flag_ref) : flag(flag_ref) {}
+    ~AtomicFlagResetGuard() {flag.store(false);}
+    std::atomic<bool> & flag;
+  };
+
+  // Waypoint order: observe, tray locality, storage locality. All cached poses
+  // are tool0 poses in the MoveIt planning frame.
+  std::array<geometry_msgs::msg::PoseStamped, 3> global_waypoints_;
+  std::array<std::vector<double>, 3> global_waypoint_joints_;
+  std::array<std::array<StoredGlobalPath, 3>, 3> global_paths_;
+
+  std::mutex move_group_mutex_;
+  mutable std::mutex global_paths_mutex_;
+  std::mutex replan_mutex_;
+  std::condition_variable replan_cv_;
+  std::thread replanning_worker_;
+
+  std::atomic<std::uint64_t> scene_generation_{0};
+  std::atomic<bool> global_paths_valid_{false};
+  std::atomic<bool> replan_requested_{false};
+  std::atomic<bool> shutdown_requested_{false};
+  std::atomic<bool> executing_motion_{false};
+  std::atomic<bool> executing_global_path_{false};
+  std::atomic<bool> scene_invalidated_{false};
 
   rclcpp_action::GoalResponse handle_goal(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const Manipulate::Goal> goal)
@@ -326,6 +443,8 @@ private:
       return;
     }
     cancel_requested_.store(false);
+    // A newly accepted action starts against the latest scene generation.
+    scene_invalidated_.store(false);
 
     // Joins a previously completed worker before reusing the threads
     if (worker_.joinable()) {
@@ -343,13 +462,15 @@ private:
     struct BusyResetGuard
     {
       std::atomic<bool> & busy;
+      std::condition_variable & condition;
 
       ~BusyResetGuard()
       {
         busy.store(false);
+        condition.notify_all();
       }
     };
-    BusyResetGuard busy_reset{busy_};
+    BusyResetGuard busy_reset{busy_, replan_cv_};
 
     auto result = std::make_shared<Manipulate::Result>();
     auto feedback = std::make_shared<Manipulate::Feedback>();
@@ -443,7 +564,7 @@ private:
 
         publish_stage("PLANNING", 0.2F);
 
-        if (!move_to_pose(target_tool0, error)) {
+        if (!move_with_global_route(target_tool0, target_tool0, error)) {
           stop_action(error);
           return;
         }
@@ -491,7 +612,7 @@ private:
 
       publish_stage("APPROACH_PLANNING", 0.2F);
 
-      if (!move_to_pose(approach_tool0, error)) {
+      if (!move_with_global_route(target_tool0, approach_tool0, error)) {
         stop_action("Approach failed: " + error);
         return;
       }
@@ -733,55 +854,949 @@ private:
       "Applied software safety collision objects in base frame");
   }
 
-  // True if two poses are the same (frame and values), so a pose topic
-  // repeated at 1 Hz does not re-send the same mesh to MoveIt every time
-  static bool same_pose(
+  // Determines whether a pose update is large enough to justify rebuilding
+  // collision geometry and cached global trajectories. Quaternion sign is
+  // ignored because q and -q represent the same rotation.
+  static bool pose_changed_significantly(
     const geometry_msgs::msg::PoseStamped & a,
     const geometry_msgs::msg::PoseStamped & b)
   {
-    const auto & p = a.pose;
-    const auto & q = b.pose;
-    constexpr double eps = 1e-6;
-    return a.header.frame_id == b.header.frame_id &&
-           std::abs(p.position.x - q.position.x) < eps &&
-           std::abs(p.position.y - q.position.y) < eps &&
-           std::abs(p.position.z - q.position.z) < eps &&
-           std::abs(p.orientation.x - q.orientation.x) < eps &&
-           std::abs(p.orientation.y - q.orientation.y) < eps &&
-           std::abs(p.orientation.z - q.orientation.z) < eps &&
-           std::abs(p.orientation.w - q.orientation.w) < eps;
+    if (a.header.frame_id != b.header.frame_id) {
+      return true;
+    }
+
+    const auto & p = a.pose.position;
+    const auto & q = b.pose.position;
+    const double dx = p.x - q.x;
+    const double dy = p.y - q.y;
+    const double dz = p.z - q.z;
+    if (std::sqrt(dx * dx + dy * dy + dz * dz) > POSE_REPLAN_POSITION_THRESHOLD) {
+      return true;
+    }
+
+    const auto & qa = a.pose.orientation;
+    const auto & qb = b.pose.orientation;
+    const double na = std::sqrt(qa.x * qa.x + qa.y * qa.y + qa.z * qa.z + qa.w * qa.w);
+    const double nb = std::sqrt(qb.x * qb.x + qb.y * qb.y + qb.z * qb.z + qb.w * qb.w);
+    if (na < 1e-9 || nb < 1e-9) {
+      return true;
+    }
+
+    const double dot = std::abs(
+      (qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w) / (na * nb));
+    const double angle = 2.0 * std::acos(std::clamp(dot, 0.0, 1.0));
+    return angle > POSE_REPLAN_ORIENTATION_THRESHOLD;
+  }
+
+  void request_replanning()
+  {
+    replan_requested_.store(true);
+    replan_cv_.notify_one();
+  }
+
+  void invalidate_global_paths(const char * source)
+  {
+    scene_generation_.fetch_add(1);
+    global_paths_valid_.store(false);
+    scene_invalidated_.store(true);
+
+    RCLCPP_INFO(
+      get_logger(),
+      "Received a significant %s pose update; cached global paths invalidated",
+      source);
+
+    // Stop an in-flight trajectory when its collision scene has just changed.
+    // MoveGroupInterface::stop() is specifically intended to stop active motion.
+    if (executing_motion_.load() && move_group_) {
+      move_group_->stop();
+    }
+
+    request_replanning();
+  }
+
+  bool begin_motion_if_scene_unchanged(
+    std::uint64_t expected_generation,
+    std::string & error)
+  {
+    // Pose callbacks take the same mutex while changing collision geometry and
+    // incrementing scene_generation_. Setting executing_motion_ under this lock
+    // closes the check-to-execute race: a later update will stop the motion.
+    std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+    if (scene_generation_.load() != expected_generation) {
+      error = "Collision scene changed after planning; refusing to execute the stale trajectory";
+      return false;
+    }
+    executing_motion_.store(true);
+    return true;
   }
 
   void tray_pose_callback(
     const geometry_msgs::msg::PoseStamped::SharedPtr message)
   {
-    std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+      tray_pose_ = *message;
+      if (!has_applied_tray_pose_ ||
+          pose_changed_significantly(last_applied_tray_pose_, *message))
+      {
+        changed = true;
+        last_applied_tray_pose_ = *message;
+        has_applied_tray_pose_ = true;
 
-    if (has_tray_pose_ && same_pose(tray_pose_, *message)) {
-      return;
-    }
-    tray_pose_ = *message;
-    has_tray_pose_ = true;
-
-    if (collision_meshes_loaded_) {
-      update_mesh_collision_object("unsorted_tray", tray_mesh_, tray_pose_);
+        if (collision_meshes_loaded_) {
+          update_mesh_collision_object("unsorted_tray", tray_mesh_, tray_pose_);
+        }
+      }
+      has_tray_pose_ = true;
+      if (changed) {
+        invalidate_global_paths("tray");
+      }
     }
   }
 
   void storage_bin_pose_callback(
     const geometry_msgs::msg::PoseStamped::SharedPtr message)
   {
-    std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+      storage_bin_pose_ = *message;
+      if (!has_applied_storage_pose_ ||
+          pose_changed_significantly(last_applied_storage_pose_, *message))
+      {
+        changed = true;
+        last_applied_storage_pose_ = *message;
+        has_applied_storage_pose_ = true;
 
-    if (has_storage_bin_pose_ && same_pose(storage_bin_pose_, *message)) {
+        if (collision_meshes_loaded_) {
+          update_mesh_collision_object("storage_bin_rack", storage_bin_mesh_, storage_bin_pose_);
+        }
+      }
+      has_storage_bin_pose_ = true;
+      if (changed) {
+        invalidate_global_paths("storage-bin-rack");
+      }
+    }
+  }
+
+  void observe_pose_callback(
+    const geometry_msgs::msg::PoseStamped::SharedPtr message)
+  {
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+      observe_pose_ = *message;
+      if (!has_planned_observe_pose_ ||
+          pose_changed_significantly(last_planned_observe_pose_, *message))
+      {
+        changed = true;
+        last_planned_observe_pose_ = *message;
+        has_planned_observe_pose_ = true;
+      }
+      has_observe_pose_ = true;
+      if (changed) {
+        invalidate_global_paths("observe");
+      }
+    }
+  }
+
+  void start_replanning_worker()
+  {
+    if (replanning_worker_.joinable()) {
       return;
     }
-    storage_bin_pose_ = *message;
-    has_storage_bin_pose_ = true;
 
-    if (collision_meshes_loaded_) {
-      update_mesh_collision_object("storage_bin_rack", storage_bin_mesh_, storage_bin_pose_);
+    replanning_worker_ = std::thread([this]() {
+      while (rclcpp::ok() && !shutdown_requested_.load()) {
+        {
+          std::unique_lock<std::mutex> lock(replan_mutex_);
+          replan_cv_.wait(lock, [this]() {
+            return shutdown_requested_.load() || replan_requested_.load();
+          });
+          if (shutdown_requested_.load()) {
+            break;
+          }
+          replan_requested_.store(false);
+        }
+
+        // Coalesce a short burst of pose messages into one expensive planning pass.
+        std::this_thread::sleep_for(
+          std::chrono::duration<double>(REPLAN_DEBOUNCE_SECONDS));
+
+        while (busy_.load() && !shutdown_requested_.load()) {
+          std::unique_lock<std::mutex> lock(replan_mutex_);
+          replan_cv_.wait_for(
+            lock, std::chrono::duration<double>(PREPLAN_WAIT_WHEN_BUSY_SECONDS));
+        }
+        if (shutdown_requested_.load()) {
+          break;
+        }
+
+        try {
+          std::string error;
+          if (!generate_preplanned_paths(error)) {
+            if (!error.empty()) {
+              RCLCPP_WARN(get_logger(), "Global path pre-planning not ready: %s", error.c_str());
+            }
+          }
+        } catch (const std::exception & e) {
+          global_paths_valid_.store(false);
+          {
+            std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+            move_group_->setStartStateToCurrentState();
+            move_group_->setPlanningPipelineId("move_group");
+            move_group_->setPlannerId("RRTConnectkConfigDefault");
+            move_group_->setPlanningTime(MAX_PLAN_TIME);
+            move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+            move_group_->setGoalJointTolerance(JOINT_TOL);
+          }
+          RCLCPP_ERROR(get_logger(), "Global path pre-planning exception: %s", e.what());
+        }
+      }
+    });
+  }
+
+  bool build_global_waypoints(
+    std::array<geometry_msgs::msg::PoseStamped, 3> & waypoints,
+    std::string & error)
+  {
+    geometry_msgs::msg::PoseStamped observe;
+    geometry_msgs::msg::PoseStamped rack;
+    {
+      std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+      if (!has_observe_pose_ || !has_storage_bin_pose_ || !has_tray_pose_) {
+        error = "Waiting for /observe_pose, /tray_pose and /storage_bin_rack_pose";
+        return false;
+      }
+      observe = observe_pose_;
+      rack = storage_bin_pose_;
     }
+
+    if (observe.header.frame_id != "base" || rack.header.frame_id != "base") {
+      error = "/observe_pose and /storage_bin_rack_pose must use frame_id 'base'";
+      return false;
+    }
+
+    const auto valid_quaternion = [](const geometry_msgs::msg::Quaternion & q) {
+      const double n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+      return std::isfinite(n) && n > 1e-9;
+    };
+    if (!valid_quaternion(observe.pose.orientation) ||
+        !valid_quaternion(rack.pose.orientation))
+    {
+      error = "A waypoint source pose has an invalid quaternion";
+      return false;
+    }
+
+    Eigen::Quaterniond q_observe(
+      observe.pose.orientation.w,
+      observe.pose.orientation.x,
+      observe.pose.orientation.y,
+      observe.pose.orientation.z);
+    q_observe.normalize();
+    observe.pose.orientation.x = q_observe.x();
+    observe.pose.orientation.y = q_observe.y();
+    observe.pose.orientation.z = q_observe.z();
+    observe.pose.orientation.w = q_observe.w();
+
+    // Waypoint 0: /observe_pose.
+    waypoints[0] = observe;
+
+    // Waypoint 1: same pose, but with its base-frame z coordinate divided by 3.
+    waypoints[1] = observe;
+    waypoints[1].pose.position.z /= 3.0;
+
+    // Waypoint 2: rack_T_local * local pose. The supplied translation is
+    // interpreted as millimetres and the supplied quaternion as XYZW.
+    Eigen::Quaterniond q_base_rack(
+      rack.pose.orientation.w,
+      rack.pose.orientation.x,
+      rack.pose.orientation.y,
+      rack.pose.orientation.z);
+    q_base_rack.normalize();
+
+    Eigen::Quaterniond q_rack_local(0.0, 0.0, 1.0, 1.0);
+    q_rack_local.normalize();
+
+    const Eigen::Vector3d p_rack_local(-0.170, -0.280, 0.280);
+    const Eigen::Vector3d p_base_rack(
+      rack.pose.position.x, rack.pose.position.y, rack.pose.position.z);
+    const Eigen::Vector3d p_base_local = p_base_rack + q_base_rack * p_rack_local;
+    const Eigen::Quaterniond q_base_local = q_base_rack * q_rack_local;
+
+    waypoints[2].header = rack.header;
+    waypoints[2].header.frame_id = "base";
+    waypoints[2].pose.position.x = p_base_local.x();
+    waypoints[2].pose.position.y = p_base_local.y();
+    waypoints[2].pose.position.z = p_base_local.z();
+    waypoints[2].pose.orientation.x = q_base_local.x();
+    waypoints[2].pose.orientation.y = q_base_local.y();
+    waypoints[2].pose.orientation.z = q_base_local.z();
+    waypoints[2].pose.orientation.w = q_base_local.w();
+
+    // The task/action interface specifies the custom magnet-tip pose. MoveIt
+    // plans for tool0, so all three cached waypoints receive the same offset.
+    for (auto & waypoint : waypoints) {
+      waypoint.pose = calculate_tool0_pose(waypoint.pose);
+    }
+    return true;
+  }
+
+  double posture_penalty(const moveit::core::RobotState & state) const
+  {
+    double penalty = 0.0;
+    const auto model = state.getRobotModel();
+
+    // For the UR5e model used by this project, forearm_link's origin is a useful
+    // proxy for elbow height. This is not a substitute for the collision model;
+    // it biases waypoint IK choices away from elbow poses close to the floor.
+    if (model->getLinkModel("forearm_link")) {
+      const double elbow_z = state.getGlobalLinkTransform("forearm_link").translation().z();
+      if (elbow_z < ELBOW_HARD_MIN_Z) {
+        return std::numeric_limits<double>::infinity();
+      }
+      if (elbow_z < ELBOW_SOFT_MIN_Z) {
+        const double d = ELBOW_SOFT_MIN_Z - elbow_z;
+        penalty += ELBOW_PENALTY_WEIGHT * d * d;
+      }
+    }
+
+    const std::array<const char *, 7> arm_links = {
+      "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
+      "wrist_2_link", "wrist_3_link", "tool0"};
+    double maximum_z = -std::numeric_limits<double>::infinity();
+    for (const char * link : arm_links) {
+      if (model->getLinkModel(link)) {
+        maximum_z = std::max(
+          maximum_z, state.getGlobalLinkTransform(link).translation().z());
+      }
+    }
+    if (maximum_z > SOFT_ARM_HEIGHT_Z) {
+      const double d = maximum_z - SOFT_ARM_HEIGHT_Z;
+      penalty += ARM_HEIGHT_PENALTY_WEIGHT * d * d;
+    }
+    return penalty;
+  }
+
+  double trajectory_cost(
+    const moveit_msgs::msg::RobotTrajectory & trajectory,
+    const moveit::core::RobotModelConstPtr & model) const
+  {
+    const auto & joint_trajectory = trajectory.joint_trajectory;
+    if (joint_trajectory.points.size() < 2 || joint_trajectory.joint_names.empty()) {
+      return std::numeric_limits<double>::infinity();
+    }
+
+    moveit::core::RobotState state(model);
+    state.setToDefaultValues();
+    std::vector<double> previous = joint_trajectory.points.front().positions;
+    double cost = 0.0;
+
+    for (std::size_t point_index = 0;
+         point_index < joint_trajectory.points.size(); ++point_index)
+    {
+      const auto & point = joint_trajectory.points[point_index];
+      if (point.positions.size() != joint_trajectory.joint_names.size()) {
+        return std::numeric_limits<double>::infinity();
+      }
+
+      if (point_index > 0) {
+        for (std::size_t j = 0; j < point.positions.size(); ++j) {
+          const double delta = std::abs(point.positions[j] - previous[j]);
+          const bool wrist =
+            joint_trajectory.joint_names[j].find("wrist_") != std::string::npos;
+          const double weight = wrist ? WRIST_JOINT_WEIGHT : 1.0;
+          cost += weight * delta;
+          if (wrist) {
+            cost += WRIST_DELTA_SQUARED_WEIGHT * delta * delta;
+          }
+        }
+      }
+      previous = point.positions;
+
+      for (std::size_t j = 0; j < point.positions.size(); ++j) {
+        state.setVariablePosition(joint_trajectory.joint_names[j], point.positions[j]);
+      }
+      state.update();
+      const double posture = posture_penalty(state);
+      if (!std::isfinite(posture)) {
+        // A path passing through an elbow-near-floor configuration is strongly
+        // disfavoured; the waypoint endpoints themselves are hard-filtered.
+        cost += 10000.0;
+      } else {
+        cost += posture;
+      }
+    }
+    return cost;
+  }
+
+  bool generate_preplanned_paths(std::string & error)
+  {
+    const std::uint64_t generation = scene_generation_.load();
+    std::array<geometry_msgs::msg::PoseStamped, 3> waypoints;
+    if (!build_global_waypoints(waypoints, error)) {
+      return false;
+    }
+    if (scene_generation_.load() != generation) {
+      error = "Pose/collision scene changed while waypoint poses were being captured";
+      request_replanning();
+      return false;
+    }
+
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+
+    const auto current_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!current_state) {
+      error = "Robot state unavailable during global pre-planning";
+      return false;
+    }
+
+    const auto * group = current_state->getJointModelGroup(move_group_->getName());
+    if (!group) {
+      error = "MoveIt planning group was not found in the robot model";
+      return false;
+    }
+
+    std::array<std::vector<double>, 3> waypoint_joints;
+    for (std::size_t i = 0; i < waypoints.size(); ++i) {
+      auto solutions = ik_solutions_nearest_first(waypoints[i].pose, *current_state);
+      if (solutions.empty()) {
+        error = "No safe IK solution for global waypoint " + std::to_string(i);
+        return false;
+      }
+      waypoint_joints[i] = solutions.front();
+    }
+
+    std::array<std::array<StoredGlobalPath, 3>, 3> new_paths;
+    move_group_->setPoseReferenceFrame("base");
+    move_group_->setPlanningPipelineId("move_group");
+    move_group_->setPlannerId("RRTstarkConfigDefault");
+    move_group_->setPlanningTime(GLOBAL_PLAN_TIME);
+    move_group_->setNumPlanningAttempts(1);
+    move_group_->setGoalJointTolerance(JOINT_TOL);
+
+    for (std::size_t from = 0; from < waypoints.size(); ++from) {
+      for (std::size_t to = 0; to < waypoints.size(); ++to) {
+        if (from == to) {
+          continue;
+        }
+
+        auto start_state = std::make_shared<moveit::core::RobotState>(*current_state);
+        start_state->setJointGroupPositions(group, waypoint_joints[from]);
+        start_state->update();
+
+        move_group_->setStartState(*start_state);
+        if (!move_group_->setJointValueTarget(waypoint_joints[to])) {
+          RCLCPP_ERROR(
+            get_logger(), "MoveIt rejected waypoint joint target %zu", to);
+          continue;
+        }
+
+        StoredGlobalPath best;
+        for (int attempt = 0; attempt < GLOBAL_PLAN_CANDIDATES; ++attempt) {
+          if (scene_generation_.load() != generation || shutdown_requested_.load()) {
+            error = "Pose/collision scene changed during pre-planning; discarding candidates";
+            global_paths_valid_.store(false);
+            move_group_->setStartStateToCurrentState();
+            move_group_->setPlanningTime(MAX_PLAN_TIME);
+            move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+            move_group_->setPlannerId("RRTConnectkConfigDefault");
+            return false;
+          }
+
+          MoveGroup::Plan candidate;
+          if (!move_group_->plan(candidate)) {
+            continue;
+          }
+
+          const double cost = trajectory_cost(candidate.trajectory_, current_state->getRobotModel());
+          if (cost < best.cost) {
+            best.valid = true;
+            best.trajectory = candidate.trajectory_;
+            best.start_joints = waypoint_joints[from];
+            best.end_joints = waypoint_joints[to];
+            best.cost = cost;
+            best.scene_generation = generation;
+          }
+        }
+
+        // If RRTstar is not configured in the active MoveIt launch, retain a
+        // safe OMPL fallback rather than making the whole node unusable.
+        if (!best.valid) {
+          RCLCPP_WARN(
+            get_logger(), "RRTstar did not produce %zu -> %zu; trying RRTConnect fallback",
+            from, to);
+          move_group_->setPlannerId("RRTConnectkConfigDefault");
+          move_group_->setStartState(*start_state);
+          move_group_->setJointValueTarget(waypoint_joints[to]);
+          move_group_->setPlanningTime(MAX_PLAN_TIME);
+          for (int attempt = 0; attempt < MAX_PLAN_RETRIES && !best.valid; ++attempt) {
+            MoveGroup::Plan candidate;
+            if (move_group_->plan(candidate)) {
+              best.valid = true;
+              best.trajectory = candidate.trajectory_;
+              best.start_joints = waypoint_joints[from];
+              best.end_joints = waypoint_joints[to];
+              best.cost = trajectory_cost(candidate.trajectory_, current_state->getRobotModel());
+              best.scene_generation = generation;
+            }
+          }
+          move_group_->setPlannerId("RRTstarkConfigDefault");
+          move_group_->setPlanningTime(GLOBAL_PLAN_TIME);
+        }
+
+        if (!best.valid) {
+          RCLCPP_ERROR(
+            get_logger(), "Could not pre-plan global transfer %zu -> %zu", from, to);
+        } else {
+          RCLCPP_INFO(
+            get_logger(), "Cached global transfer %zu -> %zu (cost %.3f)",
+            from, to, best.cost);
+        }
+        new_paths[from][to] = std::move(best);
+      }
+    }
+
+    move_group_->setStartStateToCurrentState();
+    move_group_->setPlanningPipelineId("move_group");
+    move_group_->setPlannerId("RRTConnectkConfigDefault");
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+    move_group_->setGoalJointTolerance(JOINT_TOL);
+
+    bool all_paths_valid = true;
+    for (std::size_t i = 0; i < 3; ++i) {
+      for (std::size_t j = 0; j < 3; ++j) {
+        if (i != j && !new_paths[i][j].valid) {
+          all_paths_valid = false;
+        }
+      }
+    }
+
+    // Pose callbacks update the pose snapshot and scene generation while
+    // holding collision_scene_mutex_. Taking the same lock here closes the
+    // race where a new pose arrives between the final version check and cache
+    // activation.
+    {
+      std::lock_guard<std::mutex> scene_lock(collision_scene_mutex_);
+      if (scene_generation_.load() != generation) {
+        error = "Pose/collision scene changed before cached paths could be installed";
+        global_paths_valid_.store(false);
+        request_replanning();
+        return false;
+      }
+
+      std::lock_guard<std::mutex> paths_lock(global_paths_mutex_);
+      global_waypoints_ = waypoints;
+      global_waypoint_joints_ = waypoint_joints;
+      global_paths_ = std::move(new_paths);
+      global_paths_valid_.store(all_paths_valid);
+      if (all_paths_valid) {
+        scene_invalidated_.store(false);
+      }
+    }
+    if (all_paths_valid) {
+      RCLCPP_INFO(get_logger(), "All six directed global transfer paths are ready");
+      error.clear();
+      return true;
+    }
+
+    error = "One or more waypoint-to-waypoint paths could not be generated; online planning remains available";
+    return false;
+  }
+
+  int nearest_global_waypoint(
+    const geometry_msgs::msg::PoseStamped & pose,
+    double & distance) const
+  {
+    int best_index = -1;
+    distance = std::numeric_limits<double>::infinity();
+    std::lock_guard<std::mutex> lock(global_paths_mutex_);
+    for (std::size_t i = 0; i < global_waypoints_.size(); ++i) {
+      const auto & waypoint = global_waypoints_[i].pose.position;
+      const auto & p = pose.pose.position;
+      const double dx = p.x - waypoint.x;
+      const double dy = p.y - waypoint.y;
+      const double dz = p.z - waypoint.z;
+      const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (d < distance) {
+        distance = d;
+        best_index = static_cast<int>(i);
+      }
+    }
+    return best_index;
+  }
+
+  bool move_to_joint_waypoint(
+    const std::vector<double> & target_joints,
+    std::string & error)
+  {
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+    const std::uint64_t planning_generation = scene_generation_.load();
+    move_group_->setStartStateToCurrentState();
+    move_group_->setGoalJointTolerance(JOINT_TOL);
+    if (!move_group_->setJointValueTarget(target_joints)) {
+      error = "MoveIt rejected the joint target for the selected global waypoint";
+      return false;
+    }
+
+    MoveGroup::Plan plan;
+    bool planned = false;
+
+    // First try a Pilz PTP (joint-space point-to-point / MoveJ-like) move. If
+    // the Pilz pipeline is unavailable or reports a collision, fall back to
+    // OMPL, which can find a detour around the collision objects.
+    move_group_->setPlanningPipelineId("pilz_industrial_motion_planner");
+    move_group_->setPlannerId("PTP");
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    planned = static_cast<bool>(move_group_->plan(plan));
+
+    if (!planned) {
+      RCLCPP_WARN(get_logger(), "PTP to global waypoint failed; trying OMPL");
+      move_group_->setPlanningPipelineId("move_group");
+      move_group_->setPlannerId("RRTConnectkConfigDefault");
+      move_group_->setStartStateToCurrentState();
+      move_group_->setJointValueTarget(target_joints);
+      for (int attempt = 0; attempt < MAX_PLAN_RETRIES && !planned; ++attempt) {
+        planned = static_cast<bool>(move_group_->plan(plan));
+      }
+    }
+
+    move_group_->setPlanningPipelineId("move_group");
+    move_group_->setPlannerId("RRTConnectkConfigDefault");
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+
+    if (!planned) {
+      error = "Neither Pilz PTP nor OMPL could reach the selected waypoint joint configuration";
+      return false;
+    }
+    if (cancel_requested_.load()) {
+      error = "Waypoint movement cancelled before execution";
+      return false;
+    }
+    if (!begin_motion_if_scene_unchanged(planning_generation, error)) {
+      return false;
+    }
+    AtomicFlagResetGuard motion_guard(executing_motion_);
+    const bool executed = static_cast<bool>(move_group_->execute(plan));
+    if (!executed) {
+      error = "Failed to execute the joint-space move to a global waypoint";
+      return false;
+    }
+    return true;
+  }
+
+  bool move_to_local_pose_ptp(
+    const geometry_msgs::msg::PoseStamped & target,
+    std::string & error)
+  {
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+    const std::uint64_t planning_generation = scene_generation_.load();
+    move_group_->setPoseReferenceFrame("base");
+    move_group_->setStartStateToCurrentState();
+
+    const auto current_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!current_state) {
+      error = "Current robot state unavailable for local PTP movement";
+      return false;
+    }
+
+    const auto solutions = ik_solutions_nearest_first(target.pose, *current_state);
+    if (solutions.empty()) {
+      error = "No safe IK solution for the local PTP target";
+      return false;
+    }
+
+    move_group_->setPlanningPipelineId("pilz_industrial_motion_planner");
+    move_group_->setPlannerId("PTP");
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    move_group_->setGoalJointTolerance(JOINT_TOL);
+    move_group_->setStartStateToCurrentState();
+    if (!move_group_->setJointValueTarget(solutions.front())) {
+      move_group_->setPlanningPipelineId("move_group");
+      move_group_->setPlannerId("RRTConnectkConfigDefault");
+      error = "MoveIt rejected the IK joint target for local PTP movement";
+      return false;
+    }
+
+    MoveGroup::Plan plan;
+    const bool planned = static_cast<bool>(move_group_->plan(plan));
+
+    move_group_->setPlanningPipelineId("move_group");
+    move_group_->setPlannerId("RRTConnectkConfigDefault");
+    move_group_->setPlanningTime(MAX_PLAN_TIME);
+    move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+
+    if (!planned) {
+      error =
+        "Local Pilz PTP movement was rejected (possible collision or Pilz pipeline unavailable); "
+        "no obstacle-avoiding detour was attempted for this local segment";
+      return false;
+    }
+    if (cancel_requested_.load()) {
+      error = "Local PTP movement cancelled before execution";
+      return false;
+    }
+    if (!begin_motion_if_scene_unchanged(planning_generation, error)) {
+      return false;
+    }
+    AtomicFlagResetGuard motion_guard(executing_motion_);
+    const bool executed = static_cast<bool>(move_group_->execute(plan));
+    if (!executed) {
+      error = "Local Pilz PTP trajectory execution failed";
+      return false;
+    }
+    return true;
+  }
+
+  bool execute_cached_global_path(
+    std::size_t from,
+    std::size_t to,
+    std::string & error)
+  {
+    StoredGlobalPath path;
+    {
+      std::lock_guard<std::mutex> paths_lock(global_paths_mutex_);
+      path = global_paths_[from][to];
+    }
+    if (!path.valid || path.scene_generation != scene_generation_.load()) {
+      error = "Cached global trajectory is stale or unavailable";
+      return false;
+    }
+
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+    const auto current_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!current_state) {
+      error = "Current robot state unavailable before cached trajectory execution";
+      return false;
+    }
+
+    const auto * group = current_state->getJointModelGroup(move_group_->getName());
+    if (!group) {
+      error = "MoveIt planning group unavailable during cached-path validation";
+      return false;
+    }
+    std::vector<double> actual_joints;
+    current_state->copyJointGroupPositions(group, actual_joints);
+    if (actual_joints.size() != path.start_joints.size()) {
+      error = "Cached trajectory joint layout no longer matches the robot model";
+      return false;
+    }
+
+    double maximum_start_error = 0.0;
+    for (std::size_t i = 0; i < actual_joints.size(); ++i) {
+      maximum_start_error = std::max(
+        maximum_start_error, std::abs(actual_joints[i] - path.start_joints[i]));
+    }
+    if (maximum_start_error > PREPLANNED_START_TOLERANCE) {
+      error = "Robot is not sufficiently close to the cached trajectory start configuration";
+      return false;
+    }
+
+    if (path.scene_generation != scene_generation_.load()) {
+      error = "Collision scene changed immediately before cached trajectory execution";
+      return false;
+    }
+    if (cancel_requested_.load()) {
+      error = "Cached global trajectory cancelled before execution";
+      return false;
+    }
+
+    if (!begin_motion_if_scene_unchanged(path.scene_generation, error)) {
+      return false;
+    }
+    AtomicFlagResetGuard motion_guard(executing_motion_);
+    executing_global_path_.store(true);
+    AtomicFlagResetGuard global_path_guard(executing_global_path_);
+    const bool executed = static_cast<bool>(move_group_->execute(path.trajectory));
+    if (!executed) {
+      error = "Execution of the cached global trajectory failed";
+      return false;
+    }
+    if (path.scene_generation != scene_generation_.load()) {
+      error = "Collision scene changed during cached trajectory execution";
+      return false;
+    }
+
+    const auto final_state = move_group_->getCurrentState(WAIT_TIME);
+    if (!final_state) {
+      error = "Could not verify the final state after cached trajectory execution";
+      return false;
+    }
+    std::vector<double> final_joints;
+    final_state->copyJointGroupPositions(group, final_joints);
+    if (final_joints.size() != path.end_joints.size()) {
+      error = "Cached trajectory end-state joint layout does not match the robot model";
+      return false;
+    }
+    double maximum_end_error = 0.0;
+    for (std::size_t i = 0; i < final_joints.size(); ++i) {
+      maximum_end_error = std::max(
+        maximum_end_error, std::abs(final_joints[i] - path.end_joints[i]));
+    }
+    if (maximum_end_error > PREPLANNED_START_TOLERANCE) {
+      error = "Robot did not finish sufficiently close to the cached waypoint configuration";
+      return false;
+    }
+    return true;
+  }
+
+  bool move_with_global_route(
+    const geometry_msgs::msg::PoseStamped & requested_target,
+    const geometry_msgs::msg::PoseStamped & final_local_pose,
+    std::string & error)
+  {
+    // No cached route is used until every directed edge has been generated
+    // against the current collision-scene generation.
+    if (!global_paths_valid_.load() || scene_invalidated_.load()) {
+      return move_to_pose(final_local_pose, error);
+    }
+
+    geometry_msgs::msg::PoseStamped current_pose;
+    {
+      std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+      current_pose = move_group_->getCurrentPose();
+    }
+
+    double current_distance = 0.0;
+    double target_distance = 0.0;
+    const int from = nearest_global_waypoint(current_pose, current_distance);
+    const int to = nearest_global_waypoint(requested_target, target_distance);
+
+    // Use the cached global graph only when both endpoints are within 20 cm of
+    // one of the named transfer waypoints. Otherwise preserve the prior online
+    // MoveIt pose-planning behaviour.
+    if (from < 0 || to < 0 ||
+        current_distance > GLOBAL_WAYPOINT_RADIUS ||
+        target_distance > GLOBAL_WAYPOINT_RADIUS)
+    {
+      return move_to_pose(final_local_pose, error);
+    }
+
+    std::vector<double> start_joints;
+    {
+      std::lock_guard<std::mutex> paths_lock(global_paths_mutex_);
+      start_joints = global_waypoint_joints_[static_cast<std::size_t>(from)];
+    }
+
+    RCLCPP_INFO(
+      get_logger(), "Global route selected: waypoint %d -> waypoint %d (%.3f m, %.3f m)",
+      from, to, current_distance, target_distance);
+
+    if (!move_to_joint_waypoint(start_joints, error)) {
+      return false;
+    }
+
+    if (from != to) {
+      if (!execute_cached_global_path(
+          static_cast<std::size_t>(from), static_cast<std::size_t>(to), error))
+      {
+        // A stale/failed cached edge must not be executed. Revert to the
+        // existing collision-aware online plan for this goal.
+        RCLCPP_WARN(get_logger(), "Using online OMPL fallback: %s", error.c_str());
+        error.clear();
+        return move_to_pose(final_local_pose, error);
+      }
+    }
+
+    // This last short segment is local approach motion, not part of the cached
+    // global transfer. MOVE_PICK/MOVE_PLACE still perform their original LIN
+    // approach and LIN retraction after reaching this pose.
+    return move_to_local_pose_ptp(final_local_pose, error);
+  }
+
+  // The arm configurations (joint values) that put the tool at @p target (in
+  // base), the one that moves the arm least from @p current first. The first
+  // IK solve starts from the current joints, the others from random ones, so
+  // the arm's other shapes are found too: the nearest can be blocked (e.g.
+  // upper arm in a safety box). Each joint is turned by whole turns to the
+  // value nearest its current one: the same angle 360 deg further round looks
+  // identical but winds the cables. Empty if no solve succeeds
+  std::vector<std::vector<double>> ik_solutions_nearest_first(
+    const geometry_msgs::msg::Pose & target,
+    const moveit::core::RobotState & current)
+  {
+    // A copy of the current state has not worked out where its links are yet
+    // (frames read before this are identity), so do that first
+    moveit::core::RobotState seed(current);
+    seed.updateLinkTransforms();
+
+    const auto * group = seed.getJointModelGroup(move_group_->getName());
+    const auto & joints = group->getActiveJointModels();
+    std::vector<double> start;
+    seed.copyJointGroupPositions(group, start);
+
+    // The solver wants the pose in the robot model's root frame, not base
+    const auto & p = target.position;
+    const auto & o = target.orientation;
+    const Eigen::Isometry3d in_base =
+      Eigen::Translation3d(p.x, p.y, p.z) * Eigen::Quaterniond(o.w, o.x, o.y, o.z).normalized();
+    const Eigen::Isometry3d in_model = seed.getFrameTransform("base") * in_base;
+
+    std::vector<std::pair<double, std::vector<double>>> found;   // (travel, joints)
+    for (int i = 0; i < IK_SOLVES; ++i) {
+      moveit::core::RobotState state(seed);
+      if (i > 0) {
+        state.setToRandomPositions(group);
+      }
+      if (!state.setFromIK(group, in_model, move_group_->getEndEffectorLink(), IK_TIMEOUT)) {
+        continue;
+      }
+
+      // Recalculate link transforms after applying the IK solution.
+      // posture_penalty() accesses these transforms below.
+      state.update();
+
+      std::vector<double> q;
+      state.copyJointGroupPositions(group, q);
+
+      double travel = 0.0;
+      for (std::size_t j = 0; j < q.size(); ++j) {
+        const double nearest = start[j] + std::remainder(q[j] - start[j], 2.0 * M_PI);
+        const auto & bounds = joints[j]->getVariableBounds()[0];
+        if (!bounds.position_bounded_ ||
+          (nearest >= bounds.min_position_ && nearest <= bounds.max_position_))
+        {
+          q[j] = nearest;
+        }
+        const std::string joint_name = joints[j]->getName();
+        const bool wrist = joint_name.find("wrist_") != std::string::npos;
+        travel += (wrist ? WRIST_JOINT_WEIGHT : 1.0) * std::abs(q[j] - start[j]);
+      }
+
+      // Reject waypoint configurations whose elbow proxy is too close to the
+      // floor. Remaining solutions are ranked with soft height and elbow costs.
+      const double posture = posture_penalty(state);
+      if (!std::isfinite(posture)) {
+        continue;
+      }
+      travel += posture;
+
+      // Different starts often give the same configuration
+      const bool seen = std::any_of(
+        found.begin(), found.end(), [&q](const auto & f) {
+          for (std::size_t j = 0; j < q.size(); ++j) {
+            if (std::abs(f.second[j] - q[j]) > 1e-3) {
+              return false;
+            }
+          }
+          return true;
+        });
+      if (!seen) {
+        found.emplace_back(travel, q);
+      }
+    }
+
+    std::sort(
+      found.begin(), found.end(),
+      [](const auto & a, const auto & b) {return a.first < b.first;});
+    std::vector<std::vector<double>> solutions;
+    for (auto & f : found) {
+      solutions.push_back(std::move(f.second));
+    }
+    return solutions;
   }
 
   // Generates optimised non-Cartesian motion
@@ -789,45 +1804,61 @@ private:
     const geometry_msgs::msg::PoseStamped & target,
     std::string & error)
   {
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+    const std::uint64_t planning_generation = scene_generation_.load();
     move_group_->setPoseReferenceFrame("base");
     move_group_->setStartStateToCurrentState();
     move_group_->clearPoseTargets();
 
-    // Solves IK seeded from the current joint state, so the arm keeps its
-    // current configuration instead of flipping its elbow or winding its wrist
-    // (a pose target lets MoveIt pick any IK solution, causing sweeping moves)
     const auto current_state = move_group_->getCurrentState(WAIT_TIME);
     if (!current_state) {
       error = "Current robot state unavailable";
       return false;
     }
-    move_group_->setJointValueTarget(*current_state);
 
-    // Retries, as a randomised planner can return a path that fails MoveIt's
-    // final collision check while another attempt succeeds
-    MoveGroup::Plan plan;
-    const auto plan_with_retries = [this, &plan]() {
-        for (int attempt = 0; attempt < MAX_PLAN_RETRIES; ++attempt) {
-          if (static_cast<bool>(move_group_->plan(plan))) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-    // First choice: the IK solution nearest the current configuration
-    bool planned = move_group_->setJointValueTarget(target) && plan_with_retries();
-
-    if (!planned) {
-      // The nearest IK solution is not collision checked, so it can be invalid
-      // (e.g. upper arm inside the floor safety box). Falls back to a pose
-      // target, which lets MoveIt choose any collision-free configuration
-      RCLCPP_WARN(
-        get_logger(),
-        "Nearest IK configuration unusable; planning to any valid configuration");
-      move_group_->setPoseTarget(target);
-      planned = plan_with_retries();
+    // Moves to the nearest arm configuration MoveIt can plan to, so the arm
+    // keeps its shape whenever it can instead of flipping its elbow or winding
+    // its wrist. (A pose target lets MoveIt pick any configuration: that swept
+    // the whole arm round and wound the wrist a full turn.) If none can be
+    // planned, the task manager retries the move via home
+    const auto solutions = ik_solutions_nearest_first(target.pose, *current_state);
+    if (solutions.empty()) {
+      error = "No IK solution for the pose";
+      return false;
     }
+
+    // In order: the nearest configuration exactly; the nearest again, allowed
+    // to finish up to JOINT_TOL_NEAR_OBSTACLE from it (it can just touch an
+    // obstacle); then the other configurations, nearest first
+    std::vector<std::pair<std::size_t, double>> options{   // (solution, joint tolerance)
+      {0, JOINT_TOL}, {0, JOINT_TOL_NEAR_OBSTACLE}};
+    for (std::size_t i = 1; i < solutions.size(); ++i) {
+      options.emplace_back(i, JOINT_TOL);
+    }
+
+    MoveGroup::Plan plan;
+    bool planned = false;
+    for (std::size_t k = 0; k < options.size() && !planned; ++k) {
+      const auto [solution, tolerance] = options[k];
+      move_group_->setGoalJointTolerance(tolerance);
+      move_group_->setJointValueTarget(solutions[solution]);
+      // Retries, as a randomised planner can return a path that fails
+      // MoveIt's final collision check while another attempt succeeds. A
+      // blocked configuration (not collision checked until here) fails every time
+      for (int attempt = 0; attempt < MAX_PLAN_RETRIES && !planned; ++attempt) {
+        planned = static_cast<bool>(move_group_->plan(plan));
+      }
+      if (planned && k == 1) {
+        RCLCPP_WARN(
+          get_logger(), "Nearest arm configuration touches an obstacle; finishing up to %.3f rad "
+          "per joint from it", JOINT_TOL_NEAR_OBSTACLE);
+      } else if (planned && k > 1) {
+        RCLCPP_WARN(
+          get_logger(), "Nearest arm configuration blocked; using the next nearest (%zu of %zu)",
+          solution + 1, solutions.size());
+      }
+    }
+    move_group_->setGoalJointTolerance(JOINT_TOL);
 
     if (!planned) {
       error = "MoveIt failed to plan to the pose";
@@ -841,6 +1872,11 @@ private:
       return false;
     }
 
+    if (!begin_motion_if_scene_unchanged(planning_generation, error)) {
+      move_group_->clearPoseTargets();
+      return false;
+    }
+    AtomicFlagResetGuard motion_guard(executing_motion_);
     const bool executed = static_cast<bool>(move_group_->execute(plan));
     move_group_->clearPoseTargets();
 
@@ -857,6 +1893,8 @@ private:
     const geometry_msgs::msg::Pose & waypoint,
     std::string & error)
   {
+    std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
+    const std::uint64_t planning_generation = scene_generation_.load();
     move_group_->setPoseReferenceFrame("base");
     move_group_->setStartStateToCurrentState();
 
@@ -866,7 +1904,7 @@ private:
     moveit_msgs::msg::RobotTrajectory trajectory;
 
     const double fraction = move_group_->computeCartesianPath(
-      waypoints, MAX_CARTESIAN_STEP, 0.0, trajectory);
+      waypoints, MAX_CARTESIAN_STEP, 0.0, trajectory, true);
 
     if (fraction < 0.999) {
       error = "Cartesian path incomplete; fraction = " +
@@ -879,6 +1917,10 @@ private:
       return false;
     }
 
+    if (!begin_motion_if_scene_unchanged(planning_generation, error)) {
+      return false;
+    }
+    AtomicFlagResetGuard motion_guard(executing_motion_);
     const bool executed =
       static_cast<bool>(move_group_->execute(trajectory));
 
@@ -993,7 +2035,9 @@ int main(int argc, char ** argv)
 
   try {
     node->initialise_move_group();
-    RCLCPP_INFO(node->get_logger(), "Manipulator ready to accept goals");
+    RCLCPP_INFO(
+      node->get_logger(),
+      "Manipulator ready; global waypoint trajectories are being pre-planned in the background");
   } catch (const std::exception & e) {
     RCLCPP_FATAL(node->get_logger(), "MoveIt initialisation failed: %s", e.what());
 

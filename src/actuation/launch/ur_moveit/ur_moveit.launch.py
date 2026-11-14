@@ -179,11 +179,17 @@ def launch_setup(context, *args, **kwargs):
 
     # Trajectory Execution Configuration
     controllers_yaml = load_yaml("ur_moveit_config", "config/controllers.yaml")
-    # the scaled_joint_trajectory_controller does not work on fake hardware
-    change_controllers = context.perform_substitution(use_sim_time)
-    if change_controllers == "true":
-        controllers_yaml["scaled_joint_trajectory_controller"]["default"] = False
-        controllers_yaml["joint_trajectory_controller"]["default"] = True
+    # MoveIt sends every trajectory to the controller marked default. Set it
+    # here rather than trusting controllers.yaml (it may have been edited):
+    # - fake robot: joint_trajectory_controller (the scaled one does not work
+    #   on fake hardware)
+    # - real robot: scaled_joint_trajectory_controller, which slows down and
+    #   pauses with the robot (speed slider, pause), so its commands never run
+    #   ahead of the arm
+    # actuation.launch.py passes use_sim_time = use_fake_hardware
+    fake_robot = context.perform_substitution(use_sim_time) == "true"
+    controllers_yaml["scaled_joint_trajectory_controller"]["default"] = not fake_robot
+    controllers_yaml["joint_trajectory_controller"]["default"] = fake_robot
 
     moveit_controllers = {
         "moveit_simple_controller_manager": controllers_yaml,
