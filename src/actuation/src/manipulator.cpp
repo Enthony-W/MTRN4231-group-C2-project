@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstddef>
 #include <condition_variable>
 #include <cmath>
 #include <functional>
@@ -25,8 +26,10 @@
 #include "custom_interfaces/srv/set_magnet.hpp"
 #include "moveit/move_group_interface/move_group_interface.h"
 #include "moveit/planning_scene_interface/planning_scene_interface.h"
+#include "moveit/robot_state/conversions.h"
 #include "moveit/robot_state/robot_state.h"
 #include "moveit_msgs/msg/collision_object.hpp"
+#include "moveit_msgs/srv/get_state_validity.hpp"
 #include "shape_msgs/msg/solid_primitive.hpp"
 #include "moveit_msgs/msg/robot_trajectory.hpp"
 #include "geometry_msgs/msg/pose.hpp"
@@ -39,7 +42,7 @@
 /*
  * Global transfer planning assumptions:
  * - /observe_pose and /storage_bin_rack_pose are PoseStamped in frame "base".
- * - The storage-local offset is XYZ in mm followed by quaternion XYZW.
+ * - The storage-local offset is XYZ in metres followed by quaternion XYZW.
  * - The three cached waypoints are converted from the custom end-effector tip
  *   reference to tool0 using the same EE_OFFSET_Z as action targets.
  * - Pilz PTP is used for local MoveJ-like segments when that pipeline is loaded;
@@ -61,8 +64,12 @@ constexpr double JOINT_TOL{0.001};
 constexpr double JOINT_TOL_NEAR_OBSTACLE{0.04};
 // Joint targets: IK solves compared to find the one nearest the current
 // joints, and the time each solve may take (s)
-constexpr int IK_SOLVES{10};
+constexpr int IK_SOLVES{20};
 constexpr double IK_TIMEOUT{0.05};
+constexpr std::size_t MAX_SAFE_IK_CANDIDATES{4};
+// Tries the three lowest combined-rank IK pairs per directed edge.
+constexpr std::size_t MAX_GLOBAL_IK_PAIRS_PER_EDGE{3};
+constexpr int GLOBAL_CONNECT_FALLBACK_ATTEMPTS{1};
 constexpr double VEL_FACTOR{0.1};
 constexpr double ACCEL_FACTOR{0.1};
 constexpr double MAX_CARTESIAN_STEP{0.005};
@@ -70,7 +77,9 @@ constexpr double MAX_CARTESIAN_STEP{0.005};
 // Global transfers are deliberately planned more thoroughly than local moves.
 // RRTstar is used for the cached paths; several candidate trajectories are
 // generated and ranked with the application-specific cost below.
-constexpr double GLOBAL_PLAN_TIME{8.0};
+// Keep two independently sampled RRTstar plans for cost comparison, but
+// halve their individual optimisation window.
+constexpr double GLOBAL_PLAN_TIME{4.0};
 constexpr int GLOBAL_PLAN_CANDIDATES{2};
 constexpr double GLOBAL_WAYPOINT_RADIUS{0.20};
 constexpr double POSE_REPLAN_POSITION_THRESHOLD{0.01};       // metres
@@ -94,6 +103,10 @@ constexpr double XY_EXTENT{1.0};
 constexpr double XY_PLANE_OFFSET{0.3};
 constexpr double Z_MIN{-0.75};
 constexpr double Z_MAX{1.25};
+// Hard maximum height for all robot collision geometry, measured in base.
+constexpr double HARD_ARM_HEIGHT_Z{0.90};
+constexpr double SAFETY_CEILING_TOP{3.0};
+constexpr double SAFETY_CEILING_XY_EXTENT{2.0};
 constexpr double SAFETY_MARGIN{0.003};  // floor boxes: their top, above the table
 constexpr double PLANE_MARGIN{0.10};    // keeps the whole arm 10 cm from the x/y
                                         // safety planes, clear of the robot's own
@@ -127,6 +140,7 @@ public:
       get_logger(), "Manipulator action server created; waiting for MoveIt initialisation");
 
     magnet_client_ = create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
+    state_validity_client_ = create_client<moveit_msgs::srv::GetStateValidity>("/check_state_validity");
     magnet_strength_publisher_ = create_publisher<std_msgs::msg::Float32>("/magnet_strength", 10);
 
     // Continuously publishes the last acknowledged magnet strength at 10 Hz
@@ -175,6 +189,11 @@ public:
     // Defines path planner settings, using OMPL and RRTConnect
     move_group_ = std::make_shared<MoveGroup>(shared_from_this(), "ur_manipulator");
 
+    // Use the robot base link as the reference frame for PoseStamped targets.
+    // This does not change MoveIt's model/root planning frame (reported by
+    // getPlanningFrame()), which is determined by the URDF/SRDF configuration.
+    move_group_->setPoseReferenceFrame("base");
+
     move_group_->setPlanningPipelineId("move_group");
     move_group_->setPlannerId("RRTConnectkConfigDefault");
 
@@ -188,6 +207,11 @@ public:
     move_group_->setMaxVelocityScalingFactor(VEL_FACTOR);
     move_group_->setMaxAccelerationScalingFactor(ACCEL_FACTOR);
     move_group_->setStartStateToCurrentState();
+
+    // The IK filter queries the live MoveIt planning scene.
+    if (!state_validity_client_->wait_for_service(std::chrono::seconds(10))) {
+      throw std::runtime_error("MoveIt /check_state_validity service is unavailable");
+    }
 
     // Loads the static mesh geometry once
     {
@@ -270,6 +294,7 @@ private:
   rclcpp_action::Server<Manipulate>::SharedPtr action_server_;
   std::shared_ptr<MoveGroup> move_group_;
   rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedPtr magnet_client_;
+  rclcpp::Client<moveit_msgs::srv::GetStateValidity>::SharedPtr state_validity_client_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr magnet_strength_publisher_;
 
   rclcpp::TimerBase::SharedPtr magnet_strength_timer_;
@@ -802,7 +827,7 @@ private:
   void install_safety_collision_objects()
   {
     std::vector<moveit_msgs::msg::CollisionObject> objects;
-    objects.reserve(6);
+    objects.reserve(7);
 
     // Defines exclusion region in x
     objects.push_back(make_safety_box(
@@ -843,6 +868,14 @@ private:
       -BASE_OPENING, BASE_OPENING,
       Z_MIN, SAFETY_MARGIN));
 
+    // Solid exclusion volume above z=0.90 m. Its XY footprint is deliberately
+    // larger than the UR5e reach so every arm link is covered.
+    objects.push_back(make_safety_box(
+      "safety_z_ceiling",
+      -SAFETY_CEILING_XY_EXTENT, SAFETY_CEILING_XY_EXTENT,
+      -SAFETY_CEILING_XY_EXTENT, SAFETY_CEILING_XY_EXTENT,
+      HARD_ARM_HEIGHT_Z, SAFETY_CEILING_TOP));
+
     moveit::planning_interface::PlanningSceneInterface planning_scene;
     if (!planning_scene.applyCollisionObjects(objects)) {
       throw std::runtime_error(
@@ -851,7 +884,8 @@ private:
 
     RCLCPP_INFO(
       get_logger(),
-      "Applied software safety collision objects in base frame");
+      "Applied software safety collision objects in base frame; hard z ceiling at %.2f m",
+      HARD_ARM_HEIGHT_Z);
   }
 
   // Determines whether a pose update is large enough to justify rebuilding
@@ -886,6 +920,50 @@ private:
       (qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w) / (na * nb));
     const double angle = 2.0 * std::acos(std::clamp(dot, 0.0, 1.0));
     return angle > POSE_REPLAN_ORIENTATION_THRESHOLD;
+  }
+
+  // Checks a complete robot configuration against MoveIt's current planning scene.
+  // Candidate states are checked once during IK generation; OMPL/Pilz then
+  // independently collision-check the generated motion.
+  bool is_robot_state_valid(
+    const moveit::core::RobotState & state,
+    std::string & reason)
+  {
+    if (!state_validity_client_) {
+      reason = "State validity client is not initialised";
+      return false;
+    }
+
+    if (!state_validity_client_->service_is_ready() &&
+        !state_validity_client_->wait_for_service(std::chrono::seconds(2)))
+    {
+      reason = "/check_state_validity service unavailable";
+      return false;
+    }
+
+    auto request = std::make_shared<moveit_msgs::srv::GetStateValidity::Request>();
+    moveit::core::robotStateToRobotStateMsg(state, request->robot_state);
+    request->group_name = move_group_->getName();
+
+    auto future = state_validity_client_->async_send_request(request);
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      reason = "Timed out waiting for MoveIt state validity response";
+      return false;
+    }
+
+    const auto response = future.get();
+    if (!response->valid) {
+      reason = "MoveIt reports that the robot configuration is invalid";
+      if (!response->contacts.empty()) {
+        const auto & contact = response->contacts.front();
+        reason += ": " + contact.contact_body_1 + " collides with " +
+          contact.contact_body_2;
+      }
+      return false;
+    }
+
+    reason.clear();
+    return true;
   }
 
   void request_replanning()
@@ -1108,7 +1186,7 @@ private:
     waypoints[1].pose.position.z /= 3.0;
 
     // Waypoint 2: rack_T_local * local pose. The supplied translation is
-    // interpreted as millimetres and the supplied quaternion as XYZW.
+    // expressed in metres and the supplied quaternion in XYZW order.
     Eigen::Quaterniond q_base_rack(
       rack.pose.orientation.w,
       rack.pose.orientation.x,
@@ -1143,16 +1221,45 @@ private:
     return true;
   }
 
+  // Returns the highest origin height among the main manipulator links,
+  // measured in the robot base frame rather than the model root/world frame.
+  double maximum_arm_link_height_in_base(
+    const moveit::core::RobotState & state) const
+  {
+    const auto model = state.getRobotModel();
+    const Eigen::Isometry3d model_to_base = state.getFrameTransform("base").inverse();
+    const std::array<const char *, 7> arm_links = {
+      "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
+      "wrist_2_link", "wrist_3_link", "tool0"};
+
+    double maximum_z = -std::numeric_limits<double>::infinity();
+    for (const char * link : arm_links) {
+      if (model->getLinkModel(link)) {
+        const Eigen::Isometry3d link_in_base =
+          model_to_base * state.getGlobalLinkTransform(link);
+        maximum_z = std::max(maximum_z, link_in_base.translation().z());
+      }
+    }
+    return maximum_z;
+  }
+
   double posture_penalty(const moveit::core::RobotState & state) const
   {
     double penalty = 0.0;
     const auto model = state.getRobotModel();
+    const Eigen::Isometry3d model_to_base = state.getFrameTransform("base").inverse();
 
-    // For the UR5e model used by this project, forearm_link's origin is a useful
-    // proxy for elbow height. This is not a substitute for the collision model;
-    // it biases waypoint IK choices away from elbow poses close to the floor.
+    // A redundant link-origin guard complements the full collision geometry
+    // ceiling installed in the planning scene.
+    const double maximum_arm_z = maximum_arm_link_height_in_base(state);
+    if (maximum_arm_z >= HARD_ARM_HEIGHT_Z) {
+      return std::numeric_limits<double>::infinity();
+    }
+
     if (model->getLinkModel("forearm_link")) {
-      const double elbow_z = state.getGlobalLinkTransform("forearm_link").translation().z();
+      const Eigen::Isometry3d elbow_in_base =
+        model_to_base * state.getGlobalLinkTransform("forearm_link");
+      const double elbow_z = elbow_in_base.translation().z();
       if (elbow_z < ELBOW_HARD_MIN_Z) {
         return std::numeric_limits<double>::infinity();
       }
@@ -1162,18 +1269,8 @@ private:
       }
     }
 
-    const std::array<const char *, 7> arm_links = {
-      "shoulder_link", "upper_arm_link", "forearm_link", "wrist_1_link",
-      "wrist_2_link", "wrist_3_link", "tool0"};
-    double maximum_z = -std::numeric_limits<double>::infinity();
-    for (const char * link : arm_links) {
-      if (model->getLinkModel(link)) {
-        maximum_z = std::max(
-          maximum_z, state.getGlobalLinkTransform(link).translation().z());
-      }
-    }
-    if (maximum_z > SOFT_ARM_HEIGHT_Z) {
-      const double d = maximum_z - SOFT_ARM_HEIGHT_Z;
+    if (maximum_arm_z > SOFT_ARM_HEIGHT_Z) {
+      const double d = maximum_arm_z - SOFT_ARM_HEIGHT_Z;
       penalty += ARM_HEIGHT_PENALTY_WEIGHT * d * d;
     }
     return penalty;
@@ -1219,6 +1316,9 @@ private:
         state.setVariablePosition(joint_trajectory.joint_names[j], point.positions[j]);
       }
       state.update();
+      if (maximum_arm_link_height_in_base(state) >= HARD_ARM_HEIGHT_Z) {
+        return std::numeric_limits<double>::infinity();
+      }
       const double posture = posture_penalty(state);
       if (!std::isfinite(posture)) {
         // A path passing through an elbow-near-floor configuration is strongly
@@ -1233,6 +1333,7 @@ private:
 
   bool generate_preplanned_paths(std::string & error)
   {
+    const auto planning_started = std::chrono::steady_clock::now();
     const std::uint64_t generation = scene_generation_.load();
     std::array<geometry_msgs::msg::PoseStamped, 3> waypoints;
     if (!build_global_waypoints(waypoints, error)) {
@@ -1245,7 +1346,6 @@ private:
     }
 
     std::lock_guard<std::mutex> motion_lock(move_group_mutex_);
-
     const auto current_state = move_group_->getCurrentState(WAIT_TIME);
     if (!current_state) {
       error = "Robot state unavailable during global pre-planning";
@@ -1258,14 +1358,27 @@ private:
       return false;
     }
 
+    // IK candidates are collision-checked once here, then reused for every edge.
+    std::array<std::vector<std::vector<double>>, 3> waypoint_candidates;
     std::array<std::vector<double>, 3> waypoint_joints;
+
     for (std::size_t i = 0; i < waypoints.size(); ++i) {
       auto solutions = ik_solutions_nearest_first(waypoints[i].pose, *current_state);
       if (solutions.empty()) {
-        error = "No safe IK solution for global waypoint " + std::to_string(i);
+        error = "No collision-free IK solution for global waypoint " + std::to_string(i);
         return false;
       }
-      waypoint_joints[i] = solutions.front();
+
+      if (solutions.size() > MAX_SAFE_IK_CANDIDATES) {
+        solutions.resize(MAX_SAFE_IK_CANDIDATES);
+      }
+      waypoint_candidates[i] = std::move(solutions);
+      waypoint_joints[i] = waypoint_candidates[i].front();
+
+      RCLCPP_INFO(
+        get_logger(),
+        "Global waypoint %zu has %zu safe IK configurations",
+        i, waypoint_candidates[i].size());
     }
 
     std::array<std::array<StoredGlobalPath, 3>, 3> new_paths;
@@ -1282,77 +1395,163 @@ private:
           continue;
         }
 
-        auto start_state = std::make_shared<moveit::core::RobotState>(*current_state);
-        start_state->setJointGroupPositions(group, waypoint_joints[from]);
-        start_state->update();
-
-        move_group_->setStartState(*start_state);
-        if (!move_group_->setJointValueTarget(waypoint_joints[to])) {
-          RCLCPP_ERROR(
-            get_logger(), "MoveIt rejected waypoint joint target %zu", to);
-          continue;
-        }
-
         StoredGlobalPath best;
-        for (int attempt = 0; attempt < GLOBAL_PLAN_CANDIDATES; ++attempt) {
-          if (scene_generation_.load() != generation || shutdown_requested_.load()) {
-            error = "Pose/collision scene changed during pre-planning; discarding candidates";
-            global_paths_valid_.store(false);
-            move_group_->setStartStateToCurrentState();
-            move_group_->setPlanningTime(MAX_PLAN_TIME);
-            move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
-            move_group_->setPlannerId("RRTConnectkConfigDefault");
-            return false;
-          }
+        std::size_t selected_from = 0;
+        std::size_t selected_to = 0;
+        std::size_t pair_attempts = 0;
+        const auto & start_candidates = waypoint_candidates[from];
+        const auto & goal_candidates = waypoint_candidates[to];
+        const std::size_t maximum_rank =
+          start_candidates.size() + goal_candidates.size() - 2;
 
-          MoveGroup::Plan candidate;
-          if (!move_group_->plan(candidate)) {
-            continue;
-          }
+        // Try the lowest combined-rank IK pairs first. Limiting this to three
+        // pairs retains the best-ranked alternatives without an exhaustive
+        // Cartesian product of all IK branches.
+        for (std::size_t rank = 0;
+             rank <= maximum_rank && !best.valid; ++rank)
+        {
+          for (std::size_t start_index = 0;
+               start_index < start_candidates.size() && !best.valid; ++start_index)
+          {
+            if (rank < start_index) {
+              continue;
+            }
+            const std::size_t goal_index = rank - start_index;
+            if (goal_index >= goal_candidates.size()) {
+              continue;
+            }
+            if (pair_attempts >= MAX_GLOBAL_IK_PAIRS_PER_EDGE) {
+              break;
+            }
+            ++pair_attempts;
 
-          const double cost = trajectory_cost(candidate.trajectory_, current_state->getRobotModel());
-          if (cost < best.cost) {
-            best.valid = true;
-            best.trajectory = candidate.trajectory_;
-            best.start_joints = waypoint_joints[from];
-            best.end_joints = waypoint_joints[to];
-            best.cost = cost;
-            best.scene_generation = generation;
-          }
-        }
+            const auto & start_joints = start_candidates[start_index];
+            const auto & goal_joints = goal_candidates[goal_index];
 
-        // If RRTstar is not configured in the active MoveIt launch, retain a
-        // safe OMPL fallback rather than making the whole node unusable.
-        if (!best.valid) {
-          RCLCPP_WARN(
-            get_logger(), "RRTstar did not produce %zu -> %zu; trying RRTConnect fallback",
-            from, to);
-          move_group_->setPlannerId("RRTConnectkConfigDefault");
-          move_group_->setStartState(*start_state);
-          move_group_->setJointValueTarget(waypoint_joints[to]);
-          move_group_->setPlanningTime(MAX_PLAN_TIME);
-          for (int attempt = 0; attempt < MAX_PLAN_RETRIES && !best.valid; ++attempt) {
-            MoveGroup::Plan candidate;
-            if (move_group_->plan(candidate)) {
-              best.valid = true;
-              best.trajectory = candidate.trajectory_;
-              best.start_joints = waypoint_joints[from];
-              best.end_joints = waypoint_joints[to];
-              best.cost = trajectory_cost(candidate.trajectory_, current_state->getRobotModel());
-              best.scene_generation = generation;
+            RCLCPP_INFO(
+              get_logger(),
+              "Trying transfer %zu -> %zu using IK candidates %zu -> %zu",
+              from, to, start_index, goal_index);
+
+            auto start_state = std::make_shared<moveit::core::RobotState>(*current_state);
+            start_state->setJointGroupPositions(group, start_joints);
+            start_state->update();
+
+            // Candidate states were checked against the live MoveIt scene during
+            // IK generation. The actual planning request collision-checks both
+            // endpoints and every state along the generated trajectory.
+            move_group_->setStartState(*start_state);
+            if (!move_group_->setJointValueTarget(goal_joints)) {
+              RCLCPP_WARN(
+                get_logger(),
+                "MoveIt rejected goal candidate %zu for waypoint %zu",
+                goal_index, to);
+              continue;
+            }
+
+            move_group_->setPlanningPipelineId("move_group");
+            move_group_->setPlannerId("RRTstarkConfigDefault");
+            move_group_->setPlanningTime(GLOBAL_PLAN_TIME);
+            move_group_->setNumPlanningAttempts(1);
+
+            StoredGlobalPath pair_best;
+            for (int attempt = 0; attempt < GLOBAL_PLAN_CANDIDATES; ++attempt) {
+              if (scene_generation_.load() != generation || shutdown_requested_.load()) {
+                error = "Pose/collision scene changed during pre-planning; discarding candidates";
+                global_paths_valid_.store(false);
+                move_group_->setStartStateToCurrentState();
+                move_group_->setPlanningPipelineId("move_group");
+                move_group_->setPlannerId("RRTConnectkConfigDefault");
+                move_group_->setPlanningTime(MAX_PLAN_TIME);
+                move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+                return false;
+              }
+
+              MoveGroup::Plan candidate;
+              if (!move_group_->plan(candidate)) {
+                continue;
+              }
+
+              const double cost = trajectory_cost(
+                candidate.trajectory_, current_state->getRobotModel());
+              if (std::isfinite(cost) && cost < pair_best.cost) {
+                pair_best.valid = true;
+                pair_best.trajectory = candidate.trajectory_;
+                pair_best.start_joints = start_joints;
+                pair_best.end_joints = goal_joints;
+                pair_best.cost = cost;
+                pair_best.scene_generation = generation;
+              }
+            }
+
+            // One short RRTConnect fallback protects against RRTstar setup or
+            // convergence failures without multiplying fallback cost by three.
+            if (!pair_best.valid) {
+              RCLCPP_WARN(
+                get_logger(),
+                "RRTstar failed for %zu -> %zu using candidates %zu -> %zu; trying RRTConnect",
+                from, to, start_index, goal_index);
+
+              move_group_->setPlannerId("RRTConnectkConfigDefault");
+              move_group_->setPlanningTime(MAX_PLAN_TIME);
+              move_group_->setNumPlanningAttempts(1);
+
+              for (int attempt = 0;
+                   attempt < GLOBAL_CONNECT_FALLBACK_ATTEMPTS && !pair_best.valid;
+                   ++attempt)
+              {
+                if (scene_generation_.load() != generation || shutdown_requested_.load()) {
+                  error = "Pose/collision scene changed during RRTConnect fallback";
+                  global_paths_valid_.store(false);
+                  move_group_->setStartStateToCurrentState();
+                  move_group_->setPlanningPipelineId("move_group");
+                  move_group_->setPlannerId("RRTConnectkConfigDefault");
+                  move_group_->setPlanningTime(MAX_PLAN_TIME);
+                  move_group_->setNumPlanningAttempts(MAX_PLAN_ATTEMPT);
+                  return false;
+                }
+
+                MoveGroup::Plan candidate;
+                if (!move_group_->plan(candidate)) {
+                  continue;
+                }
+
+                const double cost = trajectory_cost(
+                  candidate.trajectory_, current_state->getRobotModel());
+                if (std::isfinite(cost)) {
+                  pair_best.valid = true;
+                  pair_best.trajectory = candidate.trajectory_;
+                  pair_best.start_joints = start_joints;
+                  pair_best.end_joints = goal_joints;
+                  pair_best.cost = cost;
+                  pair_best.scene_generation = generation;
+                }
+              }
+            }
+
+            // Restore the RRTstar settings for the next candidate pair.
+            move_group_->setPlannerId("RRTstarkConfigDefault");
+            move_group_->setPlanningTime(GLOBAL_PLAN_TIME);
+            move_group_->setNumPlanningAttempts(1);
+
+            if (pair_best.valid) {
+              best = std::move(pair_best);
+              selected_from = start_index;
+              selected_to = goal_index;
             }
           }
-          move_group_->setPlannerId("RRTstarkConfigDefault");
-          move_group_->setPlanningTime(GLOBAL_PLAN_TIME);
         }
 
         if (!best.valid) {
           RCLCPP_ERROR(
-            get_logger(), "Could not pre-plan global transfer %zu -> %zu", from, to);
+            get_logger(),
+            "Could not pre-plan global transfer %zu -> %zu after %zu IK pair attempts",
+            from, to, pair_attempts);
         } else {
           RCLCPP_INFO(
-            get_logger(), "Cached global transfer %zu -> %zu (cost %.3f)",
-            from, to, best.cost);
+            get_logger(),
+            "Cached global transfer %zu -> %zu using IK candidates %zu -> %zu (cost %.3f)",
+            from, to, selected_from, selected_to, best.cost);
         }
         new_paths[from][to] = std::move(best);
       }
@@ -1366,18 +1565,14 @@ private:
     move_group_->setGoalJointTolerance(JOINT_TOL);
 
     bool all_paths_valid = true;
-    for (std::size_t i = 0; i < 3; ++i) {
-      for (std::size_t j = 0; j < 3; ++j) {
+    for (std::size_t i = 0; i < waypoints.size(); ++i) {
+      for (std::size_t j = 0; j < waypoints.size(); ++j) {
         if (i != j && !new_paths[i][j].valid) {
           all_paths_valid = false;
         }
       }
     }
 
-    // Pose callbacks update the pose snapshot and scene generation while
-    // holding collision_scene_mutex_. Taking the same lock here closes the
-    // race where a new pose arrives between the final version check and cache
-    // activation.
     {
       std::lock_guard<std::mutex> scene_lock(collision_scene_mutex_);
       if (scene_generation_.load() != generation) {
@@ -1396,6 +1591,16 @@ private:
         scene_invalidated_.store(false);
       }
     }
+
+    const double elapsed_seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - planning_started).count();
+    RCLCPP_INFO(
+      get_logger(),
+      "Global pre-planning completed in %.2f s (budget: %zu IK pairs/edge, "
+      "%d RRTstar plans/pair at %.1f s each)",
+      elapsed_seconds, MAX_GLOBAL_IK_PAIRS_PER_EDGE,
+      GLOBAL_PLAN_CANDIDATES, GLOBAL_PLAN_TIME);
+
     if (all_paths_valid) {
       RCLCPP_INFO(get_logger(), "All six directed global transfer paths are ready");
       error.clear();
@@ -1678,7 +1883,12 @@ private:
     std::vector<double> start_joints;
     {
       std::lock_guard<std::mutex> paths_lock(global_paths_mutex_);
-      start_joints = global_waypoint_joints_[static_cast<std::size_t>(from)];
+      if (from != to) {
+        start_joints = global_paths_[static_cast<std::size_t>(from)]
+                                    [static_cast<std::size_t>(to)].start_joints;
+      } else {
+        start_joints = global_waypoint_joints_[static_cast<std::size_t>(from)];
+      }
     }
 
     RCLCPP_INFO(
@@ -1718,84 +1928,122 @@ private:
     const geometry_msgs::msg::Pose & target,
     const moveit::core::RobotState & current)
   {
-    // A copy of the current state has not worked out where its links are yet
-    // (frames read before this are identity), so do that first
     moveit::core::RobotState seed(current);
     seed.updateLinkTransforms();
 
     const auto * group = seed.getJointModelGroup(move_group_->getName());
+    if (!group) {
+      RCLCPP_ERROR(get_logger(), "IK failed: planning group '%s' not found", move_group_->getName().c_str());
+      return {};
+    }
+
     const auto & joints = group->getActiveJointModels();
     std::vector<double> start;
     seed.copyJointGroupPositions(group, start);
 
-    // The solver wants the pose in the robot model's root frame, not base
     const auto & p = target.position;
     const auto & o = target.orientation;
     const Eigen::Isometry3d in_base =
-      Eigen::Translation3d(p.x, p.y, p.z) * Eigen::Quaterniond(o.w, o.x, o.y, o.z).normalized();
+      Eigen::Translation3d(p.x, p.y, p.z) *
+      Eigen::Quaterniond(o.w, o.x, o.y, o.z).normalized();
     const Eigen::Isometry3d in_model = seed.getFrameTransform("base") * in_base;
 
-    std::vector<std::pair<double, std::vector<double>>> found;   // (travel, joints)
+    // Each entry stores the movement/posture cost and its joint vector.
+    std::vector<std::pair<double, std::vector<double>>> found;
+    std::size_t ik_failures = 0;
+    std::size_t bounds_rejections = 0;
+    std::size_t posture_rejections = 0;
+    std::size_t scene_rejections = 0;
+
     for (int i = 0; i < IK_SOLVES; ++i) {
       moveit::core::RobotState state(seed);
       if (i > 0) {
         state.setToRandomPositions(group);
       }
-      if (!state.setFromIK(group, in_model, move_group_->getEndEffectorLink(), IK_TIMEOUT)) {
+
+      if (!state.setFromIK(
+          group, in_model, move_group_->getEndEffectorLink(), IK_TIMEOUT))
+      {
+        ++ik_failures;
         continue;
       }
 
-      // Recalculate link transforms after applying the IK solution.
-      // posture_penalty() accesses these transforms below.
-      state.update();
-
       std::vector<double> q;
       state.copyJointGroupPositions(group, q);
-
       double travel = 0.0;
+
       for (std::size_t j = 0; j < q.size(); ++j) {
         const double nearest = start[j] + std::remainder(q[j] - start[j], 2.0 * M_PI);
         const auto & bounds = joints[j]->getVariableBounds()[0];
         if (!bounds.position_bounded_ ||
-          (nearest >= bounds.min_position_ && nearest <= bounds.max_position_))
+            (nearest >= bounds.min_position_ && nearest <= bounds.max_position_))
         {
           q[j] = nearest;
         }
-        const std::string joint_name = joints[j]->getName();
-        const bool wrist = joint_name.find("wrist_") != std::string::npos;
+
+        const bool wrist = joints[j]->getName().find("wrist_") != std::string::npos;
         travel += (wrist ? WRIST_JOINT_WEIGHT : 1.0) * std::abs(q[j] - start[j]);
       }
 
-      // Reject waypoint configurations whose elbow proxy is too close to the
-      // floor. Remaining solutions are ranked with soft height and elbow costs.
+      // Evaluate exactly the joint vector that will be returned.
+      state.setJointGroupPositions(group, q);
+      state.update();
+
+      if (!state.satisfiesBounds(group)) {
+        ++bounds_rejections;
+        continue;
+      }
+
       const double posture = posture_penalty(state);
       if (!std::isfinite(posture)) {
+        ++posture_rejections;
         continue;
       }
       travel += posture;
 
-      // Different starts often give the same configuration
+      // Random seeds often converge to the same IK branch. Deduplicate before
+      // making an expensive service round trip to MoveIt's state validator.
       const bool seen = std::any_of(
-        found.begin(), found.end(), [&q](const auto & f) {
+        found.begin(), found.end(), [&q](const auto & candidate) {
           for (std::size_t j = 0; j < q.size(); ++j) {
-            if (std::abs(f.second[j] - q[j]) > 1e-3) {
+            if (std::abs(candidate.second[j] - q[j]) > 1e-3) {
               return false;
             }
           }
           return true;
         });
-      if (!seen) {
-        found.emplace_back(travel, q);
+      if (seen) {
+        continue;
       }
+
+      std::string collision_reason;
+      if (!is_robot_state_valid(state, collision_reason)) {
+        ++scene_rejections;
+        RCLCPP_DEBUG(
+          get_logger(), "Rejected IK candidate %d by MoveIt: %s",
+          i, collision_reason.c_str());
+        continue;
+      }
+
+      found.emplace_back(travel, q);
     }
 
     std::sort(
       found.begin(), found.end(),
       [](const auto & a, const auto & b) {return a.first < b.first;});
+
     std::vector<std::vector<double>> solutions;
-    for (auto & f : found) {
-      solutions.push_back(std::move(f.second));
+    solutions.reserve(found.size());
+    for (auto & candidate : found) {
+      solutions.push_back(std::move(candidate.second));
     }
+
+    RCLCPP_INFO(
+      get_logger(),
+      "IK summary: attempts=%d, IK failures=%zu, bounds rejects=%zu, "
+      "posture rejects=%zu, scene rejects=%zu, safe solutions=%zu",
+      IK_SOLVES, ik_failures, bounds_rejections, posture_rejections,
+      scene_rejections, solutions.size());
     return solutions;
   }
 

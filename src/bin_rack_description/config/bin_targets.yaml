@@ -1,0 +1,26 @@
+# Bin insertion targets in the bin_rack frame (metres).
+# Frame origin: centre of base-plate underside. +Z up, +Y toward bin openings (the robot side),
+# +X along width (facing the bins, +X is to your LEFT).
+# row 0 = top row, col 0 = most negative X (your RIGHT when facing the bins).
+#
+# Lower bins are covered by the bin above; entry is through the 35.4 mm front slot
+# (front-lip top -> underside of bin above).
+#   slot_centre : centre of that slot on the bins' front face
+#   opening     : target for the magnet face, 12 mm past the front face along the insertion axis
+#   floor       : centre of the bin's inner floor
+# insertion_quat (x,y,z,w): tool +Z points INTO the bin, 10 deg below horizontal;
+#   tool +Y horizontal along the rack, tool +X roughly up. Matches calculate_approach_pose
+#   (approach = target - retract_dist * tool_z), so retract_dist backs straight out of the slot.
+bin_rack:
+  slot_height_m: 0.0354
+  insertion_quat: [0.541675, 0.541675, -0.454519, 0.454519]
+  bins:
+    bin_r0_c0: {row: 0, col: 0, opening: [-0.1067, 0.0847, 0.3562], slot_centre: [-0.1067, 0.0965, 0.3583], floor: [-0.1067, 0.0505, 0.3162]}
+    bin_r0_c1: {row: 0, col: 1, opening: [0.0, 0.0847, 0.3562], slot_centre: [0.0, 0.0965, 0.3583], floor: [0.0, 0.0505, 0.3162]}
+    bin_r0_c2: {row: 0, col: 2, opening: [0.1067, 0.0847, 0.3562], slot_centre: [0.1067, 0.0965, 0.3583], floor: [0.1067, 0.0505, 0.3162]}
+    bin_r1_c0: {row: 1, col: 0, opening: [-0.1067, 0.0847, 0.2952], slot_centre: [-0.1067, 0.0965, 0.2973], floor: [-0.1067, 0.0505, 0.2552]}
+    bin_r1_c1: {row: 1, col: 1, opening: [0.0, 0.0847, 0.2952], slot_centre: [0.0, 0.0965, 0.2973], floor: [0.0, 0.0505, 0.2552]}
+    bin_r1_c2: {row: 1, col: 2, opening: [0.1067, 0.0847, 0.2952], slot_centre: [0.1067, 0.0965, 0.2973], floor: [0.1067, 0.0505, 0.2552]}
+    bin_r2_c0: {row: 2, col: 0, opening: [-0.1067, 0.0847, 0.2342], slot_centre: [-0.1067, 0.0965, 0.2363], floor: [-0.1067, 0.0505, 0.1942]}
+    bin_r2_c1: {row: 2, col: 1, opening: [0.0, 0.0847, 0.2342], slot_centre: [0.0, 0.0965, 0.2363], floor: [0.0, 0.0505, 0.1942]}
+    bin_r2_c2: {row: 2, col: 2, opening: [0.1067, 0.0847, 0.2342], slot_centre: [0.1067, 0.0965, 0.2363], floor: [0.1067, 0.0505, 0.1942]}
