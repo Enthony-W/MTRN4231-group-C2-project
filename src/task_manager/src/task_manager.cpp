@@ -66,6 +66,21 @@ TaskManager::TaskManager()
   detections_sub_ = create_subscription<Detections>(
     topic, 10, [this](Detections::SharedPtr msg) { latest_detections_ = msg; });
 
+  // Workspace guard (webcam 2 watching the global ArUco marker area). The
+  // manipulator stops the arm itself; here the state machine just pauses so
+  // the aborted goal is retried instead of ending the task in ERROR
+  const auto guard_topic = declare_parameter(
+    "workspace_guard_topic", std::string("/workspace_guard/stop"));
+  declare_parameter("workspace_guard_timeout", 0.5);
+  guard_last_msg_ = now();
+  guard_sub_ = create_subscription<std_msgs::msg::Bool>(
+    guard_topic, rclcpp::QoS(1).reliable().transient_local(),
+    [this](std_msgs::msg::Bool::SharedPtr msg) {
+      guard_seen_ = true;
+      guard_stop_ = msg->data;
+      guard_last_msg_ = now();
+    });
+
   // RViz only: fake both cameras so the whole loop can be tested without them
   use_sim_ = declare_parameter("use_sim", false);
   if (use_sim_) {
@@ -77,8 +92,44 @@ TaskManager::TaskManager()
   RCLCPP_INFO(get_logger(), "Task manager started in state %s", toString(ur5e_state_).c_str());
 }
 
+bool TaskManager::guardStopActive() const
+{
+  if (!guard_seen_) {
+    return false;   // no guard running; the manipulator decides if that is OK
+  }
+  const double timeout = get_parameter("workspace_guard_timeout").as_double();
+  if (timeout > 0.0 && (now() - guard_last_msg_).seconds() > timeout) {
+    return true;
+  }
+  return guard_stop_;
+}
+
 void TaskManager::tick()
 {
+  if (ur5e_state_ == State::DONE || ur5e_state_ == State::ERROR) {
+    return;
+  }
+
+  if (guardStopActive()) {
+    if (!paused_) {
+      paused_ = true;
+      RCLCPP_WARN(
+        get_logger(), "PAUSED in %s: workspace guard reports a person in the work area",
+        toString(ur5e_state_).c_str());
+    }
+    // A goal in flight is aborted by the manipulator with "SAFETY STOP";
+    // runGoal() reads that after resuming and sends the goal again
+    return;
+  }
+  if (paused_) {
+    paused_ = false;
+    // Restart the state's timeouts, and only trust camera images taken
+    // after the person has left
+    state_entered_ = now();
+    arrived_at_ = now();
+    RCLCPP_WARN(get_logger(), "RESUMING %s: work area clear", toString(ur5e_state_).c_str());
+  }
+
   State next = ur5e_state_;
 
   switch (ur5e_state_) {
@@ -304,6 +355,17 @@ TaskManager::GoalStatus TaskManager::runGoal(
     if (result.code != rclcpp_action::ResultCode::SUCCEEDED ||
       !result.result || !result.result->success)
     {
+      // Stopped by the workspace guard: not a failure. Pause, and the
+      // state sends the same goal again once the area is clear
+      if (result.result &&
+        result.result->message.find("SAFETY STOP") != std::string::npos)
+      {
+        RCLCPP_WARN(
+          get_logger(), "%s interrupted by the workspace guard; will retry: %s",
+          what.c_str(), result.result->message.c_str());
+        paused_ = true;
+        return GoalStatus::IN_PROGRESS;
+      }
       RCLCPP_ERROR(
         get_logger(), "%s request failed: %s", what.c_str(),
         result.result ? result.result->message.c_str() : "no result");

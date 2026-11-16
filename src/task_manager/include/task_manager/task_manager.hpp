@@ -10,6 +10,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/static_transform_broadcaster.h"
 #include "tf2_ros/transform_listener.h"
@@ -28,6 +29,12 @@
  *     (vision_msgs/Detection3DArray in the tray frame).
  *  5. Pick one, return to the observation pose and re-detect to verify, then
  *     place it in the bin for its type. Repeat until the tray is empty.
+ *
+ * Workspace guard: while /workspace_guard/stop is true (webcam 2 sees a
+ * person's arm inside the global ArUco marker area) or its heartbeat is lost,
+ * the state machine pauses. The manipulator halts the arm itself and aborts
+ * the goal with "SAFETY STOP"; that is not treated as a failure - once the
+ * area is clear the current state resumes and its goal is sent again.
  *
  * With use_sim, the node fakes both camera inputs (the tray transform and the
  * detections) so the whole loop can be tested in RViz without cameras.
@@ -95,6 +102,13 @@ private:
    *        when it was entered (for timeouts).
    */
   void transitionTo(State next);
+
+  /**
+   * @brief True while the workspace guard says the arm must not move: its
+   *        last message was true, or (once heard from) it has gone quiet for
+   *        longer than workspace_guard_timeout.
+   */
+  bool guardStopActive() const;
 
   /**
    * @brief Returns the name of @p state as a string, for logging.
@@ -291,6 +305,14 @@ private:
   std::shared_future<GoalHandle::WrappedResult> result_future_;
 
   rclcpp::TimerBase::SharedPtr timer_;
+
+  /// Workspace guard: stop flag from webcam 2, when it was last heard from,
+  /// and whether the state machine is paused because of it.
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_sub_;
+  bool guard_seen_{false};
+  bool guard_stop_{false};
+  rclcpp::Time guard_last_msg_;
+  bool paused_{false};
 
   /// RViz only: fakes the overhead camera (tray transform) and wrist camera.
   bool use_sim_;

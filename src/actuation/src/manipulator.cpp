@@ -19,6 +19,7 @@
 
 #include <Eigen/Geometry>
 
+#include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/float32.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -163,6 +164,8 @@ public:
     observe_pose_subscriber_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         "/observe_pose", rclcpp::QoS(10),
         std::bind(&Manipulator::observe_pose_callback, this, std::placeholders::_1));
+
+    setup_workspace_guard();
   }
 
   void initialise_move_group()
@@ -369,6 +372,21 @@ private:
   std::atomic<bool> replan_requested_{false};
   std::atomic<bool> shutdown_requested_{false};
   std::atomic<bool> executing_motion_{false};
+
+  // Workspace guard (webcam 2 sees a person's arm in the ArUco marker area).
+  // begin_motion_if_scene_unchanged() refuses to start any motion while
+  // safety_stop_ is set; set_safety_stop() stops one already running.
+  std::atomic<bool> safety_stop_{false};
+  std::atomic<bool> guard_seen_{false};
+  std::atomic<bool> guard_says_stop_{true};
+  std::atomic<std::int64_t> guard_last_msg_ns_{0};
+  bool guard_required_{false};
+  double guard_timeout_s_{0.5};
+  std::string safety_reason_;
+  std::mutex safety_reason_mutex_;
+  rclcpp::CallbackGroup::SharedPtr guard_callback_group_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_subscriber_;
+  rclcpp::TimerBase::SharedPtr guard_watchdog_timer_;
   std::atomic<bool> executing_global_path_{false};
   std::atomic<bool> scene_invalidated_{false};
 
@@ -516,6 +534,11 @@ private:
     auto stop_action = [&](const std::string & message) {
       result->success = false;
       result->message = message;
+      // The task manager looks for "SAFETY STOP" to pause and retry
+      // instead of failing the whole task
+      if (safety_stop_.load() && message.find("SAFETY STOP") == std::string::npos) {
+        result->message = safety_stop_message() + " (" + message + ")";
+      }
 
       if (cancelled()) {
         goal_handle->canceled(result);
@@ -527,6 +550,11 @@ private:
     try {
       if (cancelled()) {
         stop_action("Goal cancelled before execution");
+        return;
+      }
+
+      if (safety_stop_.load()) {
+        stop_action(safety_stop_message());
         return;
       }
 
@@ -966,6 +994,133 @@ private:
     return true;
   }
 
+  // ------------------------------------------------------------------
+  // Workspace guard
+  // ------------------------------------------------------------------
+  template<typename T>
+  T param_or_declare(const std::string & name, const T & fallback)
+  {
+    // automatically_declare_parameters_from_overrides may already have
+    // declared it (when set from a launch file / YAML)
+    if (!has_parameter(name)) {
+      declare_parameter<T>(name, fallback);
+    }
+    return get_parameter(name).get_value<T>();
+  }
+
+  static std::int64_t steady_now_ns()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  void setup_workspace_guard()
+  {
+    const bool enabled = param_or_declare<bool>("workspace_guard_enabled", true);
+    const auto topic = param_or_declare<std::string>(
+      "workspace_guard_topic", "/workspace_guard/stop");
+    // true: the arm will not move until the guard has been heard from.
+    // false: the guard is optional, but once heard from, losing its
+    // heartbeat stops the arm.
+    guard_required_ = param_or_declare<bool>("workspace_guard_required", false);
+    guard_timeout_s_ = param_or_declare<double>("workspace_guard_timeout", 0.5);
+
+    if (!enabled) {
+      RCLCPP_WARN(get_logger(), "Workspace guard DISABLED (workspace_guard_enabled:=false)");
+      return;
+    }
+
+    // Own callback group so a stop is never queued behind other callbacks
+    guard_callback_group_ = create_callback_group(
+      rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = guard_callback_group_;
+
+    guard_subscriber_ = create_subscription<std_msgs::msg::Bool>(
+      topic, rclcpp::QoS(1).reliable().transient_local(),
+      [this](const std_msgs::msg::Bool::SharedPtr message) {
+        guard_says_stop_.store(message->data);
+        guard_last_msg_ns_.store(steady_now_ns());
+        guard_seen_.store(true);
+        evaluate_workspace_guard();
+      },
+      options);
+
+    guard_watchdog_timer_ = create_wall_timer(
+      std::chrono::milliseconds(100),
+      [this]() {evaluate_workspace_guard();},
+      guard_callback_group_);
+
+    if (guard_required_) {
+      set_safety_stop(true, "waiting for the workspace guard on " + topic);
+    }
+    RCLCPP_INFO(
+      get_logger(), "Workspace guard listening on %s (required: %s, timeout %.2f s)",
+      topic.c_str(), guard_required_ ? "yes" : "no", guard_timeout_s_);
+  }
+
+  void evaluate_workspace_guard()
+  {
+    if (!guard_seen_.load()) {
+      if (guard_required_) {
+        set_safety_stop(true, "no message from the workspace guard yet");
+      }
+      return;
+    }
+    const double age =
+      static_cast<double>(steady_now_ns() - guard_last_msg_ns_.load()) * 1e-9;
+    if (guard_timeout_s_ > 0.0 && age > guard_timeout_s_) {
+      set_safety_stop(true, "workspace guard heartbeat lost");
+    } else if (guard_says_stop_.load()) {
+      set_safety_stop(true, "human arm in the workspace (or guard not ready)");
+    } else {
+      set_safety_stop(false, "workspace clear");
+    }
+
+    // A stop that lands between begin_motion_if_scene_unchanged() and the
+    // trajectory actually starting would be missed by a single stop(), so
+    // keep stopping while a motion is still marked as executing
+    if (safety_stop_.load() && executing_motion_.load() && move_group_) {
+      move_group_->stop();
+    }
+  }
+
+  void set_safety_stop(bool stop, const std::string & reason)
+  {
+    // Set without waiting for any lock, so a stop takes effect at once
+    const bool previous = safety_stop_.exchange(stop);
+    if (previous == stop) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(safety_reason_mutex_);
+      safety_reason_ = reason;
+    }
+    if (stop) {
+      if (executing_motion_.load() && move_group_) {
+        move_group_->stop();
+      }
+      RCLCPP_ERROR(get_logger(), "SAFETY STOP: %s - halting the arm", reason.c_str());
+      // Barrier: a motion that passed the check in
+      // begin_motion_if_scene_unchanged() just before the flag was set has
+      // marked itself executing by the time this lock is free - stop it too
+      {
+        std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+      }
+      if (executing_motion_.load() && move_group_) {
+        move_group_->stop();
+      }
+    } else {
+      RCLCPP_WARN(get_logger(), "Safety stop cleared: %s - motion allowed again", reason.c_str());
+    }
+  }
+
+  std::string safety_stop_message()
+  {
+    std::lock_guard<std::mutex> lock(safety_reason_mutex_);
+    return "SAFETY STOP (workspace guard): " + safety_reason_;
+  }
+
   void request_replanning()
   {
     replan_requested_.store(true);
@@ -1000,6 +1155,10 @@ private:
     // incrementing scene_generation_. Setting executing_motion_ under this lock
     // closes the check-to-execute race: a later update will stop the motion.
     std::lock_guard<std::mutex> lock(collision_scene_mutex_);
+    if (safety_stop_.load()) {
+      error = "SAFETY STOP (workspace guard): refusing to start a motion";
+      return false;
+    }
     if (scene_generation_.load() != expected_generation) {
       error = "Collision scene changed after planning; refusing to execute the stale trajectory";
       return false;

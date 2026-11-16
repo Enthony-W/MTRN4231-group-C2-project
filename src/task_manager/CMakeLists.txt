@@ -15,6 +15,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(vision_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 add_executable(task_manager
   src/main.cpp
@@ -35,6 +36,7 @@ ament_target_dependencies(task_manager
   tf2_ros
   tf2_geometry_msgs
   vision_msgs
+  std_msgs
 )
 
 install(TARGETS

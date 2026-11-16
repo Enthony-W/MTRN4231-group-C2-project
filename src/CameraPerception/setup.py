@@ -27,6 +27,7 @@ setup(
             'video_source = fastener_detector.video_source_node:main',
             'detector = fastener_detector.detector_node:main',
             'gui = fastener_detector.gui_node:main',
+            'workspace_guard = fastener_detector.workspace_guard_node:main',
         ],
     },
 )

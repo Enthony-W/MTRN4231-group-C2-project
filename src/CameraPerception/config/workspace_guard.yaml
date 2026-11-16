@@ -1,0 +1,54 @@
+# Workspace guard: stops the arm when webcam 2 sees a person's arm inside the
+# area marked out by the global ArUco markers.
+# Change live:  ros2 param set /workspace_guard <name> <value>
+# Keep floats written with a decimal point (1.0, not 1).
+# workspace_guard.launch.py arguments (source, image_topic, zone_marker_ids,
+# show_window) override the values here - set those on the launch line.
+
+workspace_guard:
+  ros__parameters:
+    # ---- camera ----
+    source: "camera:2"       # webcam 2. Also camera:/dev/video2 or a video file
+    image_topic: ""          # set (e.g. /overhead_camera/image_raw) to use a
+                             # topic instead, when another node owns webcam 2
+    width: 640
+    height: 480
+    camera_fps: 15.0
+    max_width: 960
+
+    # ---- output ----
+    stop_topic: /workspace_guard/stop   # std_msgs/Bool, true = do not move
+    publish_rate: 10.0       # Hz heartbeat; the manipulator stops if it goes quiet
+    stale_timeout_s: 0.5     # no camera frame this long -> STOP
+    publish_annotated: true  # ~/annotated_image/compressed (view in rqt_image_view)
+    show_window: false       # also open an OpenCV window ('r' = reset)
+
+    # ---- zone (the global ArUco markers) ----
+    aruco_dictionary: auto   # or e.g. DICT_4X4_50 - faster and avoids false ids
+    zone_marker_ids: ""      # e.g. "0 1 2 3"; "" = every marker webcam 2 sees.
+                             # Listing them is safer: a stray marker can't
+                             # change the zone, and a missing one -> STOP
+    zone_margin_px: 0        # grow (+) / shrink (-) the zone, pixels
+    marker_memory_s: 0.0     # forget a marker not seen this long (0 = never),
+                             # so a hand over a marker doesn't drop the zone
+    stop_if_no_zone: true    # STOP until all the zone markers have been seen
+
+    # ---- arm detection: skin colour (YCrCb) + change from background ----
+    skin_cr_min: 135
+    skin_cr_max: 180
+    skin_cb_min: 80
+    skin_cb_max: 135
+    skin_y_min: 40
+    use_background: true
+    bg_diff_thresh: 25.0
+    bg_learn_rate: 0.02
+    bg_warmup_frames: 15
+    min_blob_frac: 0.004     # smallest arm blob, fraction of the zone area
+    min_blob_px: 250         # ... and in pixels
+
+    # ---- decision ----
+    trigger_frames: 2        # frames in a row with an arm -> STOP
+    clear_seconds: 1.0       # no arm this long -> moving allowed again
+    latch: false             # true: stay stopped until
+                             #   ros2 service call /workspace_guard/reset std_srvs/srv/Trigger
+    enabled: true
