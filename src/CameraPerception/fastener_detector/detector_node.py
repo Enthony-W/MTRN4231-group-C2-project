@@ -10,7 +10,7 @@ Publishes:   ~/detections       vision_msgs/Detection2DArray (if installed)
                                 angle, and distance/pose if
                                 aruco_marker_length_m is set
 
-detect_every (default 10): only look for parts on every Nth frame. The
+detect_every: only look for parts on every Nth frame. The
 annotated video still runs at full rate, showing the most recent results;
 detections / detections_json are published only when a check runs.
 
@@ -21,7 +21,9 @@ Backends
                Class names in the model should be hex_screw, hex_bolt,
                washer (synonyms like "bolt", "screw" are mapped).
 
-Every field of ClassifierParams is a ROS parameter and can be tuned live:
+Defaults: config/camera_perception.yaml (fastener_detector:, aruco:,
+classifier: sections). Every field of ClassifierParams is a ROS parameter
+and can be tuned live:
   ros2 param set /fastener_detector thread_ripple_thresh 0.012
 or with rqt_reconfigure.
 """
@@ -39,6 +41,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
+from . import settings
 from .aruco import ArucoDetector, ArucoParams, draw_markers
 from .classifier import (ALL_CLASSES, ClassifierParams, CountSmoother,
                          Detection, FastenerClassifier, HEX_BOLT, HEX_SCREW,
@@ -88,16 +91,15 @@ class YoloBackend:
 class DetectorNode(Node):
     def __init__(self):
         super().__init__('fastener_detector')
-        self.declare_parameter('backend', 'classical')
-        self.declare_parameter('yolo_model', '')
-        self.declare_parameter('yolo_conf', 0.4)
-        self.declare_parameter('yolo_device', '')
-        self.declare_parameter('publish_debug_mask', False)
-        self.declare_parameter('detect_every', 10)
-        self.declare_parameter('smooth_checks', 5)
+        # every default comes from config/camera_perception.yaml
+        cfg = settings.node_params('fastener_detector')
+        for name in ('backend', 'yolo_model', 'yolo_conf', 'yolo_device',
+                     'publish_debug_mask', 'detect_every', 'smooth_checks',
+                     'jpeg_quality'):
+            self.declare_parameter(name, cfg[name])
         self.aparams = ArucoParams()
-        for name, field in self._ARUCO_MAP.items():
-            self.declare_parameter(name, getattr(self.aparams, field))
+        for name, field in settings.ARUCO_ROS_NAMES.items():
+            self.declare_parameter(name, cfg[name])
             cur = getattr(self.aparams, field)
             setattr(self.aparams, field,
                     type(cur)(self.get_parameter(name).value))
@@ -144,7 +146,8 @@ class DetectorNode(Node):
                 'vision_msgs not installed: only ~/detections_json will be '
                 'published (sudo apt install ros-$ROS_DISTRO-vision-msgs)')
         self.get_logger().info(
-            f'fastener_detector ready (backend={self.backend_name})')
+            f'fastener_detector ready (backend={self.backend_name}, '
+            f'{settings.summary()})')
 
     # -------------------------------------------------------------- #
     @property
@@ -166,10 +169,7 @@ class DetectorNode(Node):
                 f'could not load YOLO model "{path}" ({e}); '
                 'falling back to classical backend')
 
-    _ARUCO_MAP = {'aruco_enabled': 'enabled', 'aruco_dictionary': 'dictionary',
-                  'aruco_marker_length_m': 'marker_length_m',
-                  'camera_fx': 'fx', 'camera_fy': 'fy',
-                  'camera_cx': 'cx', 'camera_cy': 'cy'}
+    _ARUCO_MAP = settings.ARUCO_ROS_NAMES
 
     def _on_params(self, params):
         reload = False
@@ -250,7 +250,9 @@ class DetectorNode(Node):
             self.pub_annot.publish(cv2_to_imgmsg(annotated, msg.header.stamp,
                                                  msg.header.frame_id))
         if self.pub_annot_jpg.get_subscription_count() > 0:
-            self.pub_annot_jpg.publish(to_jpeg_msg(annotated, msg.header))
+            self.pub_annot_jpg.publish(to_jpeg_msg(
+                annotated, msg.header,
+                int(self.get_parameter('jpeg_quality').value)))
         if not run:
             return        # results unchanged: nothing new to publish
         mask = self.classifier.last_mask
@@ -260,7 +262,9 @@ class DetectorNode(Node):
                 self.pub_mask.publish(cv2_to_imgmsg(mask, msg.header.stamp,
                                                     msg.header.frame_id))
             if self.pub_mask_jpg.get_subscription_count() > 0:
-                self.pub_mask_jpg.publish(to_jpeg_msg(mask, msg.header))
+                self.pub_mask_jpg.publish(to_jpeg_msg(
+                    mask, msg.header,
+                    int(self.get_parameter('jpeg_quality').value)))
 
         counts = {c: 0 for c in ALL_CLASSES}
         items = []

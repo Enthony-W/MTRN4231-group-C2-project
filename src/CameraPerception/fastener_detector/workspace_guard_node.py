@@ -7,6 +7,8 @@ arm inside the area marked out by the global ArUco markers.
 The detection itself is in workspace_guard.py (zone from the markers, skin
 colour + background change for the arm, debounce, fail-safe).
 
+Settings: config/camera_perception.yaml (workspace_guard: section).
+
 Camera
   source       'camera:2' (default) / 'camera:/dev/video2' / a video file.
                The node opens the camera itself.
@@ -49,6 +51,7 @@ from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import Bool, Header, String
 from std_srvs.srv import Trigger
 
+from . import settings
 from .aruco import ArucoParams, draw_markers
 from .image_utils import imgmsg_to_bgr, to_jpeg_msg
 from .video_source_node import open_capture
@@ -57,7 +60,7 @@ from .workspace_guard import GuardParams, WorkspaceGuard, draw_guard, parse_ids
 STOP_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                       durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
-# ROS name -> ArucoParams field
+# ROS name -> ArucoParams field (the guard only uses the dictionary)
 _ARUCO_MAP = {'aruco_dictionary': 'dictionary'}
 
 
@@ -65,28 +68,25 @@ class WorkspaceGuardNode(Node):
     def __init__(self):
         super().__init__('workspace_guard')
         dp = self.declare_parameter
-        dp('source', 'camera:2')
-        dp('image_topic', '')
-        dp('width', 640)
-        dp('height', 480)
-        dp('camera_fps', 15.0)
-        dp('max_width', 960)
-        dp('stop_topic', '/workspace_guard/stop')
-        dp('publish_rate', 10.0)          # Hz, heartbeat on the stop topic
-        dp('stale_timeout_s', 0.5)        # no new frame this long -> STOP
-        dp('publish_annotated', True)
-        dp('show_window', False)          # also show an OpenCV window
-        dp('aruco_dictionary', 'auto')
+        # every default comes from config/camera_perception.yaml
+        # (camera:, aruco: and workspace_guard: sections)
+        cfg = settings.node_params('workspace_guard')
+        for name in ('source', 'image_topic', 'width', 'height',
+                     'camera_fps', 'max_width', 'fallback_fps', 'frame_id',
+                     'stop_topic', 'publish_rate', 'stale_timeout_s',
+                     'status_period_s', 'publish_annotated', 'jpeg_quality',
+                     'show_window', 'camera_retry_s', 'aruco_dictionary'):
+            dp(name, cfg[name])
 
         self.gparams = GuardParams()
         for f in fields(GuardParams):
             v = getattr(self.gparams, f.name)
             if f.name == 'zone_marker_ids':
-                dp(f.name, '')            # "0 1 2 3"; '' = every marker
+                dp(f.name, cfg[f.name])   # "0 1 2 3"; '' = every marker
                 self.gparams.zone_marker_ids = parse_ids(
                     self.get_parameter(f.name).value)
             else:
-                dp(f.name, v)
+                dp(f.name, cfg[f.name])
                 setattr(self.gparams, f.name,
                         type(v)(self.get_parameter(f.name).value))
         self.aparams = ArucoParams(
@@ -116,7 +116,9 @@ class WorkspaceGuardNode(Node):
         self.add_on_set_parameters_callback(self._on_params)
         rate = max(1.0, float(self.get_parameter('publish_rate').value))
         self.create_timer(1.0 / rate, self._heartbeat)
-        self.create_timer(0.5, self._publish_status)
+        self.create_timer(
+            max(0.05, float(self.get_parameter('status_period_s').value)),
+            self._publish_status)
 
         topic = str(self.get_parameter('image_topic').value)
         if topic:
@@ -127,6 +129,7 @@ class WorkspaceGuardNode(Node):
             self._thread = threading.Thread(target=self._camera_loop,
                                             daemon=True)
             self._thread.start()
+        self.get_logger().info(settings.summary())
         self._publish_stop()
 
     # -------------------------------------------------------------- #
@@ -188,7 +191,8 @@ class WorkspaceGuardNode(Node):
                     self._set_state(True, f'camera error: {e}')
                     self.get_logger().error(str(e), throttle_duration_sec=5.0)
                     cap = None
-                    time.sleep(1.0)
+                    time.sleep(max(0.1, float(
+                        self.get_parameter('camera_retry_s').value)))
                     continue
             ok, frame = cap.read()
             if not ok:
@@ -202,7 +206,8 @@ class WorkspaceGuardNode(Node):
                 continue
             self._process(frame)
             if not want.startswith('camera:'):
-                time.sleep(1.0 / 30.0)
+                time.sleep(1.0 / max(1.0, float(
+                    self.get_parameter('fallback_fps').value)))
         if cap is not None:
             cap.release()
 
@@ -239,8 +244,10 @@ class WorkspaceGuardNode(Node):
             out = draw_guard(draw_markers(frame.copy(), markers), res)
             if self.img_pub.get_subscription_count() > 0:
                 hdr = Header(stamp=self.get_clock().now().to_msg(),
-                             frame_id='workspace_guard')
-                self.img_pub.publish(to_jpeg_msg(out, hdr, 75))
+                             frame_id=str(
+                                 self.get_parameter('frame_id').value))
+                self.img_pub.publish(to_jpeg_msg(
+                    out, hdr, int(self.get_parameter('jpeg_quality').value)))
             if show:
                 cv2.imshow('workspace guard', out)
                 key = cv2.waitKey(1) & 0xFF

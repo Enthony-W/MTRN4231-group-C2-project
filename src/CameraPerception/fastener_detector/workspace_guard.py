@@ -38,38 +38,40 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from . import settings
 from .aruco import ArucoDetector, ArucoParams, Marker
 
-ZONE_OK_COLOUR = (0, 200, 0)        # BGR
-ZONE_ALERT_COLOUR = (0, 0, 255)
-ARM_COLOUR = (0, 165, 255)
+ZONE_OK_COLOUR = settings.colour('zone_ok')          # B, G, R
+ZONE_ALERT_COLOUR = settings.colour('zone_alert')
+ARM_COLOUR = settings.colour('arm')
 
 
 @dataclass
+@settings.defaults_from('workspace_guard')
 class GuardParams:
-    enabled: bool = True
+    enabled: bool
     # ---- zone ----
-    zone_marker_ids: List[int] = field(default_factory=list)  # [] = any
-    zone_margin_px: int = 0          # grow (+) or shrink (-) the zone
-    marker_memory_s: float = 0.0     # forget a marker unseen this long; 0 = never
-    stop_if_no_zone: bool = True     # fail safe until the markers are found
+    zone_marker_ids: List[int]  # [] = any
+    zone_margin_px: int  # grow (+) or shrink (-) the zone
+    marker_memory_s: float  # forget a marker unseen this long; 0 = never
+    stop_if_no_zone: bool  # fail safe until the markers are found
     # ---- arm detection ----
     # YCrCb skin box (works for most skin tones under indoor light)
-    skin_cr_min: int = 135
-    skin_cr_max: int = 180
-    skin_cb_min: int = 80
-    skin_cb_max: int = 135
-    skin_y_min: int = 40             # ignore very dark pixels
-    use_background: bool = True      # also require a change from background
-    bg_diff_thresh: float = 25.0     # how different from background (0-255)
-    bg_learn_rate: float = 0.02      # 0..1, how fast the background adapts
-    bg_warmup_frames: int = 15       # frames used to learn the first background
-    min_blob_frac: float = 0.004     # of the zone area
-    min_blob_px: int = 250           # absolute floor, pixels
+    skin_cr_min: int
+    skin_cr_max: int
+    skin_cb_min: int
+    skin_cb_max: int
+    skin_y_min: int  # ignore very dark pixels
+    use_background: bool  # also require a change from background
+    bg_diff_thresh: float  # how different from background (0-255)
+    bg_learn_rate: float  # 0..1, how fast the background adapts
+    bg_warmup_frames: int  # frames used to learn the first background
+    min_blob_frac: float  # of the zone area
+    min_blob_px: int  # absolute floor, pixels
     # ---- decision ----
-    trigger_frames: int = 2          # consecutive arm frames -> STOP
-    clear_seconds: float = 1.0       # no arm for this long -> clear
-    latch: bool = False              # stay stopped until reset()
+    trigger_frames: int  # consecutive arm frames -> STOP
+    clear_seconds: float  # no arm for this long -> clear
+    latch: bool  # stay stopped until reset()
 
 
 @dataclass

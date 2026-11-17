@@ -1,14 +1,16 @@
 """Publishes frames from a webcam or a video file.
 
-Parameters (all can be changed at runtime, e.g. by the GUI):
+Parameters - defaults in config/camera_perception.yaml (camera:,
+video_source: and fastener_detector.source); all can be changed at runtime:
   source      ''                 -> idle, nothing published
               'camera:0'         -> webcam index 0
               'camera:/dev/video2' -> webcam by device path
               '/path/to/clip.mp4'  -> video file
   loop        restart a video file when it ends            (default True)
   paused      hold the current frame                       (default False)
-  fps         publish rate; 0 = file's native rate / 30 for cameras
+  fps         publish rate; 0 = file's native rate / fallback_fps for cameras
   width/height requested camera resolution, 0 = driver default
+  camera_fps  frame rate asked of a webcam, 0 = its default
   max_width   frames wider than this are scaled down before publishing
               (0 = never). Keeps ROS image traffic small.
   frame_id    header frame id
@@ -32,6 +34,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
+from . import settings
 from .image_utils import cv2_to_imgmsg
 
 
@@ -63,14 +66,12 @@ def open_capture(source: str):
 class VideoSourceNode(Node):
     def __init__(self):
         super().__init__('video_source')
-        self.declare_parameter('source', '')
-        self.declare_parameter('loop', True)
+        # every default comes from config/camera_perception.yaml
+        cfg = settings.node_params('video_source')
+        for name in ('source', 'loop', 'fps', 'width', 'height', 'frame_id',
+                     'max_width', 'fallback_fps', 'camera_fps'):
+            self.declare_parameter(name, cfg[name])
         self.declare_parameter('paused', False)
-        self.declare_parameter('fps', 0.0)
-        self.declare_parameter('width', 0)
-        self.declare_parameter('height', 0)
-        self.declare_parameter('frame_id', 'camera')
-        self.declare_parameter('max_width', 1280)
         self._pub_times = deque()
 
         self.pub = self.create_publisher(Image, '~/image_raw',
@@ -85,17 +86,20 @@ class VideoSourceNode(Node):
         self.frame_count = 0
         self.last_frame = None
         self.timer = None
-        self.period = 1.0 / 30.0
+        self.period = 1.0 / self._fallback_fps()
 
         self.add_on_set_parameters_callback(self._on_params)
-        self._set_timer(1.0 / 30.0)
+        self._set_timer(self.period)
         self.create_timer(0.5, self._publish_status)
-        self.get_logger().info('video_source ready')
+        self.get_logger().info(f'video_source ready ({settings.summary()})')
+
+    def _fallback_fps(self) -> float:
+        return max(1.0, float(self.get_parameter('fallback_fps').value))
 
     # -------------------------------------------------------------- #
     def _on_params(self, params):
         for p in params:
-            if p.name in ('source', 'width', 'height', 'fps'):
+            if p.name in ('source', 'width', 'height', 'fps', 'camera_fps'):
                 # reopen from the timer, never block inside this callback
                 self.reopen_needed = True
             if p.name == 'source' and p.value and \
@@ -146,6 +150,9 @@ class VideoSourceNode(Node):
             if w > 0 and h > 0:
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            cam_fps = float(self.get_parameter('camera_fps').value)
+            if cam_fps > 0:
+                self.cap.set(cv2.CAP_PROP_FPS, cam_fps)
             # always hand out the newest frame, never a queued old one
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self.get_logger().info(
@@ -157,8 +164,13 @@ class VideoSourceNode(Node):
         fps = float(self.get_parameter('fps').value)
         if fps <= 0:
             native = self.cap.get(cv2.CAP_PROP_FPS)
-            fps = native if (not self.is_camera and 1 <= native <= 240) \
-                else 30.0
+            cam_fps = float(self.get_parameter('camera_fps').value)
+            if not self.is_camera and 1 <= native <= 240:
+                fps = native
+            elif self.is_camera and cam_fps > 0:
+                fps = cam_fps
+            else:
+                fps = self._fallback_fps()
         self._set_timer(1.0 / fps)
         self.get_logger().info(f'opened {source} @ {fps:.1f} fps')
 

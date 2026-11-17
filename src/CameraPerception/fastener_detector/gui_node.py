@@ -10,8 +10,9 @@ a virtual machine. Results are still published to ROS for other nodes:
                                                   (if vision_msgs is installed)
   /fastener_detector/annotated_image/compressed   sensor_msgs/CompressedImage
 
-The node is called "fastener_detector", so the classifier settings in
-config/detector_params.yaml apply and can be changed live, e.g.
+All defaults come from config/camera_perception.yaml (camera:, aruco:,
+fastener_detector:, classifier:, gui: sections). The node is called
+"fastener_detector", so the settings can also be changed live, e.g.
   ros2 param set /fastener_detector thread_ripple_thresh 0.012
 """
 import glob
@@ -45,6 +46,7 @@ from .aruco import (DICTIONARIES, ArucoDetector, ArucoParams,
 from .classifier import (ALL_CLASSES, CLASS_COLOURS, TARGET_CLASSES,
                          ClassifierParams, CountSmoother, FastenerClassifier,
                          draw_detections)
+from . import settings
 from .image_utils import to_jpeg_msg
 from .video_shrink import needs_shrink, shrink_video, video_size
 from .video_source_node import open_capture
@@ -115,28 +117,19 @@ def bgr_to_qpixmap(bgr: np.ndarray, size: QtCore.QSize) -> QtGui.QPixmap:
 class FastenerRosNode(Node):
     def __init__(self):
         super().__init__('fastener_detector')
-        self.declare_parameter('backend', 'classical')
-        self.declare_parameter('yolo_model', '')
-        self.declare_parameter('yolo_conf', 0.4)
-        self.declare_parameter('yolo_device', '')
-        self.declare_parameter('detect_every', 10)
-        self.declare_parameter('width', 640)
-        self.declare_parameter('height', 480)
-        # ask the webcam for this frame rate (0 = its default). Fewer frames
-        # is less for VirtualBox passthrough to push through
-        self.declare_parameter('camera_fps', 15.0)
-        self.declare_parameter('max_width', 960)
-        self.declare_parameter('shrink_videos', True)
-        self.declare_parameter('smooth_checks', 5)
+        # every default comes from config/camera_perception.yaml
+        cfg = settings.node_params('fastener_detector')
+        for name in ('backend', 'yolo_model', 'yolo_conf', 'yolo_device',
+                     'detect_every', 'width', 'height', 'camera_fps',
+                     'max_width', 'fallback_fps', 'frame_id', 'shrink_videos',
+                     'smooth_checks', 'source', 'jpeg_quality'):
+            self.declare_parameter(name, cfg[name])
         # ArUco markers
         self.aparams = ArucoParams()
-        for name, value in (('aruco_enabled', True),
-                            ('aruco_dictionary', 'auto'),
-                            ('aruco_marker_length_m', 0.0),
-                            ('camera_fx', 0.0), ('camera_fy', 0.0),
-                            ('camera_cx', 0.0), ('camera_cy', 0.0)):
-            self.declare_parameter(name, value)
+        for name in settings.ARUCO_ROS_NAMES:
+            self.declare_parameter(name, cfg[name])
         self._load_aruco_params()
+        self.get_logger().info(settings.summary())
 
         self.cparams = ClassifierParams()
         for name, value in self.cparams.as_dict().items():
@@ -164,10 +157,7 @@ class FastenerRosNode(Node):
                 self.get_logger().error(f'YOLO model "{path}" failed: {e}; '
                                         'using classical backend')
 
-    _ARUCO_MAP = {'aruco_enabled': 'enabled', 'aruco_dictionary': 'dictionary',
-                  'aruco_marker_length_m': 'marker_length_m',
-                  'camera_fx': 'fx', 'camera_fy': 'fy',
-                  'camera_cx': 'cx', 'camera_cy': 'cy'}
+    _ARUCO_MAP = settings.ARUCO_ROS_NAMES
 
     def _load_aruco_params(self):
         for ros_name, field in self._ARUCO_MAP.items():
@@ -219,11 +209,13 @@ class FastenerRosNode(Node):
                 self.pub_jpg.get_subscription_count() > 0:
             header = Header()
             header.stamp = self.get_clock().now().to_msg()
-            header.frame_id = 'camera'
+            header.frame_id = str(self.get_parameter('frame_id').value)
         if self.pub_det is not None:
             self.pub_det.publish(DetectorNode._to_vision_msgs(dets, header))
         if self.pub_jpg.get_subscription_count() > 0:
-            self.pub_jpg.publish(to_jpeg_msg(annotated, header))
+            self.pub_jpg.publish(to_jpeg_msg(
+                annotated, header,
+                int(self.get_parameter('jpeg_quality').value)))
         return data
 
 
@@ -231,10 +223,10 @@ class FastenerRosNode(Node):
 # Worker: read -> skip -> detect -> draw, off the GUI thread
 # ---------------------------------------------------------------------- #
 # a grab() quicker than this returned a frame that was already queued up
-STALE_GRAB_S = 0.004
+STALE_GRAB_S = float(settings.get('gui', 'stale_grab_s'))
 # ...but never skip more than this many in a row (some drivers always
 # return instantly)
-MAX_STALE_RUN = 8
+MAX_STALE_RUN = int(settings.get('gui', 'max_stale_run'))
 
 
 class Worker(QtCore.QObject):
@@ -365,7 +357,8 @@ class Worker(QtCore.QObject):
     def _run_file(self, cap):
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         native = cap.get(cv2.CAP_PROP_FPS)
-        fps = native if 1 <= native <= 240 else 30.0
+        fps = native if 1 <= native <= 240 else \
+            max(1.0, float(self.ros.get_parameter('fallback_fps').value))
         pos = 0          # index of the next frame in the source
         done_count = 0
         rate_t, rate_n, proc_rate = time.monotonic(), 0, 0.0
@@ -826,9 +819,36 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
 
         self.refresh_cameras()
+        self._apply_config_source()
         self._mode_changed()
 
     # ---------------- source controls ----------------
+    @staticmethod
+    def _cam_key(src: str) -> str:
+        """'camera:0' and 'camera:/dev/video0' -> '0'."""
+        dev = src[len('camera:'):] if src.startswith('camera:') else src
+        m = re.fullmatch(r'(?:/dev/video)?(\d+)', dev)
+        return m.group(1) if m else dev
+
+    def _apply_config_source(self):
+        """Pre-select fastener_detector.source from the settings file."""
+        src = str(self.ros.get_parameter('source').value).strip()
+        if not src:
+            return
+        if src.startswith('camera:'):
+            want = self._cam_key(src)
+            for i in range(self.cam_combo.count()):
+                if self._cam_key(self.cam_combo.itemData(i) or '') == want:
+                    self.cam_combo.setCurrentIndex(i)
+                    break
+            else:       # not discovered, but let the user try it anyway
+                self.cam_combo.addItem(f'{src} (from settings)', src)
+                self.cam_combo.setCurrentIndex(self.cam_combo.count() - 1)
+            self.rb_cam.setChecked(True)
+        else:
+            self.file_edit.setText(src)
+            self.rb_file.setChecked(True)
+
     def refresh_cameras(self):
         self.cam_combo.clear()
         cams = list_cameras()

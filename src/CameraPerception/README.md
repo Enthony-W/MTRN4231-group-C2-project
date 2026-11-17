@@ -2,6 +2,27 @@
 ### colcon build --packages-select fastener_detector
 ### source install/setup.bash
 ### ros2 launch fastener_detector fastener_detector.launch.py
+## Settings: one file
+
+**Every** camera-perception setting is in `config/camera_perception.yaml` -
+cameras, ArUco, the classifier, the workspace guard, GUI timing and drawing
+colours. The GUI, the headless nodes, both launch files and the tests all
+take their defaults from it (through `fastener_detector/settings.py`), and
+there are no other copies of the numbers in the code, so a change there
+changes it everywhere.
+
+* `camera:` and `aruco:` are shared by every node. To give one node a
+  different value, add the same key to that node's section (e.g. `width:
+  1280` under `workspace_guard:`).
+* Build with `colcon build --symlink-install` and an edit only needs a node
+  restart; otherwise run `colcon build` again after editing.
+* Launch arguments (`source:=...`) and `ros2 param set` still override the
+  file for one run.
+* Try settings without touching the file:
+  `export CAMERA_PERCEPTION_CONFIG=/path/to/my_settings.yaml`
+* Check what each node will get:
+  `python3 -m fastener_detector.settings` (run from this folder)
+
 ## Workspace guard (stops the arm when a person reaches in)
 
 Webcam 2 looks down on the cell. The area inside the global ArUco markers is
@@ -28,8 +49,8 @@ after the area is clear.
   `workspace_guard:=false` on the actuation launch to switch it off).
 * `task_manager` pauses while stopped and resends the interrupted goal when
   the area is clear, instead of going to ERROR.
-* Settings: `config/workspace_guard.yaml` (skin colour range, blob size,
-  debounce, latch, zone margin).
+* Settings: the `workspace_guard:` section of `config/camera_perception.yaml`
+  (skin colour range, blob size, debounce, latch, zone margin).
 * Tests: `python3 -m pytest test/test_workspace_guard.py -q`
 
 This is a vision aid, not a certified safety device: gloves, long sleeves or
