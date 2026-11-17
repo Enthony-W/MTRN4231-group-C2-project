@@ -231,7 +231,7 @@ workspace_guard:
                            # failed to open
 
   # ---- zone (the global ArUco markers) ----
-  zone_marker_ids: ""      # e.g. "0 1 2 3" or [0, 1, 2, 3]; "" = every
+  zone_marker_ids: "7, 8, 9, 10"      # e.g. "0 1 2 3" or [0, 1, 2, 3]; "" = every
                            # marker webcam 2 sees. Listing them is safer: a
                            # stray marker can't change the zone, and a
                            # missing one -> STOP
