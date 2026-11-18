@@ -98,7 +98,7 @@ constexpr double BASE_OPENING{0.10};
 constexpr int WAIT_TIME{2};
 
 // Defines electromagnet end-effector tip offset from tool0 frame
-constexpr double EE_OFFSET_Z{0.1};
+constexpr double EE_OFFSET_Z{0.13};
 
 class Manipulator : public rclcpp::Node
 {
