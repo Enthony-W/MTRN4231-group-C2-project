@@ -276,6 +276,12 @@ class WorkspaceGuardNode(Node):
                 log = self.get_logger().warn if stop \
                     else self.get_logger().info
                 log(('STOP: ' if stop else 'CLEAR: ') + reason)
+                # Loud, easy-to-spot announcement for testing the stop
+                if stop and reason.startswith('ARM IN ZONE'):
+                    log('#### HUMAN ARM DETECTED - STOP SIGNAL SENT on '
+                        f'{self.get_parameter("stop_topic").value} ####')
+                elif not stop and self._last_published:
+                    log('#### WORKSPACE CLEAR - RESUME SIGNAL SENT ####')
             self._last_published = stop
             self.stop_pub.publish(Bool(data=bool(stop)))
 
