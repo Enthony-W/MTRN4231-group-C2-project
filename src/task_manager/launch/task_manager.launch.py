@@ -1,6 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -30,21 +30,26 @@ def generate_launch_description():
     # (visualisation/config/cell_layout.yaml). Each frame is the magnet-face
     # target inside that bin's front slot, z along the angled approach (the
     # same for every bin and row), so the pose in it is identity. Which bin
-    # each type goes to: cell_layout.yaml bin_labels, or the control panel's
-    # Bins tab while running.
+    # each type goes to: the bin carrying the type's ArUco marker (read at
+    # every Start, markers chosen in the control panel's Bins tab); before the
+    # first scan, cell_layout.yaml bin_labels.
     in_bin = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     place_hex_screw_frame, place_hex_screw_pose = 'bin_0_place', in_bin
     place_hex_bolt_frame, place_hex_bolt_pose = 'bin_1_place', in_bin
     place_washer_frame, place_washer_pose = 'bin_2_place', in_bin
 
-    # Where the wrist camera reads the bins' ArUco tags: magnet face 0.12 m back
-    # out of the middle top bin (bin_1), facing the rack, rolled 180 deg about
-    # the tool axis (quaternion z = 1) so the camera, beside the magnet, is
-    # below it and looks up at the tags under the slots. [] = no scan.
-    # MVP: no bin tags - bins hold what cell_layout.yaml says. To read the
-    # tags again, use the commented pose (and run bin_tags.launch.py)
-    bin_scan_frame = 'bin_1'
-    bin_scan_pose = []   # [0.0, 0.0, -0.12, 0.0, 0.0, 1.0, 0.0]
+    # Bin scan (every Start, after the tray and rack are located): the wrist
+    # camera reads all 9 bins' ArUco markers at once (bin_tags.launch.py).
+    # It looks at bin_scan_target - the middle bin's marker, centred 30 mm
+    # below its slot on the front face, in the bin_rack frame - from in front
+    # of the rack, bin_scan_tilt_deg down from horizontal (straight on would
+    # put the wrist over the robot base). bin_scan_distance = camera to that
+    # marker in m; -1 = the same as above the tray (observe_height + the
+    # camera's 70 mm above the magnet face = 0.37 m)
+    bin_scan_frame = 'bin_rack'
+    bin_scan_target = [0.0, 0.0965, 0.2673]
+    bin_scan_tilt_deg = 45.0
+    bin_scan_distance = -1.0
 
     # Tray frame: the tray pose returned by the /locate_tray service (overhead
     # camera), with its origin at the tray centre, so the centre is [0, 0].
@@ -93,10 +98,17 @@ def generate_launch_description():
             'tray_mesh_yaw': 1.5707963,     # rad: tray mesh (long side along y) -> tray frame (x)
             'tick_period': 0.1,             # s between state machine steps
             'bin_place_suffix': '_place',
+            # auto = scan unless use_sim (the fake cameras have no bin markers)
+            'scan_bins': ParameterValue(PythonExpression([
+                "'", LaunchConfiguration('scan_bins'), "' == 'true' or ('",
+                LaunchConfiguration('scan_bins'), "' == 'auto' and '",
+                LaunchConfiguration('use_sim'), "' != 'true')"]), value_type=bool),
             'bin_scan_frame': bin_scan_frame,
-            # (not passed when empty: ROS cannot type an empty list)
-            **({'bin_scan_pose': bin_scan_pose} if bin_scan_pose else {}),
-            'scan_wait': 3.0,
+            'bin_scan_target': bin_scan_target,
+            'bin_scan_tilt_deg': bin_scan_tilt_deg,
+            'bin_scan_distance': bin_scan_distance,
+            'bin_scan_service': '/bin_tags/scan',
+            'bin_scan_timeout': 10.0,
             'locate_timeout': 10.0,
             'detect_timeout': 5.0,          # s, counted after settle_time
             # s at the observe pose before a wrist camera picture counts, so
@@ -120,6 +132,13 @@ def generate_launch_description():
             'use_sim',
             default_value='true',
             description='Fake the overhead and wrist cameras (for RViz without cameras)',
+        ),
+        DeclareLaunchArgument(
+            'scan_bins',
+            default_value='auto',
+            choices=['auto', 'true', 'false'],
+            description='Read the bins\' ArUco markers at Start (needs bin_tags.launch.py); '
+                        'false = bins from cell_layout.yaml; auto = true unless use_sim',
         ),
         DeclareLaunchArgument(
             'auto_start',

@@ -16,6 +16,7 @@
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/static_transform_broadcaster.h"
 #include "tf2_ros/transform_listener.h"
@@ -29,6 +30,10 @@
  *  2. The /locate_tray service takes a picture with the overhead camera, warps
  *     it top-down and returns the tray centre and yaw. The node publishes it
  *     as the tray frame (base_frame -> tray_frame, origin at the tray centre).
+ *     The same picture places the bin rack.
+ *  2b. On Start only: the wrist camera reads the bins' ArUco markers from the
+ *     bin scan pose (in front of the rack, looking down at it), and each type
+ *     is sent to the bin carrying its marker. A type's marker missing = ERROR.
  *  3. The observation pose is computed from that: above the tray centre at
  *     observe_height, tool down, turned to match the tray's yaw.
  *  4. The arm moves there and the wrist camera detects the fasteners up close
@@ -62,8 +67,8 @@ private:
   enum class State
   {
     IDLE,             // Moving to home_pose, clear of the overhead camera's view
-    SCANNING_BINS,    // Wrist camera reads the bin ArUco tags (skipped if no bin_scan_pose)
     LOCATING_TRAY,    // Waiting for the overhead camera's tray transform
+    SCANNING_BINS,    // Start only: wrist camera reads the bins' ArUco markers
     MOVING_TO_TRAY,   // Moving to the observation pose above the tray centre
     DETECTING,        // Reading the wrist camera and choosing a fastener to pick
     PICKING,          // Sending a MOVE_PICK goal to actuation and waiting for it
@@ -203,12 +208,26 @@ private:
   State handlePlacing();
 
   /**
-   * @brief SCANNING_BINS: moves to bin_scan_pose (in bin_scan_frame) so the
-   *        wrist camera can read the bins' ArUco tags, then waits scan_wait s.
-   * @return LOCATING_TRAY when done, or straight away if bin_scan_pose is empty
-   *         or the bin frames never appear (labels from cell_layout.yaml are used).
+   * @brief SCANNING_BINS (after LOCATING_TRAY, on Start only): moves the wrist
+   *        camera to the bin scan pose (binScanPose()), asks bin_tag_detector
+   *        (/bin_tags/scan) which marker is in each bin slot, and sends each
+   *        fastener type to the bin carrying its marker (/cell/bin_marker_types).
+   * @return MOVING_TO_TRAY when every type has a bin (or scan_bins is false),
+   *         ERROR if the pose can't be reached, the scan fails or a type's
+   *         marker is not seen.
    */
   State handleScanningBins();
+
+  /**
+   * @brief Bin scan pose of the magnet face, in base: the wrist camera
+   *        bin_scan_distance from bin_scan_target (middle bin's marker, in
+   *        bin_scan_frame), bin_scan_tilt_deg down from horizontal, looking at
+   *        the rack front with the picture upright.
+   */
+  std::optional<geometry_msgs::msg::PoseStamped> binScanPose();
+
+  /// Clears the bin scan's progress and returns @p next.
+  State finishScan(State next);
 
   /// /cell/bin_labels (JSON {"bin_0": "hex_screw", ...}) -> bin_for_type_
   void onBinLabels(const std_msgs::msg::String::SharedPtr msg);
@@ -414,8 +433,20 @@ private:
   /// else cell_layout.yaml). Overrides place_<type>_frame when present.
   std::map<std::string, std::string> bin_for_type_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bin_labels_sub_;
+  /// True once /cell/bin_labels has been received: a type with no bin is
+  /// then an error (not the place_<type>_frame fallback).
+  bool have_bin_labels_{false};
   /// SCANNING_BINS: set once the arm has reached the scan pose.
   bool scan_moved_{false};
+  /// Set by Start: LOCATING_TRAY goes on to SCANNING_BINS.
+  bool scan_pending_{false};
+  std::optional<geometry_msgs::msg::PoseStamped> scan_pose_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr scan_client_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture scan_future_;
+  rclcpp::Time scan_sent_at_{0, 0, RCL_ROS_TIME};
+  /// Fastener type -> bin marker id, from /cell/bin_marker_types.
+  std::map<std::string, int> marker_of_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr marker_types_sub_;
   /// TF for frames other than base/tray (the bin_<n> frames from scene_visualiser).
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

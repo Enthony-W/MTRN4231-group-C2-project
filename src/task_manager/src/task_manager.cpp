@@ -5,6 +5,8 @@
 #include <cmath>
 #include <regex>
 
+#include "tf2/LinearMath/Matrix3x3.h"
+#include "tf2/LinearMath/Transform.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 using namespace std::chrono_literals;
@@ -100,18 +102,42 @@ TaskManager::TaskManager()
     topic, 10, [this](Detections::SharedPtr msg) { latest_detections_ = msg; });
 
   // Bin frames (bin_0 ... from scene_visualiser) and what each bin holds
-  // (cell_layout.yaml, then the bins' ArUco tags read by the wrist camera)
+  // (cell_layout.yaml until the bins' ArUco markers are read, then the bin
+  // carrying each type's marker)
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
   bin_labels_sub_ = create_subscription<std_msgs::msg::String>(
     "/cell/bin_labels", rclcpp::QoS(1).transient_local(),
     [this](std_msgs::msg::String::SharedPtr msg) { onBinLabels(msg); });
 
-  // Scan pose for reading the bins' ArUco tags: [x, y, z, qx, qy, qz, qw] in
-  // bin_scan_frame. Empty = don't scan
-  declare_parameter("bin_scan_frame", std::string("bin_1"));
-  declare_parameter("bin_scan_pose", std::vector<double>{});
-  declare_parameter("scan_wait", 2.0);   // s at the scan pose for the tags to be read
+  // Bin scan (every Start, after the overhead camera has located the tray and
+  // rack): the wrist camera looks at all 9 bins' ArUco markers at once.
+  // The CAMERA is put bin_scan_distance from bin_scan_target (in
+  // bin_scan_frame: the middle bin's marker), looking at it from in front of
+  // the rack, bin_scan_tilt_deg down from horizontal. bin_scan_distance <= 0:
+  // the same camera distance as at the tray observe pose (observe_height +
+  // the camera's height above the magnet face, from TF)
+  declare_parameter("scan_bins", true);   // false = keep the cell_layout.yaml bins
+  declare_parameter("bin_scan_frame", std::string("bin_rack"));
+  declare_parameter("bin_scan_target", std::vector<double>{0.0, 0.0965, 0.2673});
+  declare_parameter("bin_scan_tilt_deg", 45.0);
+  declare_parameter("bin_scan_distance", -1.0);
+  declare_parameter("bin_scan_timeout", 10.0);   // s for the scan service to answer
+  scan_client_ = create_client<std_srvs::srv::Trigger>(
+    declare_parameter("bin_scan_service", std::string("/bin_tags/scan")));
+  // Marker id each type follows (control panel -> scene_visualiser)
+  marker_types_sub_ = create_subscription<std_msgs::msg::String>(
+    "/cell/bin_marker_types", rclcpp::QoS(1).transient_local(),
+    [this](std_msgs::msg::String::SharedPtr msg) {
+      static const std::regex entry("\"(\\w+)\"\\s*:\\s*(-?\\d+)");
+      std::map<std::string, int> ids;
+      for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
+        it != end; ++it)
+      {
+        ids[(*it)[1].str()] = std::stoi((*it)[2].str());
+      }
+      marker_of_ = ids;
+    });
   // Workspace guard (webcam 2 watching the global ArUco marker area). The
   // manipulator stops the arm itself; here the state machine just pauses so
   // the aborted goal is retried instead of ending the task in ERROR
@@ -137,6 +163,8 @@ TaskManager::TaskManager()
   // for "start" (or a test); true = sort straight away (tests, old scripts)
   if (!declare_parameter("auto_start", true)) {
     ur5e_state_ = State::READY;
+  } else {
+    scan_pending_ = true;   // starting straight away = a Start
   }
   for (const std::string type : FASTENER_TYPES) {sorted_[type] = 0;}
   state_pub_ = create_publisher<std_msgs::msg::String>(
@@ -293,6 +321,11 @@ void TaskManager::transitionTo(State next)
     stop_requested_ = false;
     stop_at_.reset();
     recovering_ = false;
+    // a bin scan cut short (abort, stop, error) starts from the move next time
+    scan_moved_ = false;
+    scan_pose_.reset();
+    scan_future_ = {};
+    scan_pending_ = false;
   }
   RCLCPP_INFO(
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
@@ -332,91 +365,204 @@ TaskManager::State TaskManager::handleIdle()
   }
   switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", false)) {
     case GoalStatus::IN_PROGRESS: return State::IDLE;
-    case GoalStatus::SUCCEEDED:   return State::SCANNING_BINS;
+    case GoalStatus::SUCCEEDED:   return State::LOCATING_TRAY;
     case GoalStatus::FAILED:      return retryOrError(State::IDLE, "home");
   }
   return State::ERROR;
 }
 
+std::optional<geometry_msgs::msg::PoseStamped> TaskManager::binScanPose()
+{
+  const auto frame = get_parameter("bin_scan_frame").as_string();
+  const auto target = get_parameter("bin_scan_target").as_double_array();
+  if (target.size() != 3) {
+    RCLCPP_ERROR(get_logger(), "Set bin_scan_target to [x, y, z] in %s", frame.c_str());
+    return std::nullopt;
+  }
+  tf2::Transform rack, tcp_cam;
+  try {
+    tf2::fromMsg(
+      tf_buffer_->lookupTransform(base_frame_, frame, tf2::TimePointZero).transform, rack);
+    tf2::fromMsg(
+      tf_buffer_->lookupTransform(
+        get_parameter("tcp_frame").as_string(), get_parameter("camera_frame").as_string(),
+        tf2::TimePointZero).transform, tcp_cam);
+  } catch (const tf2::TransformException & e) {
+    RCLCPP_ERROR(get_logger(), "Bin scan pose: %s", e.what());
+    return std::nullopt;
+  }
+  // Camera distance from the markers: as at the tray observe pose unless set
+  double dist = get_parameter("bin_scan_distance").as_double();
+  if (dist <= 0.0) {
+    dist = get_parameter("observe_height").as_double() - tcp_cam.getOrigin().z();
+  }
+  const double tilt = get_parameter("bin_scan_tilt_deg").as_double() * M_PI / 180.0;
+  const tf2::Matrix3x3 & R = rack.getBasis();
+  const tf2::Vector3 rack_x = R.getColumn(0), rack_y = R.getColumn(1), rack_z = R.getColumn(2);
+  const tf2::Vector3 marker = rack * tf2::Vector3(target[0], target[1], target[2]);
+  // Camera axes (optical): z = viewing direction, towards the rack and down;
+  // x = picture right = the operator's right facing the bins (rack -x); y = z x x
+  const tf2::Vector3 view = -(std::cos(tilt) * rack_y + std::sin(tilt) * rack_z).normalized();
+  const tf2::Vector3 right = -rack_x;
+  const tf2::Vector3 down = view.cross(right);
+  const tf2::Matrix3x3 cam_basis(
+    right.x(), down.x(), view.x(),
+    right.y(), down.y(), view.y(),
+    right.z(), down.z(), view.z());
+  const tf2::Transform cam(cam_basis, marker - dist * view);
+  // The goal is the magnet face (TCP); the camera hangs off it on the tool
+  const tf2::Transform tcp = cam * tcp_cam.inverse();
+
+  geometry_msgs::msg::PoseStamped pose;
+  pose.header.frame_id = base_frame_;
+  pose.header.stamp = now();
+  tf2::toMsg(tcp, pose.pose);
+  RCLCPP_INFO(
+    get_logger(), "Bin scan pose: camera %.3f m from the middle marker, %.0f deg down; "
+    "magnet at (%.3f, %.3f, %.3f)", dist, tilt * 180.0 / M_PI,
+    pose.pose.position.x, pose.pose.position.y, pose.pose.position.z);
+  return pose;
+}
+
 TaskManager::State TaskManager::handleScanningBins()
 {
-  if (get_parameter("bin_scan_pose").as_double_array().empty()) {
-    return State::LOCATING_TRAY;
+  if (!get_parameter("scan_bins").as_bool()) {
+    scan_pending_ = false;
+    return State::MOVING_TO_TRAY;
   }
+
+  // 1. Move so the wrist camera sees every bin's marker
   if (!scan_moved_) {
-    // The bin frames come from scene_visualiser; wait for them, then scan
-    const auto scan_frame = get_parameter("bin_scan_frame").as_string();
-    if (!tf_buffer_->canTransform(base_frame_, scan_frame, tf2::TimePointZero)) {
-      if (timedOut("locate_timeout")) {
-        RCLCPP_WARN(
-          get_logger(), "No %s frame (is scene_visualiser running?): not scanning bin tags",
-          scan_frame.c_str());
-        return State::LOCATING_TRAY;
+    if (!scan_pose_) {
+      if (!tf_buffer_->canTransform(
+          base_frame_, get_parameter("bin_scan_frame").as_string(), tf2::TimePointZero))
+      {
+        if (timedOut("locate_timeout")) {
+          RCLCPP_ERROR(
+            get_logger(), "Bin scan: no %s frame (rack not located; is scene_visualiser "
+            "running?)", get_parameter("bin_scan_frame").as_string().c_str());
+          return State::ERROR;
+        }
+        return State::SCANNING_BINS;
       }
-      return State::SCANNING_BINS;
+      scan_pose_ = binScanPose();
+      if (!scan_pose_) {
+        return State::ERROR;
+      }
     }
-    auto scan = poseFromParams("bin_scan");
-    if (scan) {
-      scan = toBaseFrame(*scan);
-    }
-    if (!scan) {
-      return State::ERROR;
-    }
-    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan, 0.0, "bin scan", false)) {
+    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan_pose_, 0.0, "bin scan", false)) {
       case GoalStatus::IN_PROGRESS:
         return State::SCANNING_BINS;
       case GoalStatus::SUCCEEDED:
         scan_moved_ = true;
         arrived_at_ = now();
         return State::SCANNING_BINS;
-      case GoalStatus::FAILED:
-        // Not worth stopping for: carry on with the labels we already have
-        if (retryOrError(State::SCANNING_BINS, "bin scan") == State::ERROR) {
-          RCLCPP_WARN(
-            get_logger(), "Could not reach the bin scan pose: using the current bin labels");
-          return State::LOCATING_TRAY;
+      case GoalStatus::FAILED: {
+          const auto next = retryOrError(State::SCANNING_BINS, "bin scan move");
+          if (next == State::ERROR) {
+            RCLCPP_ERROR(
+              get_logger(), "Could not reach the bin scan pose (try another "
+              "bin_scan_tilt_deg / bin_scan_distance)");
+            return finishScan(State::ERROR);
+          }
+          return next;
         }
-        return State::SCANNING_BINS;
     }
   }
-  if ((now() - arrived_at_).seconds() < get_parameter("scan_wait").as_double()) {
+
+  // 2. Ask bin_tag_detector which marker is in each slot
+  if (!scan_future_.valid()) {
+    if (!scan_client_->service_is_ready()) {
+      if ((now() - arrived_at_).seconds() > get_parameter("bin_scan_timeout").as_double()) {
+        RCLCPP_ERROR(
+          get_logger(), "Bin scan: %s not available (is bin_tags.launch.py running?)",
+          scan_client_->get_service_name());
+        return finishScan(State::ERROR);
+      }
+      return State::SCANNING_BINS;
+    }
+    scan_future_ = scan_client_->async_send_request(
+      std::make_shared<std_srvs::srv::Trigger::Request>()).share();
+    scan_sent_at_ = now();
     return State::SCANNING_BINS;
   }
-  scan_moved_ = false;
-  for (const std::string type : FASTENER_TYPES) {
-    const auto it = bin_for_type_.find(type);
-    RCLCPP_INFO(
-      get_logger(), "  %s -> %s", type.c_str(),
-      it != bin_for_type_.end() ? it->second.c_str() :
-      (get_parameter("place_" + type + "_frame").as_string() + " (no bin label)").c_str());
+  if (scan_future_.wait_for(0s) != std::future_status::ready) {
+    if ((now() - scan_sent_at_).seconds() > get_parameter("bin_scan_timeout").as_double()) {
+      scan_client_->prune_pending_requests();
+      RCLCPP_ERROR(get_logger(), "Bin scan: no answer from %s", scan_client_->get_service_name());
+      return finishScan(State::ERROR);
+    }
+    return State::SCANNING_BINS;
   }
-  return State::LOCATING_TRAY;
+  const auto response = scan_future_.get();
+  if (!response->success) {
+    RCLCPP_ERROR(get_logger(), "Bin scan failed: %s", response->message.c_str());
+    return finishScan(State::ERROR);
+  }
+
+  // 3. Every type's marker must be in a bin, or stop
+  static const std::regex entry("\"(bin_\\d+)\"\\s*:\\s*(\\d+)");
+  std::map<int, std::string> bin_of_marker;
+  for (std::sregex_iterator it(response->message.begin(), response->message.end(), entry), end;
+    it != end; ++it)
+  {
+    bin_of_marker[std::stoi((*it)[2].str())] = (*it)[1].str();
+  }
+  if (marker_of_.empty()) {
+    RCLCPP_ERROR(
+      get_logger(), "Bin scan: no marker list for the types (/cell/bin_marker_types; "
+      "is scene_visualiser running?)");
+    return finishScan(State::ERROR);
+  }
+  std::map<std::string, std::string> next;
+  std::string missing;
+  for (const std::string type : FASTENER_TYPES) {
+    const auto id = marker_of_.find(type);
+    const auto bin = id == marker_of_.end() ? bin_of_marker.end() : bin_of_marker.find(id->second);
+    if (bin == bin_of_marker.end()) {
+      missing += (missing.empty() ? "" : ", ") + type + " (marker " +
+        (id == marker_of_.end() ? std::string("none set") : std::to_string(id->second)) + ")";
+    } else {
+      next[type] = bin->second;
+    }
+  }
+  if (!missing.empty()) {
+    RCLCPP_ERROR(
+      get_logger(), "Bin scan: no bin found for %s - check the bins and their markers "
+      "(Bins tab), then Start again. Seen: %s", missing.c_str(), response->message.c_str());
+    return finishScan(State::ERROR);
+  }
+  bin_for_type_ = next;
+  have_bin_labels_ = true;
+  for (const std::string type : FASTENER_TYPES) {
+    RCLCPP_INFO(
+      get_logger(), "  %s -> %s (marker %d)", type.c_str(), next[type].c_str(), marker_of_[type]);
+  }
+  return finishScan(State::MOVING_TO_TRAY);
+}
+
+TaskManager::State TaskManager::finishScan(State next)
+{
+  scan_moved_ = false;
+  scan_pose_.reset();
+  scan_future_ = {};
+  scan_pending_ = false;
+  return next;
 }
 
 void TaskManager::onBinLabels(const std_msgs::msg::String::SharedPtr msg)
 {
   static const std::regex entry("\"(bin_\\d+)\"\\s*:\\s*\"([^\"]*)\"");
   std::map<std::string, std::string> next;
-  std::vector<std::string> empty_bins;   // in bin order (top row first)
   for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end; it != end; ++it) {
     if (!(*it)[2].str().empty()) {
       next[(*it)[2].str()] = (*it)[1].str();
-    } else {
-      empty_bins.push_back((*it)[1].str());
     }
   }
-  // A type with no bin (e.g. its tag was not read, and the bin cell_layout.yaml
-  // gave it now has another type's tag) goes to the first empty bin, so two
-  // types never share a bin
-  for (const std::string type : FASTENER_TYPES) {
-    if (next.count(type) == 0 && !empty_bins.empty()) {
-      next[type] = empty_bins.front();
-      empty_bins.erase(empty_bins.begin());
-      RCLCPP_WARN(
-        get_logger(), "No bin labelled %s: using empty bin %s", type.c_str(), next[type].c_str());
-    }
-  }
+  // A type with no bin (its marker was not in the last scan) is not placed
+  // anywhere: PLACING stops with an error
   bin_for_type_ = next;
+  have_bin_labels_ = true;
 }
 
 TaskManager::State TaskManager::handleLocatingTray()
@@ -523,7 +669,8 @@ TaskManager::State TaskManager::handleLocatingTray()
     get_logger(), "Tray found, observing from (%.3f, %.3f, %.3f)",
     observe_pose_.pose.position.x, observe_pose_.pose.position.y,
     observe_pose_.pose.position.z);
-  return State::MOVING_TO_TRAY;
+  // Start: read the bins' markers before the first pick (the rack is located now)
+  return scan_pending_ ? State::SCANNING_BINS : State::MOVING_TO_TRAY;
 }
 
 TaskManager::State TaskManager::handleMovingToTray()
@@ -648,6 +795,12 @@ TaskManager::State TaskManager::handlePlacing()
   // which bin holds this type: an identity pose in that bin's place frame is
   // the target (from scene_visualiser)
   const auto tagged = bin_for_type_.find(target_.label);
+  if (have_bin_labels_ && tagged == bin_for_type_.end()) {
+    RCLCPP_ERROR(
+      get_logger(), "No bin for %s (its marker was not in the last bin scan) - "
+      "the part is still on the magnet", target_.label.c_str());
+    return State::ERROR;
+  }
   if (bin && tagged != bin_for_type_.end()) {
     bin->header.frame_id = tagged->second + get_parameter("bin_place_suffix").as_string();
     bin->pose = geometry_msgs::msg::Pose();
@@ -1128,6 +1281,7 @@ void TaskManager::onCommand(
     return refuse("busy (" + toString(ur5e_state_) + ") - stop first");
   } else if (cmd == "start") {
     failed_picks_ = 0;
+    scan_pending_ = true;
     transitionTo(State::IDLE);
     res->message = "sorting started";
   } else if (cmd == "locate") {

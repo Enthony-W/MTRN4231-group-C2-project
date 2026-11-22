@@ -1,12 +1,13 @@
 """Simulated wrist camera for testing bin_tag_detector without hardware.
 
-Draws the ArUco tag of each bin (sim_tags: 'bin index:tag id') where the
-real camera would see it, using TF for the camera and bin poses, and
-publishes it as the wrist camera image + camera_info. The tags sit on the
-bin's front face, below its slot.
+Draws the ArUco marker of each bin (sim_tags: 'bin index:marker id') where
+the real camera would see it, using TF for the camera and bin poses, and
+publishes it as the wrist camera image + camera_info. The markers sit
+upright on the bins' front faces (rack front), 30 mm below each slot.
 
-Default layout puts the washer tag on bin_0 and the screw tag on bin_2
-(swapped from cell_layout.yaml), so the robot should follow the tags.
+Default layout: markers 20-28, with 22 (washer by default) on bin_0 and 20
+(hex_screw) on bin_2 - swapped from cell_layout.yaml, so the robot should
+follow the markers.
 """
 import cv2
 import numpy as np
@@ -39,11 +40,11 @@ class SimWristCamera(Node):
         p('camera_info_topic', '/wrist/color/camera_info')
         p('camera_frame', 'wrist_camera_optical')
         p('bin_frame_prefix', 'bin_')
-        p('sim_tags', '0:22, 1:21, 2:20')     # bin index : tag id
-        p('tag_size_m', 0.020)
-        # tag centre in the bin frame (x points down, z into the bin): 30 mm
-        # below the slot, on the bin's front face
-        p('tag_offset_m', [0.030, 0.0, -0.012])
+        p('sim_tags', '0:22, 1:21, 2:20, 3:23, 4:24, 5:25, 6:26, 7:27, 8:28')  # bin : marker id
+        p('tag_size_m', 0.030)
+        # marker centre in the bin frame (as bin_tag_detector's tag_offset_m)
+        p('tag_offset_m', [0.0295, 0.0, -0.0068])
+        p('rack_frame', 'bin_rack')   # markers stand upright in this frame's x-z plane
         p('dictionary', 'DICT_4X4_50')
         p('width', 640)
         p('height', 480)
@@ -95,17 +96,20 @@ class SimWristCamera(Node):
         s = float(self.get_parameter('tag_size_m').value) / 2.0
         off = np.array(self.get_parameter('tag_offset_m').value, float)
         prefix = self.get_parameter('bin_frame_prefix').value
+        R_rack = self.transform(cam, self.get_parameter('rack_frame').value)
+        if R_rack is None:
+            R_rack = np.eye(4)
+        up, left = R_rack[:3, 2], R_rack[:3, 0]   # rack +z, rack +x (viewer's left)
         for bin_i, tag_id in self.tags.items():
             T = self.transform(cam, f'{prefix}{bin_i}')     # bin -> camera
             if T is None:
                 continue
             marker, bfrac = self.marker_image(tag_id)
             sb = s * (1 + 2 * bfrac)                       # incl. white border
-            # printed upright: tag up = -x (bin x points down), tag right
-            # (seen from the front, looking along +z) = -y
-            local = [off + [-sb, sb, 0], off + [-sb, -sb, 0],
-                     off + [sb, -sb, 0], off + [sb, sb, 0]]     # TL TR BR BL
-            pts_cam = [T[:3, :3] @ p + T[:3, 3] for p in local]
+            c = T[:3, :3] @ off + T[:3, 3]
+            # printed upright on the front face, seen from in front of the rack
+            pts_cam = [c + sb * up + sb * left, c + sb * up - sb * left,
+                       c - sb * up - sb * left, c - sb * up + sb * left]   # TL TR BR BL
             if min(p[2] for p in pts_cam) < 0.05:
                 continue                                   # behind / too close
             uv = np.array([(self.K @ (p / p[2]))[:2] for p in pts_cam], np.float32)

@@ -34,6 +34,15 @@
     place_pullback: 0.0
     top_row_from_above: false
     # Fastener type in each bin: index = row * 3 + col, row 0 = top,
-    # col 0 = most negative rack x. "" = empty. The bins' ArUco tags
-    # (bin_tags.launch.py) override these when they are read.
+    # col 0 = most negative rack x. "" = empty. Only used until the bins'
+    # ArUco markers are read (bin scan at every Start); then each type goes
+    # to the bin carrying its marker.
     bin_labels: ["hex_screw", "hex_bolt", "washer", "", "", "", "", "", ""]
+    # Bin ArUco marker (DICT_4X4_50, ids 20-28, 30 mm, in each bin's label
+    # holder) that each type follows. Start-up values only: the control
+    # panel's Bins tab changes them and saves them to marker_file, which
+    # wins from then on (delete the file to go back to these)
+    marker_hex_screw: 20
+    marker_hex_bolt: 21
+    marker_washer: 22
+    marker_file: "~/.ros/c2_bin_markers.yaml"

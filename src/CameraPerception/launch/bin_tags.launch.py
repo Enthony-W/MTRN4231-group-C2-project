@@ -1,13 +1,15 @@
-"""Bin ArUco tags -> what each storage bin holds.
+"""Bin ArUco markers -> which marker is in which bin slot (/bin_tags/scan).
 
 Real wrist camera:   ros2 launch fastener_detector bin_tags.launch.py
+                     (reads the Windows stream fastenercam, :8082, like the GUI)
 Simulated camera:    ros2 launch fastener_detector bin_tags.launch.py use_sim:=true
+Scan by hand:        ros2 service call /bin_tags/scan std_srvs/srv/Trigger
 Watch it:            rqt_image_view /bin_tag_detector/annotated_image
-Result:              ros2 topic echo /cell/bin_tags
+Result:              ros2 topic echo /cell/bin_markers
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -19,31 +21,42 @@ def generate_launch_description():
         'image_topic': image_topic,
         'camera_info_topic': info_topic,
         'camera_frame': 'wrist_camera_optical',
-        'tag_size_m': 0.020,              # printed black square side - MEASURE
+        'tag_size_m': 0.030,              # printed black square side - MEASURE
         'dictionary': 'DICT_4X4_50',
-        # tag centre in its bin's frame (x down, z into the bin): stick each
-        # tag 30 mm below its bin's slot, centred, on the front face
-        'tag_offset_m': [0.030, 0.0, -0.012],
+        # marker centre in its bin's frame: centred in the label holder,
+        # 30 mm below the slot centre, on the front face
+        'tag_offset_m': [0.0295, 0.0, -0.0068],
     }
     return LaunchDescription([
         DeclareLaunchArgument('use_sim', default_value='false',
-                              description='Draw the tags with a simulated wrist camera'),
+                              description='Draw the markers with a simulated wrist camera'),
+        DeclareLaunchArgument('source', default_value='camera:http://localhost:8082/video',
+                              description='wrist camera (real only): the fastenercam '
+                                          'stream, camera:N or camera:/dev/videoN'),
         DeclareLaunchArgument('image_topic', default_value='/wrist/color/image_raw'),
         DeclareLaunchArgument('camera_info_topic',
                               default_value='/wrist/color/camera_info'),
         Node(package='fastener_detector', executable='bin_tags',
              name='bin_tag_detector', output='screen',
              parameters=[common, {
-                 # tag ID -> fastener type (ids 0-3 are the tray, 10+ the base markers)
-                 'tag_types': '20:hex_screw, 21:hex_bolt, 22:washer',
+                 'marker_ids': '20-28',   # the 9 bin markers (0-15 are tray/table/rack)
                  'match_dist_m': 0.03,
+                 'scan_time_s': 2.0,
              }]),
+        # Real: a second reader of the wrist camera stream (the GUI has its own)
+        Node(package='fastener_detector', executable='video_source',
+             name='wrist_video_source', output='screen',
+             condition=UnlessCondition(LaunchConfiguration('use_sim')),
+             parameters=[{'source': LaunchConfiguration('source'),
+                          'frame_id': 'wrist_camera_optical',
+                          'fps': 5.0}],
+             remappings=[('~/image_raw', image_topic)]),
         Node(package='fastener_detector', executable='sim_wrist_camera',
              name='sim_wrist_camera', output='screen',
              condition=IfCondition(LaunchConfiguration('use_sim')),
              parameters=[common, {
-                 # bin index : tag id. Washer and screw swapped from
-                 # cell_layout.yaml on purpose, to show the tags win
-                 'sim_tags': '0:22, 1:21, 2:20',
+                 # bin index : marker id. 22 (washer) and 20 (screw) swapped
+                 # from cell_layout.yaml on purpose, to show the markers win
+                 'sim_tags': '0:22, 1:21, 2:20, 3:23, 4:24, 5:25, 6:26, 7:27, 8:28',
              }]),
     ])

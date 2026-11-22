@@ -24,6 +24,7 @@ tmux new-session -d -s c2 -n gui "bash -c '$SRC; ros2 launch c2_control_panel co
 tmux new-window -t c2 -n robot  "bash -c '$SRC; ros2 launch actuation actuation.launch.py rviz:=false; exec bash'"
 tmux new-window -t c2 -n visual "bash -c '$SRC; ros2 launch visualisation visualisation.launch.py; exec bash'"
 tmux new-window -t c2 -n cams   "bash -c '$SRC; python3 $WS/tests/fake_cams.py $WS/src/CameraPerception/test; exec bash'"
+tmux new-window -t c2 -n bins   "bash -c '$SRC; ros2 launch fastener_detector bin_tags.launch.py use_sim:=true; exec bash'"
 tmux new-window -t c2 -n tray   "bash -c '$SRC; ros2 run fastener_detector tray_localiser --ros-args --params-file $P; exec bash'"
 tmux new-window -t c2 -n task   "bash -c '$SRC; ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false; exec bash'"
 echo

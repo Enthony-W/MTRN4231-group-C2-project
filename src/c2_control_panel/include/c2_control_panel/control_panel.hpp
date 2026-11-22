@@ -7,6 +7,7 @@
 //             sorted so far (/task_manager/sorted), per type
 //  - Cameras: camera 1 (Tony's GUI, annotated JPEG) and the overhead camera
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
+//  - Bins:    which bin ArUco marker each fastener type follows
 //  - TF:      tick box for RViz's TF display, button for rqt_tf_tree
 //  - Log:     /rosout lines from the C2 nodes
 //
@@ -88,11 +89,12 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr magnet_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr log_sub_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bins_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bins_sub_, marker_types_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
   std::map<std::string, int> bin_of_;   // mutex_: type -> bin index (/cell/bin_labels)
+  std::map<std::string, int> marker_of_;  // mutex_: type -> marker id (/cell/bin_marker_types)
   bool bins_fresh_ = false;             // mutex_
-  bool bins_loaded_ = false;            // combo boxes show the bins in use
+  bool bins_loaded_ = false;            // combo boxes show the markers in use
   std::map<std::string, QComboBox *> bin_choice_;
   std::map<std::string, QLabel *> bin_now_;
   QComboBox * visit_bin_ = nullptr;

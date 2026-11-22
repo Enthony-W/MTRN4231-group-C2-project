@@ -1,6 +1,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <map>
@@ -92,6 +95,16 @@ public:
     labels_.resize(bin_rack::kNumBins, "");
     from_tag_.assign(bin_rack::kNumBins, false);
 
+    // Bin ArUco markers: which marker id each fastener type follows (control
+    // panel, Bins tab). Start-up values here; once the operator changes them
+    // they are saved to marker_file and that file wins on the next start
+    for (size_t k = 0; k < kTypes.size(); ++k) {
+      marker_of_[kTypes[k]] = static_cast<int>(
+        declare_parameter("marker_" + kTypes[k], static_cast<int64_t>(20 + k)));
+    }
+    marker_file_ = declare_parameter("marker_file", std::string("~/.ros/c2_bin_markers.yaml"));
+    load_marker_file();
+
     tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
     static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
     publish_bin_frames();
@@ -104,11 +117,15 @@ public:
       publish_rack_pose();
     }
 
-    // Which fastener type each bin holds: cell_layout.yaml, then the bins'
-    // ArUco tags (/cell/bin_tags from bin_tag_detector). Latched
+    // Which fastener type each bin holds: cell_layout.yaml until the bins'
+    // markers are read (/cell/bin_markers from bin_tag_detector), then each
+    // type goes to the bin carrying its marker. Latched
     labels_publisher_ = create_publisher<std_msgs::msg::String>(
       "/cell/bin_labels", rclcpp::QoS(1).transient_local());
+    marker_types_publisher_ = create_publisher<std_msgs::msg::String>(
+      "/cell/bin_marker_types", rclcpp::QoS(1).transient_local());
     publish_labels();
+    publish_marker_types();
     // Rack found by the overhead camera (tray_localiser, same ArUco system as
     // the tray): bin_rack frame in base. Replaces cell_layout.yaml's
     // placement; the bin frames and /storage_bin_rack_pose (collision) follow
@@ -116,16 +133,16 @@ public:
       "/bin_rack_pose", rclcpp::QoS(1).transient_local(),
       std::bind(&SceneVisualiser::located_rack_callback, this, std::placeholders::_1));
 
-    // Operator: which bin each type goes to (control panel "Bins" tab).
-    // JSON {"hex_screw": 4, "washer": 0}: that type moves to that bin; a type
-    // already in that bin swaps into the bin the moved type left
-    set_labels_subscriber_ = create_subscription<std_msgs::msg::String>(
-      "/cell/set_bin_labels", 10,
-      std::bind(&SceneVisualiser::set_bin_labels_callback, this, std::placeholders::_1));
+    // Operator: which marker each type follows (control panel "Bins" tab),
+    // JSON {"hex_screw": 20, "hex_bolt": 21, "washer": 22}
+    set_markers_subscriber_ = create_subscription<std_msgs::msg::String>(
+      "/cell/set_bin_markers", 10,
+      std::bind(&SceneVisualiser::set_bin_markers_callback, this, std::placeholders::_1));
 
-    tags_subscriber_ = create_subscription<std_msgs::msg::String>(
-      "/cell/bin_tags", rclcpp::QoS(1).transient_local(),
-      std::bind(&SceneVisualiser::bin_tags_callback, this, std::placeholders::_1));
+    // Bin scan: JSON {"bin_0": 22, "bin_2": 20, ...} = marker seen in each slot
+    bin_markers_subscriber_ = create_subscription<std_msgs::msg::String>(
+      "/cell/bin_markers", rclcpp::QoS(1).transient_local(),
+      std::bind(&SceneVisualiser::bin_markers_callback, this, std::placeholders::_1));
 
     // Fasteners camera 1 sees on the tray (tray frame), and the one the
     // magnet is holding (task_manager), so RViz shows the parts the arm handles
@@ -272,40 +289,162 @@ private:
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr rack_pose_publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr labels_publisher_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr tags_subscriber_;
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr set_labels_subscriber_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr marker_types_publisher_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bin_markers_subscriber_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr set_markers_subscriber_;
+  inline static const std::vector<std::string> kTypes{"hex_screw", "hex_bolt", "washer"};
+  std::map<std::string, int> marker_of_;               // type -> marker id (-1 = none)
+  std::vector<int> bin_marker_ = std::vector<int>(bin_rack::kNumBins, -1);   // last scan
+  bool have_scan_{false};
+  std::string marker_file_;
 
-  void set_bin_labels_callback(const std_msgs::msg::String::SharedPtr msg)
+  void set_bin_markers_callback(const std_msgs::msg::String::SharedPtr msg)
   {
-    static const std::regex entry("\"([A-Za-z_]+)\"\\s*:\\s*(\\d+)");
+    static const std::regex entry("\"([A-Za-z_]+)\"\\s*:\\s*(-?\\d+)");
+    auto next = marker_of_;
     for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
       it != end; ++it)
     {
       const std::string type = (*it)[1].str();
-      const int to = std::stoi((*it)[2].str());
-      if (to < 0 || to >= bin_rack::kNumBins) {
-        RCLCPP_WARN(get_logger(), "Bin %d does not exist (0-%d)", to, bin_rack::kNumBins - 1);
+      if (next.count(type) == 0) {
+        RCLCPP_WARN(get_logger(), "Unknown fastener type '%s' in /cell/set_bin_markers", type.c_str());
         continue;
       }
-      int from = -1;
-      for (int j = 0; j < bin_rack::kNumBins; ++j) {
-        if (labels_[j] == type) {from = j;}
+      next[type] = std::stoi((*it)[2].str());
+    }
+    std::map<int, std::string> seen;
+    for (const auto & [type, id] : next) {
+      if (id < 0) {continue;}
+      if (seen.count(id)) {
+        RCLCPP_ERROR(
+          get_logger(), "Markers NOT changed: %s and %s both set to marker %d",
+          seen[id].c_str(), type.c_str(), id);
+        publish_marker_types();   // the panel shows what is still in use
+        return;
       }
-      if (from == to) {continue;}
-      const std::string displaced = labels_[to];
-      if (from >= 0) {
-        labels_[from] = displaced;          // swap (empty if the bin was free)
-        from_tag_[from] = false;
+      seen[id] = type;
+    }
+    marker_of_ = next;
+    RCLCPP_INFO(get_logger(), "Operator: bin markers %s", marker_json().c_str());
+    save_marker_file();
+    publish_marker_types();
+    relabel_from_markers();
+  }
+
+  // {"bin_0": 22, "bin_2": 20}: the marker in each slot, from the last scan
+  void bin_markers_callback(const std_msgs::msg::String::SharedPtr msg)
+  {
+    static const std::regex entry("\"bin_(\\d+)\"\\s*:\\s*(\\d+)");
+    bin_marker_.assign(bin_rack::kNumBins, -1);
+    for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
+      it != end; ++it)
+    {
+      const int i = std::stoi((*it)[1].str());
+      if (i >= 0 && i < bin_rack::kNumBins) {
+        bin_marker_[i] = std::stoi((*it)[2].str());
       }
-      labels_[to] = type;
-      from_tag_[to] = false;
-      RCLCPP_INFO(
-        get_logger(), "Operator: %s -> bin_%d%s", type.c_str(), to,
-        displaced.empty() || from < 0 ? "" :
-        (" (" + displaced + " -> bin_" + std::to_string(from) + ")").c_str());
+    }
+    have_scan_ = true;
+    RCLCPP_INFO(get_logger(), "Bin markers read: %s", msg->data.c_str());
+    relabel_from_markers();
+  }
+
+  // After a scan: each type goes to the bin carrying its marker; bins with
+  // no marker of a type are empty. Before any scan cell_layout.yaml stands
+  void relabel_from_markers()
+  {
+    if (!have_scan_) {
+      return;
+    }
+    for (int i = 0; i < bin_rack::kNumBins; ++i) {
+      labels_[i].clear();
+      from_tag_[i] = false;
+      for (const auto & [type, id] : marker_of_) {
+        if (id >= 0 && bin_marker_[i] == id) {
+          labels_[i] = type;
+          from_tag_[i] = true;
+        }
+      }
+    }
+    for (const auto & [type, id] : marker_of_) {
+      bool found = false;
+      for (const auto & l : labels_) {found = found || l == type;}
+      if (!found) {
+        RCLCPP_WARN(get_logger(), "No bin with marker %d (%s) in the last scan", id, type.c_str());
+      }
     }
     publish_labels();
   }
+
+  std::string marker_json() const
+  {
+    std::string json = "{";
+    for (const auto & type : kTypes) {
+      if (json.size() > 1) {json += ", ";}
+      json += "\"" + type + "\": " + std::to_string(marker_of_.at(type));
+    }
+    return json + "}";
+  }
+
+  void publish_marker_types()
+  {
+    std_msgs::msg::String msg;
+    msg.data = marker_json();
+    marker_types_publisher_->publish(msg);
+  }
+
+  std::string marker_path() const
+  {
+    std::string p = marker_file_;
+    if (!p.empty() && p[0] == '~') {
+      const char * home = std::getenv("HOME");
+      p = std::string(home ? home : "") + p.substr(1);
+    }
+    return p;
+  }
+
+  // marker_file: one "type: id" line per fastener type
+  void load_marker_file()
+  {
+    if (marker_file_.empty()) {return;}
+    std::ifstream in(marker_path());
+    if (!in) {
+      RCLCPP_INFO(
+        get_logger(), "No %s yet: bin markers from cell_layout.yaml %s",
+        marker_path().c_str(), marker_json().c_str());
+      return;
+    }
+    static const std::regex line_re("^\\s*([A-Za-z_]+)\\s*:\\s*(-?\\d+)");
+    std::string line;
+    while (std::getline(in, line)) {
+      std::smatch m;
+      if (std::regex_search(line, m, line_re) && marker_of_.count(m[1].str())) {
+        marker_of_[m[1].str()] = std::stoi(m[2].str());
+      }
+    }
+    RCLCPP_INFO(
+      get_logger(), "Bin markers from %s: %s", marker_path().c_str(), marker_json().c_str());
+  }
+
+  void save_marker_file()
+  {
+    if (marker_file_.empty()) {return;}
+    const std::string path = marker_path();
+    try {
+      std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    } catch (const std::exception &) {
+    }
+    std::ofstream out(path);
+    if (!out) {
+      RCLCPP_ERROR(get_logger(), "Could not save the bin markers to %s", path.c_str());
+      return;
+    }
+    out << "# Bin ArUco marker each fastener type follows (C2 control panel, Bins tab)\n";
+    for (const auto & type : kTypes) {
+      out << type << ": " << marker_of_.at(type) << "\n";
+    }
+  }
+
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr located_rack_subscriber_;
 
   // bin_rack pose from the overhead camera -> rack placement
@@ -453,31 +592,6 @@ private:
     labels_publisher_->publish(msg);
   }
 
-  // {"bin_0": "washer", "bin_2": "hex_screw"}: only bins with a tag seen
-  void bin_tags_callback(const std_msgs::msg::String::SharedPtr msg)
-  {
-    static const std::regex entry("\"bin_(\\d+)\"\\s*:\\s*\"([^\"]*)\"");
-    for (std::sregex_iterator it(msg->data.begin(), msg->data.end(), entry), end;
-      it != end; ++it)
-    {
-      const int i = std::stoi((*it)[1].str());
-      if (i < 0 || i >= bin_rack::kNumBins) {
-        continue;
-      }
-      const std::string type = (*it)[2].str();
-      // one bin per type: clear it from any other bin first
-      for (int j = 0; j < bin_rack::kNumBins; ++j) {
-        if (labels_[j] == type) {
-          labels_[j].clear();
-          from_tag_[j] = false;
-        }
-      }
-      labels_[i] = type;
-      from_tag_[i] = true;
-    }
-    RCLCPP_INFO(get_logger(), "Bin labels updated from tags: %s", msg->data.c_str());
-    publish_labels();
-  }
 
   // Stores the most recently received magnet strength, with default as 0
   std::atomic<float> magnet_strength_{0.0F};
@@ -674,8 +788,8 @@ private:
           storage_bin_pose_,
           0.001));
 
-      // One label per bin: green = from its ArUco tag, white = from
-      // cell_layout.yaml, grey = empty
+      // One label per bin: green = from its ArUco marker (bin scan), white =
+      // from cell_layout.yaml, grey = empty
       for (int i = 0; i < bin_rack::kNumBins; ++i) {
         visualization_msgs::msg::Marker text;
         text.header.frame_id = "bin_rack";

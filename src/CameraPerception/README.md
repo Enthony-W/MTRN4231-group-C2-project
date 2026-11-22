@@ -102,51 +102,35 @@ doesn't clash with a URDF frame - a TF frame can only have one parent).
   GUI's positions instead.
 * `global_frame` is `base`: the manipulator only accepts goals in that frame.
 
-## Bin ArUco tags (wrist camera)
+## Bin ArUco markers (wrist camera)
 
-Each storage bin has a tag (DICT_4X4_50, 20 mm black square) centred on its
-front face 30 mm below the slot. The tag ID is what the bin holds:
-20 = hex_screw, 21 = hex_bolt, 22 = washer (`tag_types`).
+Each storage bin carries one marker - DICT_4X4_50, ids 20-28, 30 mm black
+square (`markers/bin_markers_ids_20-28_30mm.pdf`) - upright and centred in
+its label holder, 30 mm below the slot centre. The control panel's Bins tab
+says which marker each fastener type follows, so bins can be swapped around
+the rack and the parts still go to the right bin.
+
+On every Start, after the overhead camera has located the tray and rack,
+task_manager moves the wrist camera in front of the rack, 45 deg down,
+0.37 m from the middle marker (the same camera distance as above the tray)
+and calls `/bin_tags/scan`. `bin_tag_detector` looks for `scan_time_s`
+(2 s) at pictures taken while the camera is still, turns each marker into a
+point in `base` (TF of `wrist_camera_optical`) and gives it to the bin slot
+whose marker spot (`tag_offset_m` in the `bin_<n>` frame) is nearest. The
+wrist camera's focal length is not needed: one depth scale is fitted per
+picture so the markers land on the rack face (and logged, as a check). If a
+type's marker is not found, task_manager stops in ERROR.
 
 ```
-ros2 launch fastener_detector bin_tags.launch.py               # real wrist camera
+ros2 launch fastener_detector bin_tags.launch.py               # real wrist camera (fastenercam :8082)
 ros2 launch fastener_detector bin_tags.launch.py use_sim:=true # simulated camera
-ros2 topic echo /cell/bin_tags                                  # {"bin_0": "washer", ...}
+ros2 service call /bin_tags/scan std_srvs/srv/Trigger           # scan by hand: {"bin_0": 22, ...}
+ros2 topic echo /cell/bin_markers                               # last scan
 ros2 run rqt_image_view rqt_image_view /bin_tag_detector/annotated_image
 ```
 
-`bin_tag_detector` turns each tag into a position in `base` (TF of
-`wrist_camera_optical`, from the URDF) and gives it to the bin whose tag spot
-(`tag_offset_m` in the `bin_<n>` frame) is closest. It only uses images taken
-while the camera is still, needs a clear match and the same bin 3 times in a
-row. scene_visualiser shows the result (green labels) and task_manager places
-each type in its tagged bin, after reading them from the scan pose.
+Tests: `python3 -m pytest test/test_bin_tags.py -q`
 
-## MVP pipeline: overhead camera + camera 1 -> task_manager
-
-* **Tray and rack** - `tray_localiser` (overhead camera, `overhead_camera.launch.py`).
-  On every `/locate_tray` call it warps one photo top-down with the table's
-  reference markers (7-10) and finds:
-  * the tray centre + yaw (returned to task_manager, frame `tray`),
-  * `base -> tray_markers` (static TF): marker 0's centre, x towards marker 3,
-    y towards marker 1 - the frame camera 1's pieces are in,
-  * the storage bin rack from markers 4, 5 (behind the bin panel) and 14, 15
-    (in front of the bins) on its base plate - any 2 seen are enough
-    (`rack_ids`, `rack_marker_xy` = their centres in the `bin_rack` frame;
-    print `markers/rack_markers_ids_4-5-14-15.pdf`, page 2 = where) -> `/bin_rack_pose`
-    (latched). scene_visualiser moves the bin frames and the manipulator's
-    collision mesh to it. Not seen = the rack stays at `cell_layout.yaml`'s pose.
-* **Pieces** - the GUI (camera 1) publishes every piece on
-  `/fastener_detector/pieces` (vision_msgs/Detection3DArray, frame
-  `tray_markers`). task_manager picks the most confident one (TF to `base`,
-  tool straight down, `pick_z` above the table) and counts them to check the pick.
-* `cam2_find_tray` is off: the overhead camera does that job, and the GUI's
-  camera 2 would publish `tray_markers` a second time.
-* Tray markers must be stuck as the GUI expects: 0 bottom-left, 1 top-left,
-  2 top-right, 3 bottom-right, seen from above (tray_localiser warns if not).
-
-Check a photo offline: `ros2 run fastener_detector locate_tray photo.jpg --params config/detector_params.yaml`
-(prints tray, tray_markers frame and rack).
 ## Settings: two files
 
 * `config/camera_perception.yaml` (Tony): the shared camera and ArUco

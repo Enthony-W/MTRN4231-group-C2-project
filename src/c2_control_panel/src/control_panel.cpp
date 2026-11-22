@@ -41,6 +41,9 @@ namespace
 {
 const char * const TYPES[] = {"hex_screw", "hex_bolt", "washer"};
 const char * const TYPE_NAMES[] = {"Screws (hex_screw)", "Bolts (hex_bolt)", "Washers"};
+// The bins' ArUco markers (DICT_4X4_50, one per bin)
+constexpr int kFirstBinMarker = 20;
+constexpr int kLastBinMarker = 28;
 // Nodes whose log lines are shown in the Log tab
 const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge",
   "tray_localiser", "scene_visualiser", "fastener_detector"};
@@ -367,23 +370,26 @@ QWidget * ControlPanel::buildBinsTab()
   auto * w = new QWidget();
   auto * v = new QVBoxLayout(w);
   auto * note = new QLabel(
-    "Which bin each type goes into. Bins are numbered 0-8, top row first; "
-    "left / right as seen standing at the robot facing the bins. "
-    "Apply takes effect from the next placement (a type already in the chosen "
-    "bin swaps into the old one). Start-up values: bin_labels in "
-    "visualisation/config/cell_layout.yaml.");
+    "Each bin carries an ArUco marker (ids 20-28, in its label holder). Pick "
+    "the marker each type goes to: the parts follow that bin wherever it sits "
+    "in the rack. Start reads the markers first (wrist camera, bin scan pose) "
+    "and stops with an error if a type's marker is not seen. Apply saves the "
+    "choice (~/.ros/c2_bin_markers.yaml). Print: CameraPerception/markers/"
+    "bin_markers_ids_20-28_30mm.pdf.");
   note->setWordWrap(true);
   note->setStyleSheet("color:#555;");
   v->addWidget(note);
-  auto * box = new QGroupBox("Bin for each type");
+  auto * box = new QGroupBox("Marker for each type");
   auto * g = new QGridLayout(box);
   g->addWidget(new QLabel("<b>Type</b>"), 0, 0);
-  g->addWidget(new QLabel("<b>Goes to</b>"), 0, 1);
-  g->addWidget(new QLabel("<b>Now</b>"), 0, 2);
+  g->addWidget(new QLabel("<b>Marker</b>"), 0, 1);
+  g->addWidget(new QLabel("<b>Bin (last scan)</b>"), 0, 2);
   for (int i = 0; i < 3; ++i) {
     g->addWidget(new QLabel(TYPE_NAMES[i]), i + 1, 0);
     auto * c = new QComboBox();
-    for (int b = 0; b < 9; ++b) {c->addItem(binName(b));}
+    for (int id = kFirstBinMarker; id <= kLastBinMarker; ++id) {
+      c->addItem(QString("Marker %1").arg(id), id);
+    }
     g->addWidget(c, i + 1, 1);
     auto * now = new QLabel("-");
     g->addWidget(now, i + 1, 2);
@@ -392,8 +398,8 @@ QWidget * ControlPanel::buildBinsTab()
   }
   v->addWidget(box);
   auto * row = new QHBoxLayout();
-  auto * apply = button("Apply", "Send the new bins", "font-weight:bold;");
-  auto * revert = button("Show current", "Set the boxes back to the bins in use");
+  auto * apply = button("Apply", "Use (and save) these markers", "font-weight:bold;");
+  auto * revert = button("Show current", "Set the boxes back to the markers in use");
   connect(apply, &QPushButton::clicked, this, &ControlPanel::applyBins);
   connect(revert, &QPushButton::clicked, this, [this]() {bins_loaded_ = false;});
   row->addWidget(apply);
@@ -406,21 +412,22 @@ QWidget * ControlPanel::buildBinsTab()
 void ControlPanel::applyBins()
 {
   std::string json = "{";
+  std::set<int> used;
   for (const char * t : TYPES) {
+    const int id = bin_choice_[t]->currentData().toInt();
+    used.insert(id);
     if (json.size() > 1) {json += ", ";}
-    json += "\"" + std::string(t) + "\": " + std::to_string(bin_choice_[t]->currentIndex());
+    json += "\"" + std::string(t) + "\": " + std::to_string(id);
   }
   json += "}";
-  std::set<int> used;
-  for (const char * t : TYPES) {used.insert(bin_choice_[t]->currentIndex());}
   if (used.size() < 3) {
-    addLog("panel: bins NOT changed - two types are set to the same bin");
+    addLog("panel: markers NOT changed - two types are set to the same marker");
     return;
   }
   std_msgs::msg::String m;
   m.data = json;
   set_bins_pub_->publish(m);
-  addLog("panel: bins -> " + json);
+  addLog("panel: bin markers -> " + json);
   bins_loaded_ = false;     // show what scene_visualiser publishes back
 }
 
@@ -514,7 +521,18 @@ void ControlPanel::subscribe()
       have_pieces_ = true;
       pieces_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
     });
-  set_bins_pub_ = node_->create_publisher<std_msgs::msg::String>("/cell/set_bin_labels", 10);
+  set_bins_pub_ = node_->create_publisher<std_msgs::msg::String>("/cell/set_bin_markers", 10);
+  marker_types_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/cell/bin_marker_types", latched, [this](std_msgs::msg::String::SharedPtr m) {
+      static const std::regex entry("\"(\\w+)\"\\s*:\\s*(-?\\d+)");
+      std::map<std::string, int> ids;
+      for (std::sregex_iterator it(m->data.begin(), m->data.end(), entry), end; it != end; ++it) {
+        ids[(*it)[1].str()] = std::stoi((*it)[2].str());
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      marker_of_ = ids;
+      bins_fresh_ = true;
+    });
   bins_sub_ = node_->create_subscription<std_msgs::msg::String>(
     "/cell/bin_labels", latched, [this](std_msgs::msg::String::SharedPtr m) {
       static const std::regex entry("\"bin_(\\d+)\"\\s*:\\s*\"([^\"]*)\"");
@@ -743,21 +761,26 @@ void ControlPanel::refresh()
   }
 
   {
-    std::map<std::string, int> where;
+    std::map<std::string, int> where, markers;
     bool fresh_bins;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       where = bin_of_;
+      markers = marker_of_;
       fresh_bins = bins_fresh_;
       bins_fresh_ = false;
     }
     if (fresh_bins || !bins_loaded_) {
       for (const char * t : TYPES) {
         const auto it = where.find(t);
-        bin_now_[t]->setText(it == where.end() ? "no bin" : QString("bin %1").arg(it->second));
-        if (!bins_loaded_ && it != where.end()) {bin_choice_[t]->setCurrentIndex(it->second);}
+        bin_now_[t]->setText(it == where.end() ? "no bin" : binName(it->second));
+        const auto m = markers.find(t);
+        if (!bins_loaded_ && m != markers.end()) {
+          const int idx = bin_choice_[t]->findData(m->second);
+          if (idx >= 0) {bin_choice_[t]->setCurrentIndex(idx);}
+        }
       }
-      if (!where.empty()) {bins_loaded_ = true;}
+      if (!markers.empty()) {bins_loaded_ = true;}
     }
   }
 

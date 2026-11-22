@@ -19,7 +19,7 @@ ros2 launch c2_control_panel control_gui.launch.py                # RViz + this 
 | Show TF frames / TF tree window | tick box turns RViz's TF display on/off (axes + names of every frame); the button opens `rqt_tf_tree` in its own window |
 | Cameras tab | camera 1 = `/fastener_detector/annotated_image/compressed` (detector GUI), overhead = `/overhead_camera/image_raw`; topics editable (ending in `/compressed` = JPEG) |
 | Test parts tab | magnet set / on / off (`/set_magnet`), locate tray + rack, home, above tray, go to any bin's approach pose (0-8), sort one fastener. Only when the task is READY, DONE or ERROR |
-| Bins tab | which bin each type goes to (publishes `/cell/set_bin_labels`; a type already in the chosen bin swaps). Start-up values: `bin_labels` in `visualisation/config/cell_layout.yaml` |
+| Bins tab | which bin ArUco marker (ids 20-28) each type follows, and the bin it was found in at the last scan. Apply publishes `/cell/set_bin_markers`; scene_visualiser saves it to `~/.ros/c2_bin_markers.yaml`. Start-up values: `marker_*` in `visualisation/config/cell_layout.yaml` |
 | Log tab | `/rosout` from task_manager, manipulator, gripper_bridge, tray_localiser, scene_visualiser, fastener_detector |
 
 ABORT only cancels the current MoveIt goal; the pendant E-stop is the real stop.

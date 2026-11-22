@@ -22,7 +22,10 @@ dotted arrows are TF frames. Blue = our nodes, grey = existing packages, yellow 
 | `/set_magnet` | `custom_interfaces/SetMagnet` | manipulator, panel → gripper_bridge | strength 0-100 % |
 | `/gripper/state` | `std_msgs/Float32` | gripper_bridge → panel | strength confirmed by the Arduino, 1 Hz heartbeat |
 | `/cell/bin_labels` | `std_msgs/String` JSON, latched | scene_visualiser → task_manager, panel | which type goes in which bin |
-| `/cell/set_bin_labels` | `std_msgs/String` JSON | panel → scene_visualiser | operator moves a type to another bin |
+| `/cell/set_bin_markers` | `std_msgs/String` JSON | panel → scene_visualiser | operator picks the bin ArUco marker each type follows (saved to `~/.ros/c2_bin_markers.yaml`) |
+| `/cell/bin_marker_types` | `std_msgs/String` JSON, latched | scene_visualiser → task_manager, panel | marker id per type |
+| `/bin_tags/scan` | `std_srvs/Trigger` | task_manager → bin_tag_detector | at the bin scan pose: which marker is in each bin slot (also latched on `/cell/bin_markers`) |
+| `/workspace_guard/stop` | `std_msgs/Bool`, latched, 10 Hz | workspace_guard → manipulator, task_manager | person's arm in the work area: arm halts, task pauses |
 | `/task_manager/command` | `custom_interfaces/TaskCommand` | panel → task_manager | start, stop, abort, reset, home, locate, observe, sort_one, bin:N |
 | `/task_manager/state`, `/sorted`, `/held` | `std_msgs/String`, latched | task_manager → panel, scene_visualiser | state, sorted counts, part on the magnet |
 | `/tray_pose`, `/storage_bin_rack_pose` | `geometry_msgs/PoseStamped` | task_manager / scene_visualiser → manipulator | tray and rack collision meshes in MoveIt |
@@ -31,6 +34,11 @@ dotted arrows are TF frames. Blue = our nodes, grey = existing packages, yellow 
 ## 2. task_manager state machine
 
 ![task_manager states](diagrams/task_states.png)
+
+Start: IDLE (home) → LOCATING_TRAY → SCANNING_BINS (wrist camera reads the
+bins' ArUco markers from in front of the rack; a type whose marker is not seen
+→ ERROR) → MOVING_TO_TRAY. Tests (locate, observe, sort one) skip the scan.
+The diagram below predates the bin scan.
 
 Closed loop: VERIFYING compares the part count camera 1 sees before and after
 the pick, so a dropped part is re-picked (re-detected first, in case it moved),

@@ -1,50 +1,67 @@
-"""Reads the ArUco tag on each storage bin and works out what is stored where.
+"""Reads the ArUco marker on each storage bin: which marker is in which bin slot.
 
-Every bin has a tag on its front face (below its slot). The tag ID says
-which fastener type the bin holds (tag_types, e.g. 20 = hex_screw). The
-wrist camera sees the tags from the scan pose; each tag's 3D position is
-moved into the robot's base frame with TF and matched to the nearest bin
-frame (bin_0 ... bin_8, from scene_visualiser): each bin's tag is expected
-at tag_offset_m in its bin frame (30 mm below the slot, on the front face),
-and the tag is given to the bin whose expected spot is closest.
+Every bin carries one marker (IDs 20-28, DICT_4X4_50, 30 mm) in the label
+holder on its front face, centred 30 mm below its slot. The operator gives
+each fastener type a marker in the control panel (scene_visualiser keeps
+that list), so a bin can be moved to any slot and its parts still follow it.
 
+task_manager moves the wrist camera to the bin scan pose (all 9 bins in
+view) and calls ~/scan. For scan_time_s this node takes the pictures in
+which the camera is still, turns each marker into a point in the robot's
+base frame with TF and gives it to the bin slot (bin_0 ... bin_8, from
+scene_visualiser) whose marker spot (tag_offset_m in the bin frame) is
+nearest.
+
+The wrist camera's focal length is not known exactly, and a wrong focal
+length puts every marker too near or too far along its line of sight (the
+sideways position does not depend on it). So for each picture one scale
+along the line of sight is fitted that puts the markers best onto the bin
+spots - the markers all sit on the rack's front face, so only one scale
+fits - and the fitted focal length is logged.
+
+Service:     /bin_tags/scan        std_srvs/Trigger
+             message = JSON {"bin_0": 20, "bin_4": 23, ...} (slots with a
+             marker seen); success false if no picture could be used
+Publishes:   /cell/bin_markers     std_msgs/String, the same JSON (latched)
+             ~/annotated_image     sensor_msgs/Image (markers + their bin)
 Subscribes:  image_topic           sensor_msgs/Image (wrist camera)
-             camera_info_topic     sensor_msgs/CameraInfo (optional: calibration)
-Publishes:   /cell/bin_tags        std_msgs/String, JSON {"bin_0": "hex_screw", ...}
-                                   (latched; only bins with a tag seen are listed)
-             ~/annotated_image     sensor_msgs/Image (tags + matched bin drawn)
-
-A bin keeps its type until a different tag is seen on it. One bin per type:
-if a type's tag turns up on another bin (bins swapped), the newest wins.
-To avoid false matches, tags are only used while the camera is still
-(the arm is not moving), the match must be clear (the next-nearest bin at
-least twice as far) and the same bin must be seen confirm_checks times.
+             camera_info_topic     sensor_msgs/CameraInfo (optional)
 """
 import json
-from typing import Dict, Optional
+import threading
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 import rclpy
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
-from tf2_ros import Buffer, TransformListener, TransformException
+from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
 
 from .aruco import ArucoDetector, ArucoParams, draw_markers
 from .image_utils import cv2_to_imgmsg, imgmsg_to_bgr
 
 
-def parse_tag_types(text: str) -> Dict[int, str]:
-    """'20:hex_screw, 21:hex_bolt' -> {20: 'hex_screw', 21: 'hex_bolt'}"""
-    out = {}
-    for part in text.replace(';', ',').split(','):
-        if ':' in part:
-            k, v = part.split(':', 1)
-            out[int(k.strip())] = v.strip()
-    return out
+def parse_ids(text: str) -> List[int]:
+    """'20-28' or '20, 21, 25' (or a mix) -> sorted list of ids."""
+    out = set()
+    for part in str(text).replace(';', ',').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '-' in part:
+            a, b = part.split('-', 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return sorted(out)
 
 
 def quat_to_matrix(x, y, z, w) -> np.ndarray:
@@ -52,6 +69,60 @@ def quat_to_matrix(x, y, z, w) -> np.ndarray:
         [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def match_markers(points_cam: Dict[int, np.ndarray], T_base_cam: np.ndarray,
+                  spots: Dict[int, np.ndarray], match_dist: float,
+                  scales: Sequence[float] = np.linspace(0.5, 2.0, 301)
+                  ) -> Tuple[Dict[int, int], float, Dict[int, float]]:
+    """Gives each marker a bin slot.
+
+    points_cam: marker id -> marker centre in the camera frame (m), from
+        solvePnP with a possibly wrong focal length
+    T_base_cam: 4x4, camera frame -> base
+    spots: bin index -> where that bin's marker should be, in base
+    Returns ({marker id: bin index}, fitted depth scale, {marker id: error m}).
+    A marker is only given a bin if it is within match_dist of its spot,
+    clearly nearer to it than to any other spot, and no other marker claims
+    the same bin.
+    """
+    if not points_cam or not spots:
+        return {}, 1.0, {}
+    ids = list(points_cam)
+    P = np.array([points_cam[i] for i in ids], float)        # N x 3
+    bins = list(spots)
+    S = np.array([spots[b] for b in bins], float)              # M x 3
+    R, t = T_base_cam[:3, :3], T_base_cam[:3, 3]
+    cap = 3.0 * match_dist
+
+    def place(c):
+        Q = P.copy()
+        Q[:, 2] *= c                    # only the depth depends on the focal length
+        return Q @ R.T + t
+
+    best_c, best_cost = 1.0, None
+    for c in scales:
+        d = np.linalg.norm(place(c)[:, None, :] - S[None, :, :], axis=2)
+        cost = float(np.minimum(d.min(axis=1), cap).sum())
+        if best_cost is None or cost < best_cost - 1e-9:
+            best_c, best_cost = float(c), cost
+    d = np.linalg.norm(place(best_c)[:, None, :] - S[None, :, :], axis=2)
+    out: Dict[int, int] = {}
+    errors: Dict[int, float] = {}
+    claimed: Dict[int, List[int]] = {}
+    for k, mid in enumerate(ids):
+        order = np.argsort(d[k])
+        near = float(d[k, order[0]])
+        errors[mid] = near
+        if near > match_dist:
+            continue
+        if len(order) > 1 and float(d[k, order[1]]) < 1.5 * near:
+            continue                    # between two bins
+        claimed.setdefault(bins[order[0]], []).append(mid)
+    for b, mids in claimed.items():
+        if len(mids) == 1:
+            out[mids[0]] = b
+    return out, best_c, errors
 
 
 class BinTagNode(Node):
@@ -64,48 +135,62 @@ class BinTagNode(Node):
         p('base_frame', 'base')
         p('bin_frame_prefix', 'bin_')
         p('num_bins', 9)
-        p('tag_types', '20:hex_screw, 21:hex_bolt, 22:washer')
-        p('tag_size_m', 0.020)           # printed black square side
+        p('marker_ids', '20-28')         # the bin markers; others are ignored
+        p('tag_size_m', 0.030)           # printed black square side
         p('dictionary', 'DICT_4X4_50')
-        # where the tag sits in its bin's frame (x points down, z into the
-        # bin): 30 mm below the slot on the front face. Rows are 61 mm apart.
-        p('tag_offset_m', [0.030, 0.0, -0.012])
-        p('match_dist_m', 0.03)          # tag must be this close to that spot
-        p('confirm_checks', 3)           # same bin this many images in a row
+        # Marker centre in its bin's frame (bin_N: x down, z into the bin
+        # 10 deg below horizontal, origin 12 mm inside the slot): centred
+        # 30 mm below the slot centre, on the front face (bin_targets.yaml)
+        p('tag_offset_m', [0.0295, 0.0, -0.0068])
+        p('match_dist_m', 0.03)          # marker must be this close to its spot
         p('still_mm', 1.0)               # camera moved less than this between images = still
-        # calibration if there is no camera_info (0 = rough guess from image size)
+        p('scan_time_s', 2.0)            # how long ~/scan looks
+        p('min_votes', 2)                # still pictures a bin's marker must be seen in
+        # calibration if there is no camera_info (0 = rough guess; the depth
+        # fit above copes with a wrong focal length)
         p('fx', 0.0)
         p('fy', 0.0)
         p('cx', 0.0)
         p('cy', 0.0)
 
-        self.tag_types = parse_tag_types(self.get_parameter('tag_types').value)
+        self.ids = set(parse_ids(self.get_parameter('marker_ids').value))
         self.aruco = ArucoDetector(ArucoParams(
+            enabled=True,
             dictionary=self.get_parameter('dictionary').value,
             marker_length_m=float(self.get_parameter('tag_size_m').value),
             fx=float(self.get_parameter('fx').value),
             fy=float(self.get_parameter('fy').value),
             cx=float(self.get_parameter('cx').value),
-            cy=float(self.get_parameter('cy').value)))
+            cy=float(self.get_parameter('cy').value),
+            mask_margin=0.0))
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.bins: Dict[str, str] = {}      # bin frame -> fastener type
-        self.pending: Dict[int, list] = {}   # tag id -> [bin, count]
         self.last_cam: Optional[np.ndarray] = None
+        self.lock = threading.Lock()
+        self.collecting = False
+        self.votes: Dict[int, Dict[int, int]] = {}   # bin -> {marker id: pictures}
+        self.used_images = 0
+        self.scales: List[float] = []
+        self.last_image_t = 0.0
 
+        group = ReentrantCallbackGroup()
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.pub_tags = self.create_publisher(String, '/cell/bin_tags', latched)
+        self.pub_markers = self.create_publisher(String, '/cell/bin_markers', latched)
         self.pub_img = self.create_publisher(Image, '~/annotated_image',
                                              qos_profile_sensor_data)
         self.create_subscription(Image, self.get_parameter('image_topic').value,
-                                 self.on_image, qos_profile_sensor_data)
+                                 self.on_image, qos_profile_sensor_data,
+                                 callback_group=group)
         self.create_subscription(CameraInfo,
                                  self.get_parameter('camera_info_topic').value,
-                                 self.on_info, qos_profile_sensor_data)
+                                 self.on_info, qos_profile_sensor_data,
+                                 callback_group=group)
+        self.create_service(Trigger, '/bin_tags/scan', self.on_scan,
+                            callback_group=group)
         self.get_logger().info(
-            f'bin tag detector ready: tags {self.tag_types}, '
-            f'image {self.get_parameter("image_topic").value}')
+            f'bin marker reader ready: ids {sorted(self.ids)}, '
+            f'image {self.get_parameter("image_topic").value}, service /bin_tags/scan')
 
     # ------------------------------------------------------------------ #
     def on_info(self, msg: CameraInfo):
@@ -114,15 +199,17 @@ class BinTagNode(Node):
             a.fx, a.fy, a.cx, a.cy = msg.k[0], msg.k[4], msg.k[2], msg.k[5]
             self.get_logger().info('using camera_info calibration')
 
-    def lookup(self, target: str, source: str, stamp) -> Optional[np.ndarray]:
+    def lookup(self, target: str, source: str, stamp=None) -> Optional[np.ndarray]:
         """4x4 transform taking points in `source` to `target`."""
-        try:
-            t = self.tf_buffer.lookup_transform(target, source, stamp)
-        except TransformException:
+        t = None
+        for when in ([stamp] if stamp is not None else []) + [Time()]:
             try:
-                t = self.tf_buffer.lookup_transform(target, source, Time())
+                t = self.tf_buffer.lookup_transform(target, source, when)
+                break
             except TransformException:
-                return None
+                continue
+        if t is None:
+            return None
         q = t.transform.rotation
         T = np.eye(4)
         T[:3, :3] = quat_to_matrix(q.x, q.y, q.z, q.w)
@@ -130,94 +217,118 @@ class BinTagNode(Node):
         T[:3, 3] = [tr.x, tr.y, tr.z]
         return T
 
-    def nearest_bin(self, p_base: np.ndarray, base: str):
-        """Bin whose expected tag spot is nearest, if near enough and clearly
-        nearer than the next one. Returns (bin or None, distance)."""
+    def spots(self, base: str) -> Dict[int, np.ndarray]:
+        """Bin index -> where its marker should be, in base."""
         prefix = self.get_parameter('bin_frame_prefix').value
         off = np.array(self.get_parameter('tag_offset_m').value, float)
-        dists = []
+        out = {}
         for i in range(int(self.get_parameter('num_bins').value)):
-            T = self.lookup(base, f'{prefix}{i}', Time())
-            if T is None:
-                continue
-            expected = T[:3, :3] @ off + T[:3, 3]
-            dists.append((float(np.linalg.norm(expected - p_base)), f'{prefix}{i}'))
-        if not dists:
-            return None, float('inf')
-        dists.sort()
-        d, name = dists[0]
-        if d > float(self.get_parameter('match_dist_m').value):
-            return None, d
-        if len(dists) > 1 and dists[1][0] < 2.0 * d:
-            return None, d              # ambiguous between two bins
-        return name, d
+            T = self.lookup(base, f'{prefix}{i}')
+            if T is not None:
+                out[i] = T[:3, :3] @ off + T[:3, 3]
+        return out
+
+    # ------------------------------------------------------------------ #
+    def on_scan(self, request, response):
+        with self.lock:
+            self.votes, self.used_images, self.scales = {}, 0, []
+            self.collecting = True
+        t_end = time.monotonic() + float(self.get_parameter('scan_time_s').value)
+        while time.monotonic() < t_end and rclpy.ok():
+            time.sleep(0.05)
+        with self.lock:
+            self.collecting = False
+            votes, used, scales = self.votes, self.used_images, self.scales
+        if used == 0:
+            response.success = False
+            response.message = ('no usable wrist camera picture (no images on '
+                                 f'{self.get_parameter("image_topic").value}, '
+                                 'camera moving, or no TF for the bins)')
+            self.get_logger().error('Bin scan: ' + response.message)
+            return response
+        need = min(int(self.get_parameter('min_votes').value), used)
+        result: Dict[str, int] = {}
+        taken = set()
+        for b in sorted(votes):
+            mid, n = max(votes[b].items(), key=lambda kv: kv[1])
+            if n >= need and mid not in taken:
+                result[f'{self.get_parameter("bin_frame_prefix").value}{b}'] = mid
+                taken.add(mid)
+        text = json.dumps(result)
+        self.pub_markers.publish(String(data=text))
+        fx_note = ''
+        if scales and self.aruco.params.fx <= 0:
+            fx_note = (f', fitted wrist camera fx ~{np.median(scales):.2f} x '
+                       'the guess (set fx to make it exact)')
+        self.get_logger().info(f'Bin scan ({used} pictures{fx_note}): {text}')
+        response.success = True
+        response.message = text
+        return response
 
     def on_image(self, msg: Image):
+        self.last_image_t = time.monotonic()
         try:
             img = imgmsg_to_bgr(msg)
         except ValueError as e:
             self.get_logger().warn(str(e), throttle_duration_sec=5.0)
             return
-        markers = [m for m in self.aruco.detect(img) if m.id in self.tag_types]
+        markers = [m for m in self.aruco.detect(img) if m.id in self.ids]
         base = self.get_parameter('base_frame').value
-        # our URDF frame for the camera (the driver's own frame names, e.g.
-        # camera_color_optical_frame, are not attached to the robot)
+        # our URDF frame for the camera (the driver's own frame names are not
+        # attached to the robot)
         cam = self.get_parameter('camera_frame').value or msg.header.frame_id
         T_bc = self.lookup(base, cam, Time.from_msg(msg.header.stamp))
-        changed = False
         still = False
         if T_bc is not None:
             if self.last_cam is not None:
                 moved = np.linalg.norm(T_bc[:3, 3] - self.last_cam) * 1000.0
                 still = moved < float(self.get_parameter('still_mm').value)
             self.last_cam = T_bc[:3, 3].copy()
-        out = draw_markers(img.copy(), markers)
-        for m in markers:
-            if m.tvec is None:
-                continue
-            label = self.tag_types[m.id]
-            text = f'{m.id}:{label}'
-            if T_bc is not None:
-                p_base = T_bc[:3, :3] @ m.tvec + T_bc[:3, 3]
-                bin_name, d = self.nearest_bin(p_base, base)
-                if bin_name is not None and not still:
-                    text += f' -> {bin_name}? (camera moving)'
-                    self.pending.pop(m.id, None)
-                elif bin_name is not None:
-                    text += f' -> {bin_name}'
-                    pend = self.pending.get(m.id)
-                    if pend is None or pend[0] != bin_name:
-                        pend = self.pending[m.id] = [bin_name, 0]
-                    pend[1] += 1
-                    confirmed = pend[1] >= int(self.get_parameter('confirm_checks').value)
-                    if confirmed and self.bins.get(bin_name) != label:
-                        # one bin per type: drop it from wherever it was
-                        for b in [b for b, t in self.bins.items() if t == label]:
-                            del self.bins[b]
-                        self.bins[bin_name] = label
-                        changed = True
-                        self.get_logger().info(
-                            f'tag {m.id} ({label}) on {bin_name} ({d * 1000:.0f} mm)')
-                else:
-                    text += ' (no bin near)'
-            c = tuple(int(v) for v in m.corners[0])
-            cv2.putText(out, text, (c[0], c[1] - 6), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.45, (0, 255, 0), 1, cv2.LINE_AA)
-        if T_bc is None:
-            self.get_logger().warn(
-                f'no TF {base} -> {cam}: tags seen but not placed',
-                throttle_duration_sec=5.0)
-        if changed:
-            self.pub_tags.publish(String(data=json.dumps(dict(sorted(self.bins.items())))))
+        else:
+            self.get_logger().warn(f'no TF {base} -> {cam}: markers not placed',
+                                   throttle_duration_sec=5.0)
+
+        found: Dict[int, int] = {}
+        errors: Dict[int, float] = {}
+        if T_bc is not None and markers:
+            pts = {m.id: m.tvec for m in markers if m.tvec is not None}
+            spots = self.spots(base)
+            found, scale, errors = match_markers(
+                pts, T_bc, spots, float(self.get_parameter('match_dist_m').value))
+            with self.lock:
+                if self.collecting and still and spots:
+                    self.used_images += 1
+                    self.scales.append(scale)
+                    for mid, b in found.items():
+                        self.votes.setdefault(b, {})
+                        self.votes[b][mid] = self.votes[b].get(mid, 0) + 1
+
         if self.pub_img.get_subscription_count() > 0:
+            out = draw_markers(img.copy(), markers)
+            for m in markers:
+                if m.id in found:
+                    text = f'{m.id} -> bin_{found[m.id]}'
+                    colour = (0, 200, 0)
+                else:
+                    err = errors.get(m.id)
+                    text = f'{m.id}: no bin' + (f' ({err * 1000:.0f} mm)' if err else '')
+                    colour = (0, 0, 255)
+                c = tuple(int(v) for v in m.corners[0])
+                cv2.putText(out, text, (c[0], c[1] - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, colour, 1, cv2.LINE_AA)
+            if not still:
+                cv2.putText(out, 'camera moving', (10, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.7, (0, 0, 255), 2, cv2.LINE_AA)
             self.pub_img.publish(cv2_to_imgmsg(out, msg.header.stamp, cam))
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = BinTagNode()
+    executor = MultiThreadedExecutor(num_threads=3)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:

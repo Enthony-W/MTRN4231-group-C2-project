@@ -33,6 +33,7 @@ tmux kill-session -t c2 2>/dev/null
 tmux new-session -d -s c2 -n gui "bash -c '$SRC; ros2 launch c2_control_panel control_gui.launch.py; exec bash'"
 tmux new-window -t c2 -n robot    "bash -c '$SRC; ros2 launch actuation actuation.launch.py robot_ip:=$ROBOT_IP gripper_port:=$PORT rviz:=false workspace_guard:=$GUARD; exec bash'"
 tmux new-window -t c2 -n camera   "bash -c '$SRC; ros2 launch fastener_detector fastener_detector.launch.py; exec bash'"
+tmux new-window -t c2 -n bins     "bash -c '$SRC; ros2 launch fastener_detector bin_tags.launch.py; exec bash'"
 tmux new-window -t c2 -n overhead "bash -c '$SRC; ros2 launch fastener_detector overhead_camera.launch.py source:=$OVERHEAD; exec bash'"
 [ "$GUARD" = true ] && tmux new-window -t c2 -n guard "bash -c '$SRC; ros2 launch fastener_detector workspace_guard.launch.py image_topic:=/overhead_camera/image_raw; exec bash'"
 tmux new-window -t c2 -n visual   "bash -c '$SRC; ros2 launch visualisation visualisation.launch.py; exec bash'"
@@ -43,6 +44,7 @@ echo ">>> press Play on the pendant (program with the External Control URCap) <<
 echo "    Robot turns green in the panel's device table once the driver is connected."
 echo
 echo "Started (pick_z = $PICK_Z m). In the C2 Control panel:"
+echo "  0. Bins tab: the marker (20-28) each type goes to - Start reads the bins first"
 echo "  1. Test parts tab: magnet, Locate tray + rack, Home, Above tray, bins, Sort ONE"
 echo "  2. Start to sort the whole tray (hand on the E-stop)"
 echo "Terminal checks instead:  bash scripts/lab_checks.sh"
