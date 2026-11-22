@@ -15,7 +15,7 @@ setup(
         ('share/' + package_name + '/launch', glob('launch/*.launch.py')),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'PyYAML'],
     zip_safe=True,
     maintainer='you',
     maintainer_email='you@example.com',
@@ -32,6 +32,7 @@ setup(
             'locate_tray = fastener_detector.tray_localiser_node:image_main',
             'bin_tags = fastener_detector.bin_tag_node:main',
             'sim_wrist_camera = fastener_detector.sim_wrist_camera_node:main',
+            'workspace_guard = fastener_detector.workspace_guard_node:main',
         ],
     },
 )

@@ -49,6 +49,8 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from . import settings
+
 WASHER = 'washer'
 HEX_BOLT = 'hex_bolt'
 HEX_SCREW = 'hex_screw'
@@ -59,105 +61,81 @@ TARGET_CLASSES = (HEX_SCREW, HEX_BOLT, WASHER)
 ALL_CLASSES = (HEX_SCREW, HEX_BOLT, WASHER, HEX_HEAD_TOP, OTHER)
 
 # BGR colours used for drawing
+# drawing colours (B, G, R): colours: section of camera_perception.yaml
 CLASS_COLOURS: Dict[str, Tuple[int, int, int]] = {
-    HEX_SCREW: (255, 140, 0),     # blue-ish
-    HEX_BOLT: (0, 200, 0),        # green
-    WASHER: (0, 165, 255),        # orange
-    HEX_HEAD_TOP: (200, 0, 200),  # magenta
-    OTHER: (128, 128, 128),       # grey
-}
+    c: settings.colour(c) for c in ALL_CLASSES}
 
 
 @dataclass
+@settings.defaults_from('classifier')
 class ClassifierParams:
-    """Every field here is exposed as a ROS parameter by detector_node."""
-    mode: str = 'shape'               # 'shape' | 'thread' (see module doc)
+    """Every field here is exposed as a ROS parameter by detector_node and
+    the GUI. Values and what each one does: the classifier: section of
+    config/camera_perception.yaml (the only place they are set)."""
+    mode: str
     # --- shape mode ---
-    bg_window: float = 0.10           # how far around (fraction of the image
-                                      # size) the paper brightness is judged.
-                                      # Must be bigger than the biggest part
-    shadow_screws: bool = True        # find screws whose shadow joins them
-                                      # to other parts (by their metal core)
-    paper_blank: bool = False         # blank very dark off-paper areas first
-    nested_parts: bool = True         # also find parts inside a frame
-    parts_off_frame: bool = False     # recover parts stuck to such a frame
-    paper_only: bool = True           # ignore anything off the paper
-                                      # (desk, cloth around the sheet)
-    find_pale_washers: bool = True    # extra search for washers almost the
-                                      # same colour as the paper (by their
-                                      # double ring outline)
-    pale_resolution: int = 800        # working size for that search
-    bg_ignore_bright: bool = True     # also ignore parts brighter than the
-                                      # paper (shiny zinc washers)
-    bg_resolution: int = 160          # working size for the paper estimate
-    bg_smooth: float = 3.0            # blur of the paper estimate (px at
-                                      # that size)
-    diff_thresh: int = 18             # how much darker/brighter than the
-                                      # paper a pixel must be to be a part
-    line_erase: int = 5               # erase lines thinner than this (px at
-                                      # 1280 px image size; scales with size)
-    thin_keep_diff: float = 90.0      # thinner than line_erase but this
-                                      # dark: kept (thin screws)
-    seam_width: int = 7               # also erase long straight lines up to
-                                      # this thick (paper seams / sheet edges)
-    min_area_frac: float = 0.0002     # parts smaller than this * image area
-                                      # are ignored
-    screw_min_aspect: float = 3.0     # length / width to count as a screw
-    screw_max_aspect: float = 30.0
-    screw_min_contrast: float = 55.0  # a screw is shiny/dark metal; paper
-                                      # edges and shadows are much fainter
-    screw_min_width: float = 8.0      # px at 1280 px image size
-    screw_min_length: float = 0.05    # fraction of image size (64 px at 1280)
-    screw_min_fill: float = 0.38      # a screw is straight: it fills much of
-                                      # its bounding rectangle; a curved arc
-                                      # of a shiny washer doesn't
-    hole_max_diff: float = 14.0       # a washer's hole shows paper: pixels
-                                      # this close to the paper colour
-    hole_max_aspect: float = 3.0      # tilted washers have oval holes
-    short_screw_min_aspect: float = 1.35  # stubby screws: this elongated,
-    short_screw_min_end_ratio: float = 1.6  # and head this much wider
-    nut_min_hexness: float = 0.02     # outline this hexagonal -> nut, even
-                                      # with light through its hole
-    hole_close: int = 5               # bridge ruled lines crossing a hole
-    compact_max_aspect: float = 2.2   # nuts / washers are roughly round
-    washer_center_max: float = 15.0   # middle no more different from the
-                                      # paper than this -> washer, else nut
-    split_touching: bool = True       # split parts that touch each other
-    split_neck: float = 0.35          # how deep the neck between two
-                                      # touching parts must be to split
-    split_neck_screw: float = 0.6     # ...and when cutting a part off a
-                                      # screw (deeper, so heads stay on)
-    arc_merge_max_aspect: float = 2.2 # broken pieces are joined only if
-                                      # together they make a round part...
-    merge_max_growth: float = 1.2     # ...no more than this much longer
-                                      # than the biggest piece
+    bg_window: float
+    shadow_screws: bool
+    paper_blank: bool
+    nested_parts: bool
+    parts_off_frame: bool
+    paper_only: bool
+    find_pale_washers: bool
+    pale_resolution: int
+    bg_ignore_bright: bool
+    bg_resolution: int
+    bg_smooth: float
+    diff_thresh: int
+    line_erase: int
+    thin_keep_diff: float
+    seam_width: int
+    min_area_frac: float
+    screw_min_aspect: float
+    screw_max_aspect: float
+    screw_min_contrast: float
+    screw_min_width: float
+    screw_min_length: float
+    screw_min_fill: float
+    hole_max_diff: float
+    hole_max_aspect: float
+    short_screw_min_aspect: float
+    short_screw_min_end_ratio: float
+    nut_min_hexness: float
+    hole_close: int
+    compact_max_aspect: float
+    washer_center_max: float
+    split_touching: bool
+    split_neck: float
+    split_neck_screw: float
+    arc_merge_max_aspect: float
+    merge_max_growth: float
     # --- thread mode: segmentation ---
-    blur_ksize: int = 1
-    threshold_mode: str = 'otsu'      # 'otsu' | 'adaptive' | 'fixed'
-    fixed_threshold: int = 100
-    adaptive_block: int = 51
-    adaptive_c: int = 10
-    polarity: str = 'auto'            # 'auto' | 'dark_parts' | 'light_parts'
-    morph_kernel: int = 0
-    min_area: float = 600.0           # px^2, smaller blobs are ignored
-    max_area_frac: float = 0.6        # ignore blobs bigger than this * image
-    ignore_border: bool = True        # drop blobs touching the image edge
+    blur_ksize: int
+    threshold_mode: str
+    fixed_threshold: int
+    adaptive_block: int
+    adaptive_c: int
+    polarity: str
+    morph_kernel: int
+    min_area: float
+    max_area_frac: float
+    ignore_border: bool
     # --- washer ---
-    washer_min_hole_ratio: float = 0.04   # hole area / outer area
-    washer_min_roundness: float = 0.90    # 1 = perfect ellipse
-    washer_max_aspect: float = 1.6        # allows some perspective tilt
+    washer_min_hole_ratio: float
+    washer_min_roundness: float
+    washer_max_aspect: float
     # --- hex head seen from the top ---
-    hex_min_roundness: float = 0.60
+    hex_min_roundness: float
     # --- side-view bolts / screws ---
-    elongated_min_aspect: float = 1.8
-    head_min_ratio: float = 1.2           # head width / shank width
-    edge_smooth: int = 3                  # px, outline smoothing
-    thread_ripple_thresh: float = 0.009   # edge ripple RMS / shank width
-    screw_min_thread_frac: float = 0.80   # >= this fraction -> hex screw
-    bolt_min_thread_frac: float = 0.10    # below this -> no thread found
+    elongated_min_aspect: float
+    head_min_ratio: float
+    edge_smooth: int
+    thread_ripple_thresh: float
+    screw_min_thread_frac: float
+    bolt_min_thread_frac: float
     # --- output ---
-    min_score: float = 0.0                # hide detections scoring below this
-    show_other: bool = False
+    min_score: float
+    show_other: bool
 
     @classmethod
     def field_names(cls) -> List[str]:

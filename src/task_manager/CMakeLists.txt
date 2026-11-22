@@ -37,6 +37,7 @@ ament_target_dependencies(task_manager
   tf2_ros
   tf2_geometry_msgs
   vision_msgs
+  std_msgs
 )
 
 install(TARGETS

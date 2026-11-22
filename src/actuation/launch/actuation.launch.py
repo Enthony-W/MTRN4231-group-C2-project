@@ -250,6 +250,14 @@ def launch_setup(context, *args, **kwargs):
     # 6. CUSTOM MANIPULATOR NODE
     # ---------------------------------------------------------
 
+    # Workspace guard (fastener_detector workspace_guard, webcam 2): the arm
+    # halts while it reports a person's arm inside the global ArUco area.
+    # auto = required on the real robot (no motion until the guard is
+    # running), optional with fake hardware
+    guard_required = LaunchConfiguration("require_workspace_guard").perform(context)
+    if guard_required == "auto":
+        guard_required = "true" if use_fake_hardware == "false" else "false"
+
     manipulator = Node(
         package="actuation",
         executable="manipulator",
@@ -259,6 +267,13 @@ def launch_setup(context, *args, **kwargs):
             robot_description,
             robot_description_semantic,
             robot_description_kinematics,
+            {
+                "workspace_guard_enabled":
+                    LaunchConfiguration("workspace_guard").perform(context) == "true",
+                "workspace_guard_required": guard_required == "true",
+                "workspace_guard_topic": "/workspace_guard/stop",
+                "workspace_guard_timeout": 0.5,
+            },
         ],
     )
 
@@ -379,6 +394,23 @@ def generate_launch_description():
             default_value="auto",
             choices=["auto", "true", "false"],
             description="Simulate the gripper (auto = simulate when robot hardware is fake)",
+        ),
+
+        DeclareLaunchArgument(
+            "workspace_guard",
+            default_value="true",
+            choices=["true", "false"],
+            description="Halt the arm when the workspace guard (webcam 2) sees a person's arm",
+        ),
+
+        DeclareLaunchArgument(
+            "require_workspace_guard",
+            default_value="auto",
+            choices=["auto", "true", "false"],
+            description=(
+                "Refuse to move until the workspace guard is running "
+                "(auto = on the real robot only)"
+            ),
         ),
 
         OpaqueFunction(function=launch_setup),

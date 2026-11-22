@@ -22,7 +22,10 @@ from typing import Callable, Optional
 
 import cv2
 
-CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'fastener_detector')
+from . import settings
+
+# gui.video_cache_dir in camera_perception.yaml
+CACHE_DIR = os.path.expanduser(str(settings.get('gui', 'video_cache_dir')))
 
 ProgressCb = Callable[[int, int], None]     # (frames done, total frames)
 
@@ -112,7 +115,8 @@ def _shrink_opencv(src, dst, max_width, total, progress, cancel):
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS)
-    fps = fps if 1 <= fps <= 240 else 30.0
+    fps = fps if 1 <= fps <= 240 else \
+        float(settings.get('camera', 'fallback_fps'))
     nw = max_width
     nh = int(round(h * max_width / w / 2)) * 2
     writer = cv2.VideoWriter(dst, cv2.VideoWriter_fourcc(*'mp4v'), fps,

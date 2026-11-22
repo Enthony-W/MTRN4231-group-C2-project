@@ -28,6 +28,7 @@ add_executable(gripper_bridge
 ament_target_dependencies(manipulator
   rclcpp
   rclcpp_action
+  std_msgs
   custom_interfaces
   moveit_ros_planning_interface
   moveit_msgs

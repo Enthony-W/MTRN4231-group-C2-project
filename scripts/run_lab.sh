@@ -5,11 +5,15 @@
 # Defaults: 192.168.0.100  /dev/ttyACM0
 # PICK_Z   = magnet face height above the table when picking (tray floor + part), m
 # OVERHEAD = overhead camera source if not camera:1, e.g. OVERHEAD=camera:/dev/video4
+# GUARD    = false to run without the workspace guard (overhead camera watching
+#            for a person's arm). With it on, the arm will not move until the
+#            guard has seen table markers 7-10
 # Nothing moves until you press a button in the panel (or run lab_checks.sh).
 ROBOT_IP=${1:-192.168.0.100}
 PORT=${2:-/dev/ttyACM0}
 PICK_Z=${PICK_Z:-0.015}
 OVERHEAD=${OVERHEAD:-camera:1}
+GUARD=${GUARD:-true}
 # the repo root = the colcon workspace (scripts/ is inside it); override with WS=...
 ROOT="${WS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 WS=$ROOT
@@ -27,9 +31,10 @@ tmux kill-session -t c2 2>/dev/null
 # the Arduino answers, the cameras when they publish. Restart one part on its
 # own from its tmux window (Ctrl+C, Up, Enter) without touching the others
 tmux new-session -d -s c2 -n gui "bash -c '$SRC; ros2 launch c2_control_panel control_gui.launch.py; exec bash'"
-tmux new-window -t c2 -n robot    "bash -c '$SRC; ros2 launch actuation actuation.launch.py robot_ip:=$ROBOT_IP gripper_port:=$PORT rviz:=false; exec bash'"
+tmux new-window -t c2 -n robot    "bash -c '$SRC; ros2 launch actuation actuation.launch.py robot_ip:=$ROBOT_IP gripper_port:=$PORT rviz:=false workspace_guard:=$GUARD; exec bash'"
 tmux new-window -t c2 -n camera   "bash -c '$SRC; ros2 launch fastener_detector fastener_detector.launch.py; exec bash'"
 tmux new-window -t c2 -n overhead "bash -c '$SRC; ros2 launch fastener_detector overhead_camera.launch.py source:=$OVERHEAD; exec bash'"
+[ "$GUARD" = true ] && tmux new-window -t c2 -n guard "bash -c '$SRC; ros2 launch fastener_detector workspace_guard.launch.py image_topic:=/overhead_camera/image_raw; exec bash'"
 tmux new-window -t c2 -n visual   "bash -c '$SRC; ros2 launch visualisation visualisation.launch.py; exec bash'"
 tmux new-window -t c2 -n task     "bash -c '$SRC; ros2 launch task_manager task_manager.launch.py use_sim:=false auto_start:=false pick_z:=$PICK_Z; exec bash'"
 echo "Started everything. RViz opens with the C2 Control panel."

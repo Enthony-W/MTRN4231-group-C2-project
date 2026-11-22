@@ -20,6 +20,8 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from . import settings
+
 DICTIONARIES = [
     'DICT_4X4_50', 'DICT_4X4_100', 'DICT_4X4_250', 'DICT_4X4_1000',
     'DICT_5X5_50', 'DICT_5X5_100', 'DICT_5X5_250', 'DICT_5X5_1000',
@@ -29,11 +31,10 @@ DICTIONARIES = [
     'DICT_APRILTAG_16h5', 'DICT_APRILTAG_25h9', 'DICT_APRILTAG_36h10',
     'DICT_APRILTAG_36h11',
 ]
-# tried in this order by 'auto' (the biggest set of each size, so any id fits)
-AUTO_ORDER = ['DICT_4X4_1000', 'DICT_5X5_1000', 'DICT_6X6_1000',
-              'DICT_7X7_1000', 'DICT_ARUCO_ORIGINAL', 'DICT_APRILTAG_36h11']
+# tried in this order by 'auto' (aruco.auto_order in camera_perception.yaml)
+AUTO_ORDER = list(settings.get('aruco', 'auto_order'))
 
-MARKER_COLOUR = (255, 0, 255)      # BGR magenta
+MARKER_COLOUR = settings.colour('aruco_marker')
 
 
 def aruco_available() -> bool:
@@ -82,15 +83,16 @@ class Marker:
 
 
 @dataclass
+@settings.defaults_from('aruco')
 class ArucoParams:
-    enabled: bool = True
-    dictionary: str = 'auto'
-    marker_length_m: float = 0.0     # printed side length; 0 = no 3D pose
-    fx: float = 0.0                  # camera calibration (pixels); 0 = guess
-    fy: float = 0.0
-    cx: float = 0.0
-    cy: float = 0.0
-    mask_margin: float = 0.15        # grow the masked area by this * side
+    enabled: bool
+    dictionary: str
+    marker_length_m: float  # printed side length; 0 = no 3D pose
+    fx: float  # camera calibration (pixels); 0 = guess
+    fy: float
+    cx: float
+    cy: float
+    mask_margin: float  # grow the masked area by this * side
 
 
 class ArucoDetector:
