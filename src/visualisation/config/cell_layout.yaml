@@ -38,8 +38,8 @@
     # ArUco markers are read (bin scan at every Start); then each type goes
     # to the bin carrying its marker.
     bin_labels: ["hex_screw", "hex_bolt", "washer", "", "", "", "", "", ""]
-    # Bin ArUco marker (DICT_4X4_50, ids 20-28, 30 mm, in each bin's label
-    # holder) that each type follows. Start-up values only: the control
+    # Bin ArUco marker (DICT_4X4_50, ids 20-28, 30 mm, on a card hooked
+    # over each bin's slot lip) that each type follows. Start-up values only: the control
     # panel's Bins tab changes them and saves them to marker_file, which
     # wins from then on (delete the file to go back to these)
     marker_hex_screw: 20

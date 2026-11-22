@@ -1,7 +1,8 @@
 """Reads the ArUco marker on each storage bin: which marker is in which bin slot.
 
-Every bin carries one marker (IDs 20-28, DICT_4X4_50, 30 mm) in the label
-holder on its front face, centred 30 mm below its slot. The operator gives
+Every bin carries one marker (IDs 20-28, DICT_4X4_50, 30 mm) on a 46 mm
+card hooked over the bottom lip of its slot, hanging flat on the front face
+(marker centre 40.7 mm below the slot centre). The operator gives
 each fastener type a marker in the control panel (scene_visualiser keeps
 that list), so a bin can be moved to any slot and its parts still follow it.
 
@@ -140,8 +141,9 @@ class BinTagNode(Node):
         p('dictionary', 'DICT_4X4_50')
         # Marker centre in its bin's frame (bin_N: x down, z into the bin
         # 10 deg below horizontal, origin 12 mm inside the slot): centred
-        # 30 mm below the slot centre, on the front face (bin_targets.yaml)
-        p('tag_offset_m', [0.0295, 0.0, -0.0068])
+        # 40.7 mm below the slot centre (card hung from the slot's bottom lip:
+        # 17.7 mm half-slot + 23 mm half-card), on the front face (bin_targets.yaml)
+        p('tag_offset_m', [0.0401, 0.0, -0.0049])
         p('match_dist_m', 0.03)          # marker must be this close to its spot
         p('still_mm', 1.0)               # camera moved less than this between images = still
         p('scan_time_s', 2.0)            # how long ~/scan looks

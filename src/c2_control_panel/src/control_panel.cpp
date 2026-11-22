@@ -370,7 +370,7 @@ QWidget * ControlPanel::buildBinsTab()
   auto * w = new QWidget();
   auto * v = new QVBoxLayout(w);
   auto * note = new QLabel(
-    "Each bin carries an ArUco marker (ids 20-28, in its label holder). Pick "
+    "Each bin carries an ArUco marker card (ids 20-28) hooked into its slot. Pick "
     "the marker each type goes to: the parts follow that bin wherever it sits "
     "in the rack. Start reads the markers first (wrist camera, bin scan pose) "
     "and stops with an error if a type's marker is not seen. Apply saves the "

@@ -40,14 +40,14 @@ def generate_launch_description():
 
     # Bin scan (every Start, after the tray and rack are located): the wrist
     # camera reads all 9 bins' ArUco markers at once (bin_tags.launch.py).
-    # It looks at bin_scan_target - the middle bin's marker, centred 30 mm
-    # below its slot on the front face, in the bin_rack frame - from in front
+    # It looks at bin_scan_target - the middle bin's marker, 40.7 mm below
+    # its slot centre (card hung from the slot's bottom lip), in the bin_rack frame - from in front
     # of the rack, bin_scan_tilt_deg down from horizontal (straight on would
     # put the wrist over the robot base). bin_scan_distance = camera to that
     # marker in m; -1 = the same as above the tray (observe_height + the
     # camera's 70 mm above the magnet face = 0.37 m)
     bin_scan_frame = 'bin_rack'
-    bin_scan_target = [0.0, 0.0965, 0.2673]
+    bin_scan_target = [0.0, 0.0965, 0.2566]
     bin_scan_tilt_deg = 45.0
     bin_scan_distance = -1.0
 
