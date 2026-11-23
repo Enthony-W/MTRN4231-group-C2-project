@@ -46,7 +46,17 @@ constexpr int kFirstBinMarker = 20;
 constexpr int kLastBinMarker = 28;
 // Nodes whose log lines are shown in the Log tab
 const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge",
-  "tray_localiser", "scene_visualiser", "fastener_detector"};
+  "tray_localiser", "scene_visualiser", "fastener_detector", "bin_tag_detector",
+  "workspace_guard"};
+
+// Preset views for the two camera panes (the topic box still takes any topic)
+struct CameraPreset {const char * name; const char * topic;};
+const CameraPreset CAMERA_PRESETS[2][2] = {
+  {{"Camera 1 - pieces", "/fastener_detector/annotated_image/compressed"},
+   {"Wrist - bin markers", "/bin_tag_detector/annotated_image"}},
+  {{"Overhead - tray + rack", "/overhead_camera/image_raw"},
+   {"Workspace guard", "/workspace_guard/annotated_image/compressed"}},
+};
 
 // index = row * 3 + col; row 0 = top; col 0 = the hex_screw end, which is on
 // the RIGHT when you stand at the robot facing the bins
@@ -93,9 +103,9 @@ QImage toQImage(const sensor_msgs::msg::Image & m)
 ControlPanel::ControlPanel(QWidget * parent)
 : rviz_common::Panel(parent)
 {
-  cams_[0].title = "Camera 1 - pieces (fastener detector GUI)";
+  cams_[0].title = "Wrist camera (camera 1)";
   cams_[0].topic = "/fastener_detector/annotated_image/compressed";
-  cams_[1].title = "Overhead camera - tray + rack";
+  cams_[1].title = "Overhead camera (camera 2)";
   cams_[1].topic = "/overhead_camera/image_raw";
 
   // Everything in a scroll area, so the panel (and the RViz window) can be
@@ -129,20 +139,43 @@ ControlPanel::ControlPanel(QWidget * parent)
   auto * devices = new QGridLayout();
   devices->setHorizontalSpacing(6);
   devices->setVerticalSpacing(1);
-  const char * device_names[4] = {"Robot Cam", "Overhead Cam", "Robot", "End Effector"};
-  for (int i = 0; i < 4; ++i) {
+  const char * device_names[5] = {"Robot Cam", "Overhead Cam", "Robot", "End Effector",
+    "Workspace guard"};
+  for (int i = 0; i < 5; ++i) {
     devices->addWidget(new QLabel(device_names[i]), i, 0);
     device_labels_[i] = new QLabel("-");
     device_labels_[i]->setAlignment(Qt::AlignCenter);
     device_labels_[i]->setMinimumWidth(90);
     devices->addWidget(device_labels_[i], i, 1);
   }
+  // The guard latches after an arm was in the work area: Reset clears it
+  // (keep the area clear: it relearns the background)
+  guard_reset_btn_ = new QPushButton("Reset");
+  guard_reset_btn_->setToolTip(
+    "Workspace guard: clear a latched stop and relearn the empty work area");
+  guard_reset_btn_->setMaximumHeight(20);
+  connect(guard_reset_btn_, &QPushButton::clicked, this, [this]() {
+      if (!guard_reset_client_ || !guard_reset_client_->service_is_ready()) {
+        addLog("panel: workspace guard not running");
+        return;
+      }
+      guard_reset_client_->async_send_request(
+        std::make_shared<std_srvs::srv::Trigger::Request>(),
+        [this](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture fut) {
+          const auto r = fut.get();
+          addLog(std::string("panel: guard reset -> ") + (r->success ? "" : "FAILED: ") +
+          r->message);
+        });
+    });
+  devices->addWidget(guard_reset_btn_, 4, 2);
   auto * device_box = new QWidget();
   device_box->setLayout(devices);
   device_box->setToolTip(
     "Connected = a message in the last 3 s.\n"
     "Robot Cam: camera 1 image, Overhead Cam: overhead image,\n"
-    "Robot: /joint_states, End Effector: /gripper/state (Arduino heartbeat)");
+    "Robot: /joint_states, End Effector: /gripper/state (Arduino heartbeat)\n"
+    "Workspace guard: Clear / STOP (arm in the work area, table markers not seen...)"
+    " / Not running. While it says STOP the real arm will not move");
   top->addWidget(device_box, 0, Qt::AlignTop | Qt::AlignLeft);
   auto * state_col = new QVBoxLayout();
   state_col->addWidget(state_label_);
@@ -266,6 +299,19 @@ QWidget * ControlPanel::buildCameraTab()
     c.view->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     bv->addWidget(c.view, 1);
     auto * row = new QHBoxLayout();
+    c.view_choice = new QComboBox();
+    for (const auto & p : CAMERA_PRESETS[i]) {c.view_choice->addItem(p.name, p.topic);}
+    c.view_choice->addItem("Other (type a topic)", "");
+    const int known = c.view_choice->findData(c.topic);
+    c.view_choice->setCurrentIndex(known >= 0 ? known : c.view_choice->count() - 1);
+    connect(
+      c.view_choice, QOverload<int>::of(&QComboBox::activated), this, [this, i](int idx) {
+        const QString t = cams_[i].view_choice->itemData(idx).toString();
+        if (t.isEmpty()) {cams_[i].topic_edit->setFocus(); return;}
+        cams_[i].topic_edit->setText(t);
+        resubscribeCameras();
+      });
+    row->addWidget(c.view_choice);
     c.topic_edit = new QLineEdit(c.topic);
     c.topic_edit->setToolTip("Image topic (ending in /compressed = JPEG). Enter to apply");
     connect(c.topic_edit, &QLineEdit::returnPressed, this, &ControlPanel::resubscribeCameras);
@@ -318,14 +364,19 @@ QWidget * ControlPanel::buildTestTab()
   test_buttons_.insert(test_buttons_.end(), {set, on});   // Off is always allowed
 
   // Cameras / localisation
-  auto * g2 = new QGroupBox("2. Overhead camera");
+  auto * g2 = new QGroupBox("2. Cameras: overhead (tray + rack), wrist (bin markers)");
   auto * l2 = new QVBoxLayout(g2);
   auto * loc = button("Locate tray + rack",
       "One overhead photo -> tray pose, tray_markers frame and rack pose (no arm motion)");
   connect(loc, &QPushButton::clicked, this, [this]() {sendCommand("locate");});
   l2->addWidget(loc);
+  auto * scan = button("Scan bins",
+      "Locate, move the wrist camera to the bin scan pose and read the bins' markers "
+      "(result: Bins tab; picture: Cameras tab, 'Wrist - bin markers'). No sorting");
+  connect(scan, &QPushButton::clicked, this, [this]() {sendCommand("scan_bins");});
+  l2->addWidget(scan);
   v->addWidget(g2);
-  test_buttons_.push_back(loc);
+  test_buttons_.insert(test_buttons_.end(), {loc, scan});
 
   // Arm
   auto * g3 = new QGroupBox("3. Arm motion (MoveIt)");
@@ -342,9 +393,14 @@ QWidget * ControlPanel::buildTestTab()
       "(where the angled place starts), magnet off");
   connect(visit, &QPushButton::clicked, this,
     [this]() {sendCommand(QString("bin:%1").arg(visit_bin_->currentIndex()));});
+  auto * insert = button("Insert into bin", "Full place move into this bin's slot and "
+      "straight back out, magnet off (checks the slot clearance)");
+  connect(insert, &QPushButton::clicked, this,
+    [this]() {sendCommand(QString("insert:%1").arg(visit_bin_->currentIndex()));});
   l3->addWidget(visit_bin_, 1, 0);
   l3->addWidget(visit, 1, 1);
-  test_buttons_.push_back(visit);
+  l3->addWidget(insert, 2, 1);
+  test_buttons_.insert(test_buttons_.end(), {visit, insert});
   v->addWidget(g3);
   test_buttons_.insert(test_buttons_.end(), {home, observe});
 
@@ -354,9 +410,14 @@ QWidget * ControlPanel::buildTestTab()
   auto * one = button("Sort ONE fastener",
       "Locate, look, pick the best piece, check it left the tray, drop it in its bin, stop");
   connect(one, &QPushButton::clicked, this, [this]() {sendCommand("sort_one");});
+  auto * put_back = button("Pick + put back",
+      "Locate, look, pick the best piece, check it left the tray, then put it back "
+      "where it was (no bins)");
+  connect(put_back, &QPushButton::clicked, this, [this]() {sendCommand("pick_return");});
+  l4->addWidget(put_back);
   l4->addWidget(one);
   v->addWidget(g4);
-  test_buttons_.push_back(one);
+  test_buttons_.insert(test_buttons_.end(), {put_back, one});
 
   v->addStretch(1);
   auto * scroll = new QScrollArea();
@@ -568,6 +629,23 @@ void ControlPanel::subscribe()
         static_cast<qint64>(m->stamp.sec) * 1000 + m->stamp.nanosec / 1000000);
       addLog(t.toString("HH:mm:ss").toStdString() + " " + lvl + " [" + m->name + "] " + m->msg);
     });
+  guard_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+    "/workspace_guard/stop", rclcpp::QoS(1).reliable().transient_local(),
+    [this](std_msgs::msg::Bool::SharedPtr m) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      guard_stop_ = m->data;
+      guard_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
+  guard_status_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/workspace_guard/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
+      static const std::regex reason_re("\"reason\"\\s*:\\s*\"([^\"]*)\"");
+      std::smatch r;
+      if (std::regex_search(m->data, r, reason_re)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        guard_reason_ = r[1].str();
+      }
+    });
+  guard_reset_client_ = node_->create_client<std_srvs::srv::Trigger>("/workspace_guard/reset");
   subscribeCamera(0);
   subscribeCamera(1);
 }
@@ -608,6 +686,8 @@ void ControlPanel::subscribeCamera(int i)
 void ControlPanel::resubscribeCameras()
 {
   for (int i = 0; i < 2; ++i) {
+    const int idx = cams_[i].view_choice->findData(cams_[i].topic_edit->text().trimmed());
+    cams_[i].view_choice->setCurrentIndex(idx >= 0 ? idx : cams_[i].view_choice->count() - 1);
     if (cams_[i].topic_edit->text() != cams_[i].topic) {
       cams_[i].topic = cams_[i].topic_edit->text().trimmed();
       if (node_) {subscribeCamera(i);}
@@ -676,7 +756,9 @@ void ControlPanel::refresh()
   QImage imgs[2];
   bool fresh[2];
   double cam_age[2];
-  double joint_age = -1.0, magnet_age = -1.0;
+  double joint_age = -1.0, magnet_age = -1.0, guard_age = -1.0;
+  bool guard_stop = true;
+  std::string guard_reason;
   const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -696,6 +778,9 @@ void ControlPanel::refresh()
     }
     joint_age = joint_time_.nanoseconds() ? (now - joint_time_).seconds() : -1.0;
     magnet_age = magnet_time_.nanoseconds() ? (now - magnet_time_).seconds() : -1.0;
+    guard_age = guard_time_.nanoseconds() ? (now - guard_time_).seconds() : -1.0;
+    guard_stop = guard_stop_;
+    guard_reason = guard_reason_;
   }
 
   // device table: connected = a message in the last 3 s
@@ -705,6 +790,22 @@ void ControlPanel::refresh()
     device_labels_[i]->setText(ok ? "Connected" : "Not connected");
     device_labels_[i]->setStyleSheet(QString("padding:1px 4px; border-radius:3px; background:") +
       (ok ? "#a5d6a7;" : "#ef9a9a;"));
+  }
+  {
+    // Workspace guard: heartbeat ~10 Hz; quiet for 1.5 s = not running
+    const bool running = guard_age >= 0.0 && guard_age < 1.5;
+    std::string shown = !running ? "Not running" : (guard_stop ? "STOP" : "Clear");
+    device_labels_[4]->setText(QString::fromStdString(shown));
+    device_labels_[4]->setToolTip(
+      running ? QString::fromStdString(guard_reason) :
+      QString("No /workspace_guard/stop heartbeat (the real arm will not move without it)"));
+    device_labels_[4]->setStyleSheet(QString("padding:1px 4px; border-radius:3px; background:") +
+      (!running ? "#e0e0e0;" : (guard_stop ? "#ef9a9a;" : "#a5d6a7;")));
+    if (running && guard_stop && !guard_reason.empty()) {shown += ": " + guard_reason;}
+    if (shown != guard_shown_ && !guard_shown_.empty()) {
+      addLog("panel: workspace guard -> " + shown);
+    }
+    guard_shown_ = shown;
   }
 
   // state colour
@@ -808,6 +909,10 @@ void ControlPanel::load(const rviz_common::Config & config)
   QString t;
   if (config.mapGetString("Camera1Topic", &t)) {cams_[0].topic = t; cams_[0].topic_edit->setText(t);}
   if (config.mapGetString("OverheadTopic", &t)) {cams_[1].topic = t; cams_[1].topic_edit->setText(t);}
+  for (auto & c : cams_) {
+    const int idx = c.view_choice->findData(c.topic);
+    c.view_choice->setCurrentIndex(idx >= 0 ? idx : c.view_choice->count() - 1);
+  }
   if (node_) {subscribeCamera(0); subscribeCamera(1);}
 }
 

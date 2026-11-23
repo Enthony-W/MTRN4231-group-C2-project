@@ -7,6 +7,7 @@ find_package(rviz_common REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(vision_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
@@ -24,7 +25,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(${PROJECT_NAME} Qt5::Widgets)
 ament_target_dependencies(${PROJECT_NAME}
-  rclcpp rviz_common ament_index_cpp pluginlib std_msgs sensor_msgs vision_msgs rcl_interfaces custom_interfaces)
+  rclcpp rviz_common ament_index_cpp pluginlib std_msgs std_srvs sensor_msgs vision_msgs rcl_interfaces custom_interfaces)
 
 pluginlib_export_plugin_description_file(rviz_common plugins.xml)
 

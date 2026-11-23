@@ -218,6 +218,9 @@ private:
    */
   State handleScanningBins();
 
+  /// PLACING in the pick + put back test: the part back to its pick pose.
+  State handlePuttingBack();
+
   /**
    * @brief Bin scan pose of the magnet face, in base: the wrist camera
    *        bin_scan_distance from bin_scan_target (middle bin's marker, in
@@ -423,6 +426,11 @@ private:
   /// TESTING: where to move and what to call it.
   geometry_msgs::msg::PoseStamped test_pose_;
   std::string test_name_;
+  /// TESTING: PURE_MOVE (home, bin approach) or MOVE_PLACE (insert into a bin)
+  uint8_t test_op_{custom_interfaces::action::Manipulate::Goal::PURE_MOVE};
+  double test_retract_{0.0};
+  /// Pick + put back test: PLACING puts the part back on the tray
+  bool put_back_{false};
   std::map<std::string, int> sorted_;
   rclcpp::Service<TaskCommand>::SharedPtr command_srv_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;

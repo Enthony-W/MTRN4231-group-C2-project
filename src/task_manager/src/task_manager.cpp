@@ -326,6 +326,7 @@ void TaskManager::transitionTo(State next)
     scan_pose_.reset();
     scan_future_ = {};
     scan_pending_ = false;
+    put_back_ = false;
   }
   RCLCPP_INFO(
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
@@ -788,8 +789,42 @@ TaskManager::State TaskManager::handleVerifying()
   return State::DETECTING;
 }
 
+TaskManager::State TaskManager::handlePuttingBack()
+{
+  // Pick + put back test: the part goes back where it was picked, magnet on
+  // until it is down there (MOVE_PLACE releases it at the pick pose)
+  const double retract_dist = get_parameter("pick_retract_dist").as_double();
+  switch (runGoal(Manipulate::Goal::MOVE_PLACE, target_.pose, retract_dist, "put back", true)) {
+    case GoalStatus::IN_PROGRESS:
+      return State::PLACING;
+    case GoalStatus::SUCCEEDED:
+      RCLCPP_INFO(get_logger(), "Put the %s back on the tray (pick test)", target_.label.c_str());
+      return State::READY;
+    case GoalStatus::FAILED:
+      if (last_goal_error_.rfind("Linear retract failed", 0) == 0) {
+        // Already released on the tray: don't place again, just get out
+        RCLCPP_WARN(get_logger(), "%s put back, but the retract failed: going home",
+          target_.label.c_str());
+        const auto home = poseFromParams("home");
+        if (home) {
+          test_pose_ = *home;
+          test_name_ = "home (after a failed retract)";
+          test_op_ = Manipulate::Goal::PURE_MOVE;
+          put_back_ = false;
+          return State::TESTING;
+        }
+        return State::ERROR;
+      }
+      return retryOrError(State::PLACING, "put back");
+  }
+  return State::ERROR;
+}
+
 TaskManager::State TaskManager::handlePlacing()
 {
+  if (put_back_) {
+    return handlePuttingBack();
+  }
   auto bin = poseFromParams("place_" + target_.label);
   // The bin labels (ArUco tags / cell_layout.yaml, via /cell/bin_labels) say
   // which bin holds this type: an identity pose in that bin's place frame is
@@ -1293,6 +1328,18 @@ void TaskManager::onCommand(
     stop_at_ = State::DETECTING;
     transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
     res->message = "moving above the tray";
+  } else if (cmd == "scan_bins") {
+    if (!get_parameter("scan_bins").as_bool()) {return refuse("scan_bins is false");}
+    scan_pending_ = true;
+    stop_at_ = State::MOVING_TO_TRAY;
+    transitionTo(State::LOCATING_TRAY);
+    res->message = "locating, then reading the bin markers";
+  } else if (cmd == "pick_return") {
+    failed_picks_ = 0;
+    one_cycle_ = true;
+    put_back_ = true;
+    transitionTo(tray_located_ ? State::MOVING_TO_TRAY : State::LOCATING_TRAY);
+    res->message = "picking one fastener and putting it back";
   } else if (cmd == "sort_one") {
     failed_picks_ = 0;
     one_cycle_ = true;
@@ -1303,6 +1350,7 @@ void TaskManager::onCommand(
     if (!home) {return refuse("no home_pose");}
     test_pose_ = *home;
     test_name_ = "home";
+    test_op_ = Manipulate::Goal::PURE_MOVE;
     transitionTo(State::TESTING);
     res->message = "moving home";
   } else if (cmd.rfind("bin:", 0) == 0) {
@@ -1315,8 +1363,23 @@ void TaskManager::onCommand(
     if (!in_base) {return refuse("no TF for " + p.header.frame_id);}
     test_pose_ = *in_base;
     test_name_ = cmd;
+    test_op_ = Manipulate::Goal::PURE_MOVE;
     transitionTo(State::TESTING);
     res->message = "moving above " + p.header.frame_id;
+  } else if (cmd.rfind("insert:", 0) == 0) {
+    // The real place move (approach, straight in, straight back out) with the
+    // magnet off: checks the slot clearance without a part
+    geometry_msgs::msg::PoseStamped p;
+    p.header.frame_id = "bin_" + cmd.substr(7) + get_parameter("bin_place_suffix").as_string();
+    p.pose.orientation.w = 1.0;
+    const auto in_base = toBaseFrame(p);
+    if (!in_base) {return refuse("no TF for " + p.header.frame_id);}
+    test_pose_ = *in_base;
+    test_name_ = cmd;
+    test_op_ = Manipulate::Goal::MOVE_PLACE;
+    test_retract_ = get_parameter("place_retract_dist").as_double();
+    transitionTo(State::TESTING);
+    res->message = "inserting into " + p.header.frame_id + " and back out (magnet off)";
   } else {
     return refuse("unknown command '" + cmd + "'");
   }
@@ -1325,7 +1388,8 @@ void TaskManager::onCommand(
 
 TaskManager::State TaskManager::handleTesting()
 {
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, test_pose_, 0.0, test_name_, false)) {
+  const double retract = test_op_ == Manipulate::Goal::PURE_MOVE ? 0.0 : test_retract_;
+  switch (runGoal(test_op_, test_pose_, retract, test_name_, false)) {
     case GoalStatus::IN_PROGRESS: return State::TESTING;
     case GoalStatus::SUCCEEDED:
       RCLCPP_INFO(get_logger(), "Test '%s' done", test_name_.c_str());

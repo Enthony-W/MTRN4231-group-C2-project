@@ -27,10 +27,12 @@
 #include "rviz_common/panel.hpp"
 #include "custom_interfaces/srv/set_magnet.hpp"
 #include "custom_interfaces/srv/task_command.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "rcl_interfaces/msg/log.hpp"
 #include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "vision_msgs/msg/detection3_d_array.hpp"
@@ -90,6 +92,15 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr log_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr bins_sub_, marker_types_sub_;
+  // Workspace guard (/workspace_guard/stop + /workspace_guard/status)
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr guard_status_sub_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr guard_reset_client_;
+  bool guard_stop_ = true;              // mutex_
+  std::string guard_reason_;            // mutex_
+  rclcpp::Time guard_time_{0, 0, RCL_STEADY_TIME};   // mutex_
+  std::string guard_shown_;             // last state written to the log
+  QPushButton * guard_reset_btn_ = nullptr;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
   std::map<std::string, int> bin_of_;   // mutex_: type -> bin index (/cell/bin_labels)
   std::map<std::string, int> marker_of_;  // mutex_: type -> marker id (/cell/bin_marker_types)
@@ -113,6 +124,7 @@ private:
     QLabel * view = nullptr;
     QLabel * info = nullptr;
     QLineEdit * topic_edit = nullptr;
+    QComboBox * view_choice = nullptr;   // preset topics for this pane
   };
   Camera cams_[2];
   void subscribeCamera(int i);
@@ -131,8 +143,9 @@ private:
   std::string last_status_;
 
   // ---- widgets ----
-  // device table, top left: Robot Cam, Overhead Cam, Robot, End Effector
-  QLabel * device_labels_[4] = {nullptr, nullptr, nullptr, nullptr};
+  // device table, top left: Robot Cam, Overhead Cam, Robot, End Effector,
+  // Workspace guard
+  QLabel * device_labels_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
   QLabel * state_label_ = nullptr;
   QLabel * status_label_ = nullptr;
   QLabel * magnet_label_ = nullptr;
