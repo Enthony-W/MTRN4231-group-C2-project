@@ -29,6 +29,7 @@
 #include "moveit/robot_state/conversions.h"
 #include "moveit/robot_state/robot_state.h"
 #include "moveit_msgs/msg/collision_object.hpp"
+#include "moveit_msgs/srv/apply_planning_scene.hpp"
 #include "moveit_msgs/srv/get_state_validity.hpp"
 #include "shape_msgs/msg/solid_primitive.hpp"
 #include "moveit_msgs/msg/robot_trajectory.hpp"
@@ -123,6 +124,12 @@ public:
 
     magnet_client_ = create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
     state_validity_client_ = create_client<moveit_msgs::srv::GetStateValidity>("/check_state_validity");
+    // Collision objects go to MoveIt through one long-lived client in its own
+    // callback group, so a call made from a subscription callback is answered
+    // on another executor thread (see apply_collision_objects)
+    scene_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    apply_scene_client_ = create_client<moveit_msgs::srv::ApplyPlanningScene>(
+      "/apply_planning_scene", rmw_qos_profile_services_default, scene_callback_group_);
     magnet_strength_publisher_ = create_publisher<std_msgs::msg::Float32>("/magnet_strength", 10);
 
     // Continuously publishes the last acknowledged magnet strength at 10 Hz
@@ -261,6 +268,8 @@ private:
   std::shared_ptr<MoveGroup> move_group_;
   rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedPtr magnet_client_;
   rclcpp::Client<moveit_msgs::srv::GetStateValidity>::SharedPtr state_validity_client_;
+  rclcpp::CallbackGroup::SharedPtr scene_callback_group_;
+  rclcpp::Client<moveit_msgs::srv::ApplyPlanningScene>::SharedPtr apply_scene_client_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr magnet_strength_publisher_;
 
   rclcpp::TimerBase::SharedPtr magnet_strength_timer_;
@@ -759,9 +768,7 @@ private:
     object.mesh_poses.push_back(pose.pose);
     object.operation = moveit_msgs::msg::CollisionObject::ADD;
 
-    moveit::planning_interface::PlanningSceneInterface planning_scene;
-
-    if (!planning_scene.applyCollisionObject(object)) {
+    if (!apply_collision_objects({object})) {
       RCLCPP_ERROR(
         get_logger(),
         "Failed to update collision object '%s'",
@@ -774,6 +781,35 @@ private:
       "Updated collision object '%s' in frame '%s'",
       id.c_str(),
       pose.header.frame_id.c_str());
+  }
+
+  // Adds/updates collision objects in MoveIt's planning scene and waits for
+  // MoveIt to confirm. Replaces a PlanningSceneInterface made per call: that
+  // creates a new client each time and calls straight away, and when MoveIt's
+  // reply goes out before the new client is discovered it is lost ("failed to
+  // send response to /apply_planning_scene (timeout)") and the call never
+  // returns. Here the client lives as long as the node, and an unanswered
+  // request is sent again.
+  bool apply_collision_objects(const std::vector<moveit_msgs::msg::CollisionObject> & objects)
+  {
+    if (!apply_scene_client_->wait_for_service(std::chrono::seconds(10))) {
+      RCLCPP_ERROR(get_logger(), "MoveIt /apply_planning_scene service is unavailable");
+      return false;
+    }
+    auto request = std::make_shared<moveit_msgs::srv::ApplyPlanningScene::Request>();
+    request->scene.is_diff = true;
+    request->scene.robot_state.is_diff = true;
+    request->scene.world.collision_objects = objects;
+    for (int attempt = 1; attempt <= 3 && rclcpp::ok(); ++attempt) {
+      auto future = apply_scene_client_->async_send_request(request);
+      if (future.wait_for(std::chrono::seconds(3)) == std::future_status::ready) {
+        return future.get()->success;
+      }
+      apply_scene_client_->remove_pending_request(future);
+      RCLCPP_WARN(
+        get_logger(), "No reply from /apply_planning_scene (attempt %d/3), sending again", attempt);
+    }
+    return false;
   }
 
   // Approximates regions beyond safety planes with solid boxes
@@ -829,8 +865,7 @@ private:
       -SAFETY_CEILING_XY_EXTENT, SAFETY_CEILING_XY_EXTENT,
       HARD_ARM_HEIGHT_Z, SAFETY_CEILING_TOP));
 
-    moveit::planning_interface::PlanningSceneInterface planning_scene;
-    if (!planning_scene.applyCollisionObjects(objects)) {
+    if (!apply_collision_objects(objects)) {
       throw std::runtime_error(
         "Failed to apply safety collision objects to the MoveIt planning scene");
     }
