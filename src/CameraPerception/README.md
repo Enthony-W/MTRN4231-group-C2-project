@@ -104,11 +104,11 @@ doesn't clash with a URDF frame - a TF frame can only have one parent).
 
 ## Bin ArUco markers (wrist camera)
 
-Each storage bin carries one marker - DICT_4X4_50, ids 20-28, 30 mm black
-square - on a 46 x 46 mm card with a 15 mm flap
-(`markers/bin_markers_ids_20-28_30mm.pdf`). The flap hooks over the bottom
+Each storage bin carries one marker - DICT_4X4_50, ids 20-28, 25 mm black
+square - on a 46 x 33 mm card with a 15 mm flap
+(`markers/bin_markers_ids_20-28_25mm.pdf`). The flap hooks over the bottom
 lip of the bin's slot, so the card hangs flat on the front face and the
-marker centre is 40.7 mm below the slot centre (17.7 mm half-slot + 23 mm
+marker centre is 34.2 mm below the slot centre (17.7 mm half-slot + 16.5 mm
 half-card). The control panel's Bins tab
 says which marker each fastener type follows, so bins can be swapped around
 the rack and the parts still go to the right bin.

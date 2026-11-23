@@ -4,7 +4,7 @@ Draws the ArUco marker of each bin (sim_tags: 'bin index:marker id') where
 the real camera would see it, using TF for the camera and bin poses, and
 publishes it as the wrist camera image + camera_info. The markers sit
 upright on the bins' front faces (rack front), hung from each slot's bottom
-lip (centre 40.7 mm below the slot centre).
+lip (centre 34.2 mm below the slot centre).
 
 Default layout: markers 20-28, with 22 (washer by default) on bin_0 and 20
 (hex_screw) on bin_2 - swapped from cell_layout.yaml, so the robot should
@@ -42,9 +42,9 @@ class SimWristCamera(Node):
         p('camera_frame', 'wrist_camera_optical')
         p('bin_frame_prefix', 'bin_')
         p('sim_tags', '0:22, 1:21, 2:20, 3:23, 4:24, 5:25, 6:26, 7:27, 8:28')  # bin : marker id
-        p('tag_size_m', 0.030)
+        p('tag_size_m', 0.025)
         # marker centre in the bin frame (as bin_tag_detector's tag_offset_m)
-        p('tag_offset_m', [0.0401, 0.0, -0.0049])
+        p('tag_offset_m', [0.0337, 0.0, -0.0060])
         p('rack_frame', 'bin_rack')   # markers stand upright in this frame's x-z plane
         p('dictionary', 'DICT_4X4_50')
         p('width', 640)

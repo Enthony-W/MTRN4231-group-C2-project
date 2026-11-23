@@ -1,8 +1,8 @@
 """Reads the ArUco marker on each storage bin: which marker is in which bin slot.
 
-Every bin carries one marker (IDs 20-28, DICT_4X4_50, 30 mm) on a 46 mm
+Every bin carries one marker (IDs 20-28, DICT_4X4_50, 25 mm) on a 46 x 33 mm
 card hooked over the bottom lip of its slot, hanging flat on the front face
-(marker centre 40.7 mm below the slot centre). The operator gives
+(marker centre 34.2 mm below the slot centre). The operator gives
 each fastener type a marker in the control panel (scene_visualiser keeps
 that list), so a bin can be moved to any slot and its parts still follow it.
 
@@ -137,16 +137,17 @@ class BinTagNode(Node):
         p('bin_frame_prefix', 'bin_')
         p('num_bins', 9)
         p('marker_ids', '20-28')         # the bin markers; others are ignored
-        p('tag_size_m', 0.030)           # printed black square side
+        p('tag_size_m', 0.025)           # printed black square side
         p('dictionary', 'DICT_4X4_50')
         # Marker centre in its bin's frame (bin_N: x down, z into the bin
         # 10 deg below horizontal, origin 12 mm inside the slot): centred
-        # 40.7 mm below the slot centre (card hung from the slot's bottom lip:
-        # 17.7 mm half-slot + 23 mm half-card), on the front face (bin_targets.yaml)
-        p('tag_offset_m', [0.0401, 0.0, -0.0049])
+        # 34.2 mm below the slot centre (card hung from the slot's bottom lip:
+        # 17.7 mm half-slot + 16.5 mm half-card), on the front face (bin_targets.yaml)
+        p('tag_offset_m', [0.0337, 0.0, -0.0060])
         p('match_dist_m', 0.03)          # marker must be this close to its spot
         p('still_mm', 1.0)               # camera moved less than this between images = still
         p('scan_time_s', 2.0)            # how long ~/scan looks
+        p('scan_extra_s', 4.0)           # longest extra wait for still pictures
         p('min_votes', 2)                # still pictures a bin's marker must be seen in
         # calibration if there is no camera_info (0 = rough guess; the depth
         # fit above copes with a wrong focal length)
@@ -235,8 +236,18 @@ class BinTagNode(Node):
         with self.lock:
             self.votes, self.used_images, self.scales = {}, 0, []
             self.collecting = True
-        t_end = time.monotonic() + float(self.get_parameter('scan_time_s').value)
-        while time.monotonic() < t_end and rclpy.ok():
+        t0 = time.monotonic()
+        t_end = t0 + float(self.get_parameter('scan_time_s').value)
+        # up to scan_extra_s longer if too few still pictures came in yet
+        # (just started, camera still settling)
+        t_max = t_end + float(self.get_parameter('scan_extra_s').value)
+        need_used = int(self.get_parameter('min_votes').value)
+        while rclpy.ok():
+            now = time.monotonic()
+            with self.lock:
+                used = self.used_images
+            if now >= t_max or (now >= t_end and used >= need_used):
+                break
             time.sleep(0.05)
         with self.lock:
             self.collecting = False

@@ -119,7 +119,7 @@ TaskManager::TaskManager()
   // the camera's height above the magnet face, from TF)
   declare_parameter("scan_bins", true);   // false = keep the cell_layout.yaml bins
   declare_parameter("bin_scan_frame", std::string("bin_rack"));
-  declare_parameter("bin_scan_target", std::vector<double>{0.0, 0.0965, 0.2566});
+  declare_parameter("bin_scan_target", std::vector<double>{0.0, 0.0965, 0.2631});
   declare_parameter("bin_scan_tilt_deg", 45.0);
   declare_parameter("bin_scan_distance", -1.0);
   declare_parameter("bin_scan_timeout", 10.0);   // s for the scan service to answer

@@ -21,14 +21,14 @@ def generate_launch_description():
         'image_topic': image_topic,
         'camera_info_topic': info_topic,
         'camera_frame': 'wrist_camera_optical',
-        'tag_size_m': 0.030,              # printed black square side - MEASURE
+        'tag_size_m': 0.025,              # printed black square side - MEASURE
         'dictionary': 'DICT_4X4_50',
-        # marker centre in its bin's frame: 46 mm card hooked over the slot's
-        # bottom lip -> 40.7 mm below the slot centre, on the front face.
+        # marker centre in its bin's frame: 46 x 33 mm card hooked over the slot's
+        # bottom lip -> 34.2 mm below the slot centre, on the front face.
         # Marker centre b metres below the slot centre instead (bin frame is
         # tilted 10 deg): x = 0.0020 + 0.985 * (b - 0.0021),
         #                 z = -0.0116 + 0.174 * (b - 0.0021)
-        'tag_offset_m': [0.0401, 0.0, -0.0049],
+        'tag_offset_m': [0.0337, 0.0, -0.0060],
     }
     return LaunchDescription([
         DeclareLaunchArgument('use_sim', default_value='false',

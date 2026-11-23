@@ -375,7 +375,7 @@ QWidget * ControlPanel::buildBinsTab()
     "in the rack. Start reads the markers first (wrist camera, bin scan pose) "
     "and stops with an error if a type's marker is not seen. Apply saves the "
     "choice (~/.ros/c2_bin_markers.yaml). Print: CameraPerception/markers/"
-    "bin_markers_ids_20-28_30mm.pdf.");
+    "bin_markers_ids_20-28_25mm.pdf.");
   note->setWordWrap(true);
   note->setStyleSheet("color:#555;");
   v->addWidget(note);
