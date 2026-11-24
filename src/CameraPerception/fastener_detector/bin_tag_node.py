@@ -176,6 +176,7 @@ class BinTagNode(Node):
         self.used_images = 0
         self.scales: List[float] = []
         self.last_image_t = 0.0
+        self.stats = {}
 
         group = ReentrantCallbackGroup()
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -235,6 +236,8 @@ class BinTagNode(Node):
     def on_scan(self, request, response):
         with self.lock:
             self.votes, self.used_images, self.scales = {}, 0, []
+            self.stats = {'images': 0, 'still': 0, 'no_tf': 0, 'no_bins': 0,
+                          'other_ids': set(), 'bin_ids': set(), 'unmatched': {}}
             self.collecting = True
         t0 = time.monotonic()
         t_end = t0 + float(self.get_parameter('scan_time_s').value)
@@ -252,11 +255,10 @@ class BinTagNode(Node):
         with self.lock:
             self.collecting = False
             votes, used, scales = self.votes, self.used_images, self.scales
+            st = self.stats
         if used == 0:
             response.success = False
-            response.message = ('no usable wrist camera picture (no images on '
-                                 f'{self.get_parameter("image_topic").value}, '
-                                 'camera moving, or no TF for the bins)')
+            response.message = self.explain_failure(st)
             self.get_logger().error('Bin scan: ' + response.message)
             return response
         need = min(int(self.get_parameter('min_votes').value), used)
@@ -278,6 +280,32 @@ class BinTagNode(Node):
         response.message = text
         return response
 
+    def explain_failure(self, st) -> str:
+        """Why no picture could be used, from what the scan saw."""
+        topic = self.get_parameter('image_topic').value
+        if st['images'] == 0:
+            return (f'no images on {topic} - is the wrist camera stream running '
+                    '(start_detector.sh / fastenercam :8082) and the wrist_video_source '
+                    'node (bin_tags.launch.py)?')
+        if st['no_tf'] >= st['images']:
+            return (f"{st['images']} images but no TF base -> "
+                    f"{self.get_parameter('camera_frame').value} (robot_state_publisher?)")
+        if st['no_bins'] >= st['images']:
+            return (f"{st['images']} images but no bin frames "
+                    f"({self.get_parameter('bin_frame_prefix').value}0..8) - rack not located?")
+        if st['still'] == 0:
+            return f"{st['images']} images, but the camera was never still (arm moving?)"
+        if not st['bin_ids']:
+            other = sorted(st['other_ids'])
+            return (f"{st['still']} still images, but no bin marker "
+                    f"({min(self.ids)}-{max(self.ids)}) detected"
+                    + (f'; other markers seen: {other}' if other else '; no markers at all')
+                    + ' - are the bins in view (Cameras tab, Wrist - bin markers)? '
+                    'Markers too small/blurred, or wrong tag_size_m/dictionary?')
+        um = ', '.join(f'{k}: {v * 1000:.0f} mm off' for k, v in sorted(st['unmatched'].items()))
+        return (f"bin markers {sorted(st['bin_ids'])} seen but none matched a bin slot"
+                f" ({um}) - rack pose wrong, or tag_offset_m / tag_size_m not right?")
+
     def on_image(self, msg: Image):
         self.last_image_t = time.monotonic()
         try:
@@ -285,7 +313,8 @@ class BinTagNode(Node):
         except ValueError as e:
             self.get_logger().warn(str(e), throttle_duration_sec=5.0)
             return
-        markers = [m for m in self.aruco.detect(img) if m.id in self.ids]
+        all_markers = self.aruco.detect(img)
+        markers = [m for m in all_markers if m.id in self.ids]
         base = self.get_parameter('base_frame').value
         # our URDF frame for the camera (the driver's own frame names are not
         # attached to the robot)
@@ -303,18 +332,30 @@ class BinTagNode(Node):
 
         found: Dict[int, int] = {}
         errors: Dict[int, float] = {}
-        if T_bc is not None and markers:
+        spots = self.spots(base) if T_bc is not None else {}
+        if T_bc is not None and markers and spots:
             pts = {m.id: m.tvec for m in markers if m.tvec is not None}
-            spots = self.spots(base)
             found, scale, errors = match_markers(
                 pts, T_bc, spots, float(self.get_parameter('match_dist_m').value))
             with self.lock:
-                if self.collecting and still and spots:
+                if self.collecting and still:
                     self.used_images += 1
                     self.scales.append(scale)
                     for mid, b in found.items():
                         self.votes.setdefault(b, {})
                         self.votes[b][mid] = self.votes[b].get(mid, 0) + 1
+        with self.lock:
+            if self.collecting:
+                st = self.stats
+                st['images'] += 1
+                st['no_tf'] += T_bc is None
+                st['no_bins'] += T_bc is not None and not spots
+                st['still'] += bool(still)
+                st['other_ids'].update(m.id for m in all_markers if m.id not in self.ids)
+                st['bin_ids'].update(m.id for m in markers)
+                for mid, err in errors.items():
+                    if mid not in found:
+                        st['unmatched'][mid] = min(err, st['unmatched'].get(mid, err))
 
         if self.pub_img.get_subscription_count() > 0:
             out = draw_markers(img.copy(), markers)
