@@ -7,9 +7,12 @@
 # Tests (only from READY / DONE / ERROR):
 #   home          move to the home pose
 #   locate        overhead camera: find the tray and the rack
+#   scan_bins     locate, then read the bins' ArUco markers from the bin scan pose
 #   observe       move above the tray (locates it first if needed)
 #   sort_one      sort one fastener, then READY
+#   pick_return   pick one fastener, verify, put it back where it was
 #   bin:<n>       move above bin n's place pose (magnet off), e.g. bin:0
+#   insert:<n>    full place move into bin n's slot and back out (magnet off)
 string command
 ---
 bool success
