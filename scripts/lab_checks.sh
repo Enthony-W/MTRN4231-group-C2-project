@@ -1,6 +1,6 @@
 #!/bin/bash
 # Lab checks, one at a time from a terminal (the control panel's Test parts
-# tab does the same). Each one waits for Enter. Run while run_lab.sh is up.
+# tab does the same). Each one waits for Enter. Run while c2_bringup lab.launch.py is up.
 #   bash scripts/lab_checks.sh
 ROOT="${WS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 source /opt/ros/humble/setup.bash; source $ROOT/install/setup.bash

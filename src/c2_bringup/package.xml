@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>c2_bringup</name>
+  <version>0.1.0</version>
+  <description>One-command launch of the whole C2 fastener sorting cell (real lab or full simulation)</description>
+  <maintainer email="zackamore@gmail.com">Zack Edelman</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>actuation</exec_depend>
+  <exec_depend>c2_control_panel</exec_depend>
+  <exec_depend>fastener_detector</exec_depend>
+  <exec_depend>task_manager</exec_depend>
+  <exec_depend>visualisation</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -9,7 +9,7 @@ for the demo video (robot + RViz screen recording side by side).
 - Tray: 20 mixed parts (7 screws, 7 nuts, 6 washers), spread out, none touching.
 - Same `PICK_Z` and magnet strength for all runs (record them):
   `PICK_Z = ____ m`, magnet `____ %`.
-- After each run: `bash scripts/save_logs.sh`, then copy `logs/` to
+- After each run: `bash scripts/save_logs.sh` (copies the run's ROS logs to `logs/`), then copy `logs/` to
   `docs/trials/run<N>/` (the task log has the state changes with times).
 
 ## Runs

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from collections import deque
 from urllib.parse import urlsplit
@@ -94,6 +95,52 @@ def open_capture(source: str):
     return cap, is_camera
 
 
+class LatestFrameReader:
+    """Reads a live camera / stream as fast as it delivers, in a thread, and
+    keeps only the newest frame.
+
+    Reading one frame per publish tick from a ~30 fps stream lets unread
+    frames pile up in OpenCV's / the network's buffer (CAP_PROP_BUFFERSIZE
+    is ignored for http streams), so every picture is older than the last.
+    Draining continuously keeps the published picture live.
+    """
+
+    def __init__(self, cap):
+        self.cap = cap
+        self.lock = threading.Lock()
+        self.frame = None
+        self.seq = 0
+        self.failed = False
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        fails = 0
+        while not self._stop.is_set():
+            ok, frame = self.cap.read()
+            if not ok or frame is None:
+                fails += 1
+                if fails > 30:              # ~ a second or more of nothing
+                    self.failed = True
+                    return
+                time.sleep(0.03)
+                continue
+            fails = 0
+            with self.lock:
+                self.frame = frame
+                self.seq += 1
+
+    def latest(self):
+        """(frame, seq) of the newest frame (frame None before the first)."""
+        with self.lock:
+            return self.frame, self.seq
+
+    def stop(self):
+        self._stop.set()
+        self.thread.join(timeout=2.0)
+
+
 class VideoSourceNode(Node):
     def __init__(self):
         super().__init__('video_source')
@@ -118,6 +165,8 @@ class VideoSourceNode(Node):
         self.frame_idx = 0
         self.frame_count = 0
         self.last_frame = None
+        self.reader = None          # LatestFrameReader for live cameras / streams
+        self.last_seq = 0
         self.timer = None
         self.period = 1.0 / 30.0
 
@@ -149,6 +198,9 @@ class VideoSourceNode(Node):
         self.timer = self.create_timer(period, self._tick)
 
     def _close(self):
+        if self.reader is not None:
+            self.reader.stop()
+            self.reader = None
         if self.cap is not None:
             self.cap.release()
         self.cap = None
@@ -188,6 +240,9 @@ class VideoSourceNode(Node):
                     self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
         self.frame_count = 0 if self.is_camera else \
             int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if self.is_camera:
+            self.reader = LatestFrameReader(self.cap)
+            self.last_seq = 0
         fps = float(self.get_parameter('fps').value)
         if fps <= 0:
             native = self.cap.get(cv2.CAP_PROP_FPS)
@@ -205,6 +260,19 @@ class VideoSourceNode(Node):
         frame = None
         if self.get_parameter('paused').value and self.last_frame is not None:
             frame = self.last_frame
+        elif self.reader is not None:
+            # live camera / stream: the newest frame the reader thread has
+            if self.reader.failed:
+                self.error = 'camera read failed'
+                self._close()
+                return
+            frame, seq = self.reader.latest()
+            if frame is None or seq == self.last_seq:
+                return                      # nothing new since the last tick
+            self.last_seq = seq
+            frame = self._shrink(frame)
+            self.frame_idx += 1
+            self.last_frame = frame
         else:
             ok, frame = self.cap.read()
             if not ok:
@@ -221,18 +289,22 @@ class VideoSourceNode(Node):
                     self._close()
                     return
             self.frame_idx += 1
-            max_w = int(self.get_parameter('max_width').value)
-            if max_w > 0 and frame.shape[1] > max_w:
-                # big frames (e.g. 1080p phone video) are slow to pass
-                # between ROS nodes; shrink them once here
-                scale = max_w / frame.shape[1]
-                frame = cv2.resize(frame, None, fx=scale, fy=scale,
-                                   interpolation=cv2.INTER_AREA)
+            frame = self._shrink(frame)
             self.last_frame = frame
         self._pub_times.append(time.monotonic())
         self.pub.publish(cv2_to_imgmsg(
             frame, self.get_clock().now().to_msg(),
             self.get_parameter('frame_id').value))
+
+    def _shrink(self, frame):
+        max_w = int(self.get_parameter('max_width').value)
+        if max_w > 0 and frame.shape[1] > max_w:
+            # big frames (e.g. 1080p phone video) are slow to pass
+            # between ROS nodes; shrink them once here
+            scale = max_w / frame.shape[1]
+            frame = cv2.resize(frame, None, fx=scale, fy=scale,
+                               interpolation=cv2.INTER_AREA)
+        return frame
 
     def _measured_fps(self) -> float:
         now = time.monotonic()

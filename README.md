@@ -161,6 +161,7 @@ flowchart TB
 | `visualisation` | URDF of the UR5e with our end effector; `scene_visualiser` (tray, rack, bins, held part, bin labels in RViz; bin TF frames). |
 | `bin_rack_description` | Bin rack geometry and the slot/place pose of each of the 9 bins. |
 | `c2_control_panel` | RViz panel: start/stop, per-part tests, bin marker assignment, camera views, device status. |
+| `c2_bringup` | Launch files that start the whole cell in one command: `lab.launch.py` (real robot) and `sim.launch.py` (everything simulated). |
 | `custom_interfaces` | Our action and service definitions (below). |
 
 ### 2.3 Node functions
@@ -320,7 +321,7 @@ course `4231` Docker container).
 ```bash
 # 1. ROS 2 Humble + MoveIt 2 + UR driver (if not already installed)
 sudo apt install ros-humble-desktop ros-humble-moveit ros-humble-ur \
-                 ros-humble-vision-msgs python3-opencv python3-pyqt5 python3-yaml tmux
+                 ros-humble-vision-msgs python3-opencv python3-pyqt5 python3-yaml
 
 # 2. Workspace: this repository is the colcon workspace
 git clone https://github.com/UNSW-MTRN4231/group-C2-project.git
@@ -364,17 +365,20 @@ scan does not need the camera's intrinsics.
 ### 5.1 One command
 
 ```bash
-# Real robot (lab):
-PICK_Z=0.013 bash scripts/run_lab.sh 192.168.0.100 /dev/ttyACM0
+colcon build && source install/setup.bash
+# Real robot (lab); the Windows camera streams first: bash scripts/start_detector.sh
+ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0 pick_z:=0.013
 # Everything simulated (no robot, cameras or Arduino):
-bash scripts/run_home_sim.sh
+ros2 launch c2_bringup sim.launch.py
 ```
 
-The script builds the workspace and starts every part in its own tmux window
-(UR driver + MoveIt + manipulator + gripper bridge, cameras, bin marker reader,
-workspace guard, visualisation, task manager) with RViz and the control panel.
-Nothing waits on anything else; the panel's device table turns green as each
-part connects. On the real robot, press **Play** on the pendant when asked.
+One launch file (`src/c2_bringup/launch/`) starts every part at once (UR driver
++ MoveIt + manipulator + gripper bridge, cameras, bin marker reader, workspace
+guard, visualisation, task manager) with RViz and the control panel. Nothing
+waits on anything else; the panel's device table turns green as each part
+connects. On the real robot, press **Play** on the pendant when asked. Other
+arguments: `workspace_guard:=false`, `overhead_source:=`, `wrist_source:=`
+(`ros2 launch c2_bringup lab.launch.py --show-args`).
 
 ### 5.2 Operating
 
@@ -387,7 +391,7 @@ part connects. On the real robot, press **Play** on the pendant when asked.
    DETECTING → PICKING → RETURNING → VERIFYING → PLACING`, repeated until
    `DONE`. The sorted counts update per type.
 4. **Stop** finishes the current part; **Abort** cancels the current move.
-   Shut down with `tmux kill-session -t c2`.
+   Shut down with Ctrl+C in the launch terminal.
 
 ### 5.3 Troubleshooting
 
@@ -396,7 +400,7 @@ part connects. On the real robot, press **Play** on the pendant when asked.
 | Robot never turns green | Robot IP / network, External Control program playing on the pendant |
 | Arm does not move on the real robot | Workspace guard row: `STOP` (clear the area, Reset) or `Not running`; or switch it off in the panel |
 | `Bin scan: no bin found for washer (marker 22)` | Card missing or hidden; Bins tab assignment; Cameras tab → *Wrist – bin markers* |
-| `no answer from the manipulator` | Wait for MoveIt to start; save logs with `bash scripts/save_logs.sh` |
+| `no answer from the manipulator` | Wait for MoveIt to start; copy the logs with `bash scripts/save_logs.sh` (latest `~/.ros/log` run → `logs/`) |
 | Tray not found | Overhead stream running (`scripts/start_detector.sh`), markers 0-3 and 7-10 visible |
 
 Automated tests (no hardware): `bash tests/run_all_tests.sh` and
@@ -487,9 +491,10 @@ which made lab time far more productive.
 │   ├── visualisation/         URDF with end effector, scene_visualiser, cell layout
 │   ├── bin_rack_description/  rack geometry and bin place poses
 │   ├── c2_control_panel/      RViz control panel plugin
+│   ├── c2_bringup/            one-command launch: lab.launch.py, sim.launch.py
 │   └── custom_interfaces/     Manipulate.action, SetMagnet, LocateTray, TaskCommand
 ├── firmware/gripper_driver/   Arduino electromagnet firmware
-├── scripts/                   one-command launch (run_lab.sh, run_home_sim.sh), lab helpers
+├── scripts/                   lab helpers (camera streams, checks, log copy)
 ├── tests/                     system and fault tests with simulated hardware
 ├── tools/                     USB relay for running the gripper from a Mac host
 └── docs/                      diagrams and images used in this README

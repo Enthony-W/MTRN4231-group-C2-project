@@ -15,7 +15,7 @@ Logs go to `tests/results/` and `tests/results_errors/` (not in git).
 |---|---|
 | `run_all_tests.sh` | the main suite |
 | `run_error_tests.sh` | firmware/bridge tests + one fault per run of the whole system |
-| `fake_cams.py` | simulated cameras: overhead photo (reference, tray, rack markers), camera 1's pieces + picture. Also used by `scripts/run_home_sim.sh`. Fault options in its docstring |
+| `fake_cams.py` | simulated cameras: overhead photo (reference, tray, rack markers), camera 1's pieces + picture. Also used by `c2_bringup sim.launch.py`. Fault options in its docstring |
 | `gripper_hw_test.py`, `arduino_emu/` | compiles `firmware/gripper_driver/gripper_driver.ino` for Linux on a pseudo-terminal and tests it with the real `gripper_bridge` |
 | `command_test.py` | control panel commands (`/task_manager/command`) |
 | `bin_test.py` | every bin 0-8: a type sent to it from the Bins tab, sort one, placed there |

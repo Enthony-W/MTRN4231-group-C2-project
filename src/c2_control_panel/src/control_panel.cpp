@@ -174,7 +174,7 @@ ControlPanel::ControlPanel(QWidget * parent)
   guard_switch_->setToolTip(
     "Workspace guard on/off (in the manipulator). Off: the arm ignores the guard\n"
     "and moves even with a person in the work area. Starts as set at launch\n"
-    "(run_lab.sh GUARD=true/false)");
+    "(lab.launch.py workspace_guard:=true/false)");
   connect(guard_switch_, &QCheckBox::clicked, this, [this](bool on) {
       if (!on) {
         const auto answer = QMessageBox::warning(

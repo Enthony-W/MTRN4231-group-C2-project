@@ -1,10 +1,12 @@
 #!/bin/bash
-# Saves what every tmux window (tmux session c2) has printed into logs/ in the
-# repo, so it can be read outside the container.
+# Copies the logs of the latest ros2 launch run (c2_bringup lab / sim) into
+# logs/ in the repo, so they can be read outside the container / lab PC.
 #   bash scripts/save_logs.sh
+# ROS writes them to ~/.ros/log/<date-time-host-pid>/ (launch.log = everything
+# the launch printed, plus one file per process).
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-mkdir -p "$ROOT/logs"
-for w in $(tmux list-windows -t c2 -F '#W' 2>/dev/null); do
-  tmux capture-pane -p -J -S -20000 -t "c2:$w" > "$ROOT/logs/$w.txt"
-  echo "logs/$w.txt  ($(wc -l < "$ROOT/logs/$w.txt") lines)"
-done
+LATEST=$(ls -td ~/.ros/log/*/ 2>/dev/null | head -1)
+[ -n "$LATEST" ] || { echo "no logs in ~/.ros/log"; exit 1; }
+rm -rf "$ROOT/logs"; mkdir -p "$ROOT/logs"
+cp -r "$LATEST"* "$ROOT/logs/"
+echo "copied $LATEST -> logs/ ($(ls "$ROOT/logs" | wc -l) files, main one: logs/launch.log)"
