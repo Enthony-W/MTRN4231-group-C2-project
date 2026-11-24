@@ -49,7 +49,7 @@ def generate_launch_description():
     bin_scan_frame = 'bin_rack'
     bin_scan_target = [0.0, 0.0965, 0.2631]
     bin_scan_tilt_deg = 45.0
-    bin_scan_distance = -1.0
+    bin_scan_distance = 0.30
 
     # Tray frame: the tray pose returned by the /locate_tray service (overhead
     # camera), with its origin at the tray centre, so the centre is [0, 0].
