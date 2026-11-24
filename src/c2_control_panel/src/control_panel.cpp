@@ -22,6 +22,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QTabWidget>
 #include <QTimer>
@@ -168,6 +169,30 @@ ControlPanel::ControlPanel(QWidget * parent)
         });
     });
   devices->addWidget(guard_reset_btn_, 4, 2);
+  guard_switch_ = new QCheckBox("On");
+  guard_switch_->setEnabled(false);   // until the manipulator reports its state
+  guard_switch_->setToolTip(
+    "Workspace guard on/off (in the manipulator). Off: the arm ignores the guard\n"
+    "and moves even with a person in the work area. Starts as set at launch\n"
+    "(run_lab.sh GUARD=true/false)");
+  connect(guard_switch_, &QCheckBox::clicked, this, [this](bool on) {
+      if (!on) {
+        const auto answer = QMessageBox::warning(
+          this, "Workspace guard off?",
+          "With the guard off the arm moves even when a person is in the work area.\n"
+          "Use the pendant / e-stop to stop it.\n\nSwitch the guard off?",
+          QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+          guard_switch_->setChecked(true);
+          return;
+        }
+      }
+      std_msgs::msg::Bool m;
+      m.data = on;
+      guard_enable_pub_->publish(m);
+      addLog(std::string("panel: workspace guard -> switch ") + (on ? "ON" : "OFF"));
+    });
+  devices->addWidget(guard_switch_, 4, 3);
   auto * device_box = new QWidget();
   device_box->setLayout(devices);
   device_box->setToolTip(
@@ -646,6 +671,13 @@ void ControlPanel::subscribe()
       }
     });
   guard_reset_client_ = node_->create_client<std_srvs::srv::Trigger>("/workspace_guard/reset");
+  guard_enable_pub_ = node_->create_publisher<std_msgs::msg::Bool>("/workspace_guard/enable", 10);
+  guard_active_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+    "/workspace_guard/active", rclcpp::QoS(1).reliable().transient_local(),
+    [this](std_msgs::msg::Bool::SharedPtr m) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      guard_active_ = m->data ? 1 : 0;
+    });
   subscribeCamera(0);
   subscribeCamera(1);
 }
@@ -759,6 +791,7 @@ void ControlPanel::refresh()
   double joint_age = -1.0, magnet_age = -1.0, guard_age = -1.0;
   bool guard_stop = true;
   std::string guard_reason;
+  int guard_active = -1;
   const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -781,6 +814,7 @@ void ControlPanel::refresh()
     guard_age = guard_time_.nanoseconds() ? (now - guard_time_).seconds() : -1.0;
     guard_stop = guard_stop_;
     guard_reason = guard_reason_;
+    guard_active = guard_active_;
   }
 
   // device table: connected = a message in the last 3 s
@@ -794,18 +828,31 @@ void ControlPanel::refresh()
   {
     // Workspace guard: heartbeat ~10 Hz; quiet for 1.5 s = not running
     const bool running = guard_age >= 0.0 && guard_age < 1.5;
-    std::string shown = !running ? "Not running" : (guard_stop ? "STOP" : "Clear");
-    device_labels_[4]->setText(QString::fromStdString(shown));
-    device_labels_[4]->setToolTip(
-      running ? QString::fromStdString(guard_reason) :
-      QString("No /workspace_guard/stop heartbeat (the real arm will not move without it)"));
-    device_labels_[4]->setStyleSheet(QString("padding:1px 4px; border-radius:3px; background:") +
-      (!running ? "#e0e0e0;" : (guard_stop ? "#ef9a9a;" : "#a5d6a7;")));
-    if (running && guard_stop && !guard_reason.empty()) {shown += ": " + guard_reason;}
-    if (shown != guard_shown_ && !guard_shown_.empty()) {
-      addLog("panel: workspace guard -> " + shown);
+    if (guard_active >= 0) {
+      guard_switch_->setEnabled(true);
+      if (guard_switch_->isChecked() != (guard_active == 1)) {
+        const QSignalBlocker block(guard_switch_);
+        guard_switch_->setChecked(guard_active == 1);
+      }
     }
-    guard_shown_ = shown;
+    if (guard_active == 0) {
+      device_labels_[4]->setText("Off");
+      device_labels_[4]->setToolTip("Switched off: the arm ignores the workspace guard");
+      device_labels_[4]->setStyleSheet("padding:1px 4px; border-radius:3px; background:#ffcc80;");
+    } else {
+      std::string shown = !running ? "Not running" : (guard_stop ? "STOP" : "Clear");
+      device_labels_[4]->setText(QString::fromStdString(shown));
+      device_labels_[4]->setToolTip(
+        running ? QString::fromStdString(guard_reason) :
+        QString("No /workspace_guard/stop heartbeat (the real arm will not move without it)"));
+      device_labels_[4]->setStyleSheet(QString("padding:1px 4px; border-radius:3px; background:") +
+        (!running ? "#e0e0e0;" : (guard_stop ? "#ef9a9a;" : "#a5d6a7;")));
+      if (running && guard_stop && !guard_reason.empty()) {shown += ": " + guard_reason;}
+      if (shown != guard_shown_ && !guard_shown_.empty()) {
+        addLog("panel: workspace guard -> " + shown);
+      }
+      guard_shown_ = shown;
+    }
   }
 
   // state colour

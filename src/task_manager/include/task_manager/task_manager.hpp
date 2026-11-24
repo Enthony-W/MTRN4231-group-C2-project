@@ -485,7 +485,8 @@ private:
 
   /// Workspace guard: stop flag from webcam 2, when it was last heard from,
   /// and whether the state machine is paused because of it.
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_sub_, guard_active_sub_;
+  bool guard_active_{true};   // /workspace_guard/active (switch in the control panel)
   bool guard_seen_{false};
   bool guard_stop_{false};
   rclcpp::Time guard_last_msg_;

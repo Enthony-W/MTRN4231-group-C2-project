@@ -329,6 +329,11 @@ private:
   rclcpp::CallbackGroup::SharedPtr guard_callback_group_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_subscriber_;
   rclcpp::TimerBase::SharedPtr guard_watchdog_timer_;
+  // Switch (control panel): /workspace_guard/enable in, /workspace_guard/active
+  // out (latched). Off = the guard's messages are ignored and never stop the arm
+  std::atomic<bool> guard_active_{true};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_enable_subscriber_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr guard_active_publisher_;
 
   rclcpp_action::GoalResponse handle_goal(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const Manipulate::Goal> goal)
@@ -985,9 +990,11 @@ private:
     guard_required_ = param_or_declare<bool>("workspace_guard_required", false);
     guard_timeout_s_ = param_or_declare<double>("workspace_guard_timeout", 0.5);
 
+    guard_active_.store(enabled);
     if (!enabled) {
-      RCLCPP_WARN(get_logger(), "Workspace guard DISABLED (workspace_guard_enabled:=false)");
-      return;
+      RCLCPP_WARN(
+        get_logger(), "Workspace guard OFF (workspace_guard_enabled:=false; the control "
+        "panel can switch it on)");
     }
 
     // Own callback group so a stop is never queued behind other callbacks
@@ -995,6 +1002,28 @@ private:
       rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions options;
     options.callback_group = guard_callback_group_;
+
+    // On/off switch from the control panel; the current state is latched on
+    // /workspace_guard/active for the panel and the task manager
+    guard_active_publisher_ = create_publisher<std_msgs::msg::Bool>(
+      "/workspace_guard/active", rclcpp::QoS(1).reliable().transient_local());
+    guard_enable_subscriber_ = create_subscription<std_msgs::msg::Bool>(
+      "/workspace_guard/enable", 10,
+      [this](const std_msgs::msg::Bool::SharedPtr message) {
+        if (guard_active_.exchange(message->data) != message->data) {
+          if (message->data) {
+            RCLCPP_WARN(get_logger(), "Workspace guard switched ON by the operator");
+          } else {
+            RCLCPP_WARN(
+              get_logger(), "Workspace guard switched OFF by the operator - the arm will "
+              "move even with a person in the work area");
+          }
+        }
+        publish_guard_active();
+        evaluate_workspace_guard();
+      },
+      options);
+    publish_guard_active();
 
     guard_subscriber_ = create_subscription<std_msgs::msg::Bool>(
       topic, rclcpp::QoS(1).reliable().transient_local(),
@@ -1011,7 +1040,7 @@ private:
       [this]() {evaluate_workspace_guard();},
       guard_callback_group_);
 
-    if (guard_required_) {
+    if (guard_required_ && enabled) {
       set_safety_stop(true, "waiting for the workspace guard on " + topic);
     }
     RCLCPP_INFO(
@@ -1019,8 +1048,19 @@ private:
       topic.c_str(), guard_required_ ? "yes" : "no", guard_timeout_s_);
   }
 
+  void publish_guard_active()
+  {
+    std_msgs::msg::Bool msg;
+    msg.data = guard_active_.load();
+    guard_active_publisher_->publish(msg);
+  }
+
   void evaluate_workspace_guard()
   {
+    if (!guard_active_.load()) {
+      set_safety_stop(false, "workspace guard switched off");
+      return;
+    }
     if (!guard_seen_.load()) {
       if (guard_required_) {
         set_safety_stop(true, "no message from the workspace guard yet");

@@ -101,6 +101,12 @@ private:
   rclcpp::Time guard_time_{0, 0, RCL_STEADY_TIME};   // mutex_
   std::string guard_shown_;             // last state written to the log
   QPushButton * guard_reset_btn_ = nullptr;
+  // On/off switch: asks the manipulator (/workspace_guard/enable), shows what
+  // it reports (/workspace_guard/active, latched)
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr guard_enable_pub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_active_sub_;
+  int guard_active_ = -1;               // mutex_: -1 unknown (no manipulator), 0 off, 1 on
+  QCheckBox * guard_switch_ = nullptr;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
   std::map<std::string, int> bin_of_;   // mutex_: type -> bin index (/cell/bin_labels)
   std::map<std::string, int> marker_of_;  // mutex_: type -> marker id (/cell/bin_marker_types)

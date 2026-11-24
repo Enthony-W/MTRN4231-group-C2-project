@@ -145,6 +145,10 @@ TaskManager::TaskManager()
     "workspace_guard_topic", std::string("/workspace_guard/stop"));
   declare_parameter("workspace_guard_timeout", 0.5);
   guard_last_msg_ = now();
+  // On/off switch (control panel -> manipulator, which latches the state here)
+  guard_active_sub_ = create_subscription<std_msgs::msg::Bool>(
+    "/workspace_guard/active", rclcpp::QoS(1).reliable().transient_local(),
+    [this](std_msgs::msg::Bool::SharedPtr msg) {guard_active_ = msg->data;});
   guard_sub_ = create_subscription<std_msgs::msg::Bool>(
     guard_topic, rclcpp::QoS(1).reliable().transient_local(),
     [this](std_msgs::msg::Bool::SharedPtr msg) {
@@ -207,6 +211,9 @@ TaskManager::TaskManager()
 
 bool TaskManager::guardStopActive() const
 {
+  if (!guard_active_) {
+    return false;   // switched off in the control panel
+  }
   if (!guard_seen_) {
     return false;   // no guard running; the manipulator decides if that is OK
   }
