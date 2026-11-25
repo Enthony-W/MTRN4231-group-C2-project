@@ -263,7 +263,9 @@ class WorkspaceGuard:
         self._stopped_by_arm = False
         self._latched = False
         self._learn_now = False
-        self._static_skin_since: Optional[float] = None
+        self._static_skin_held = 0.0       # still, stale-table time (s)
+        self._last_learn_t: Optional[float] = None
+        self._static_moved: Optional[np.ndarray] = None
         self.table_relearned = 0          # times the stale table colours were replaced
         self.table = TableColours()
         # table colours saved last time: used to spot an arm at start-up
@@ -279,7 +281,9 @@ class WorkspaceGuard:
         area clear). learn_now: take the very next frame as the background
         (and table colours) straight away, whatever is in it."""
         self._learn_now = learn_now
-        self._static_skin_since = None
+        self._static_skin_held = 0.0
+        self._last_learn_t = None
+        self._static_moved = None
         self._bg = None
         self._bg_frames = 0
         self._prev_gray = None
@@ -513,12 +517,16 @@ class WorkspaceGuard:
             self._bg_frames < p.bg_warmup_frames)
         if learning:
             moving = 0.0
+            mv = None
             if self._prev_gray is not None:
                 mv = cv2.absdiff(gray, self._prev_gray)
                 mv = cv2.bitwise_and(
                     (mv > p.motion_thresh).astype(np.uint8) * 255, zone_mask)
                 moving = share(mv)
             self._prev_gray = gray.copy()
+            dt = 0.0 if self._last_learn_t is None else \
+                min(max(now - self._last_learn_t, 0.0), 1.0)
+            self._last_learn_t = now
             stats['moving'] = moving
             skin_table = p.use_table_colours and \
                 stats['skin'] >= p.skin_table_frac
@@ -533,6 +541,7 @@ class WorkspaceGuard:
             if suspect is not None:
                 suspect = clean(suspect)
                 dbg['arm'] = suspect
+                stats['arm'] = share(suspect)
                 arm_blobs, small[:] = self._blobs(suspect, min_area)
             if arm_blobs and suspect is not None and skin_table and \
                     p.static_skin_frac > 0.0:
@@ -541,19 +550,43 @@ class WorkspaceGuard:
                 # not an arm - arms move and are never this big. After
                 # static_skin_s of it, relearn the table colours from the
                 # current picture instead of restarting learning forever.
+                # "Still" is judged on the suspect pixels themselves, so
+                # people moving elsewhere in the zone and camera noise don't
+                # count, and a brief blip pauses the timer instead of
+                # restarting it (it decays at the same rate it builds).
                 big = share(suspect) >= p.static_skin_frac
-                still = moving <= p.still_frac
-                if big and still:
-                    if self._static_skin_since is None:
-                        self._static_skin_since = now
-                    held = now - self._static_skin_since
+                sus_px = max(1, cv2.countNonZero(suspect))
+                sus_moving = 0.0 if mv is None else \
+                    cv2.countNonZero(cv2.bitwise_and(mv, suspect)) / sus_px
+                stats['suspect_moving'] = sus_moving
+                still = sus_moving <= p.still_frac
+                if big:
+                    self._static_skin_held = max(
+                        0.0, self._static_skin_held + (dt if still else -dt))
+                    # everything that moved while waiting (a hand, say) is
+                    # kept out of the relearned table colours
+                    if mv is not None:
+                        self._static_moved = mv.copy() \
+                            if self._static_moved is None else \
+                            cv2.bitwise_or(self._static_moved, mv)
+                else:
+                    self._static_skin_held = 0.0
+                    self._static_moved = None
+                if big:
+                    held = self._static_skin_held
                     stats['static_skin_s'] = held
                     if held >= p.static_skin_s:
-                        self.table.learn(ycc, skin, zone_area, 1.0)
+                        learn_px = skin
+                        if self._static_moved is not None:
+                            learn_px = cv2.bitwise_and(skin, cv2.bitwise_not(
+                                cv2.dilate(self._static_moved, k,
+                                           iterations=4)))
+                        self._static_moved = None
+                        self.table.learn(ycc, learn_px, zone_area, 1.0)
                         self._save_table()
                         self.table_from_file = True
                         self.table_relearned += 1
-                        self._static_skin_since = None
+                        self._static_skin_held = 0.0
                         self._bg = None
                         self._bg_frames = 0
                         self._hits = 0
@@ -573,7 +606,9 @@ class WorkspaceGuard:
                         f'relearning them in {p.static_skin_s - held:.0f} s '
                         'unless it moves (keep the area clear)', True,
                         arm_blobs, True)
-            self._static_skin_since = None
+            else:
+                self._static_skin_held = 0.0
+                self._static_moved = None
             if arm_blobs:
                 # skin seen: start again, so an arm is never learned
                 self._bg = None
