@@ -42,6 +42,11 @@ How it works, per frame from the overhead camera (webcam 2):
        table colours saved last time (`table_model_file`). With no saved
        file this can't be told apart, so the first learning trusts that
        the area is clear and saves the table colours for next time.
+     * saved table colours gone stale (light or table changed): a big
+       skin-coloured area (`static_skin_frac` of the zone) that does not
+       move for `static_skin_s` is the table, not an arm (arms move and
+       are smaller), so the table colours are relearned from it instead of
+       learning restarting forever.
 
 4. Debounce. `trigger_frames` frames in a row with an arm -> STOP.
    `clear_seconds` with no arm -> clear (unless `latch`, then reset()).
@@ -117,6 +122,11 @@ class GuardParams:
     table_learn_rate: float  # 0..1 per frame, from background pixels only
     table_model_file: str  # saved table colours ('' = don't save)
     skin_table_frac: float  # zone this skin coloured = a skin-coloured table
+    # learning stuck on "skin" that is really the table (light changed since
+    # the table colours were saved): this much of the zone, not moving, for
+    # this long -> relearn the table colours from it and carry on (0 = off)
+    static_skin_frac: float
+    static_skin_s: float
     # ---- start-up learning ----
     shadow_min_ratio: float  # a shadow keeps at least this much brightness
     shadow_chroma_tol: float  # colour balance change still a shadow; 0 = off
@@ -253,6 +263,8 @@ class WorkspaceGuard:
         self._stopped_by_arm = False
         self._latched = False
         self._learn_now = False
+        self._static_skin_since: Optional[float] = None
+        self.table_relearned = 0          # times the stale table colours were replaced
         self.table = TableColours()
         # table colours saved last time: used to spot an arm at start-up
         # on a skin-coloured table
@@ -267,6 +279,7 @@ class WorkspaceGuard:
         area clear). learn_now: take the very next frame as the background
         (and table colours) straight away, whatever is in it."""
         self._learn_now = learn_now
+        self._static_skin_since = None
         self._bg = None
         self._bg_frames = 0
         self._prev_gray = None
@@ -521,6 +534,46 @@ class WorkspaceGuard:
                 suspect = clean(suspect)
                 dbg['arm'] = suspect
                 arm_blobs, small[:] = self._blobs(suspect, min_area)
+            if arm_blobs and suspect is not None and skin_table and \
+                    p.static_skin_frac > 0.0:
+                # A large skin-coloured area that does not move is the table
+                # (the saved table colours are stale: light / table changed),
+                # not an arm - arms move and are never this big. After
+                # static_skin_s of it, relearn the table colours from the
+                # current picture instead of restarting learning forever.
+                big = share(suspect) >= p.static_skin_frac
+                still = moving <= p.still_frac
+                if big and still:
+                    if self._static_skin_since is None:
+                        self._static_skin_since = now
+                    held = now - self._static_skin_since
+                    stats['static_skin_s'] = held
+                    if held >= p.static_skin_s:
+                        self.table.learn(ycc, skin, zone_area, 1.0)
+                        self._save_table()
+                        self.table_from_file = True
+                        self.table_relearned += 1
+                        self._static_skin_since = None
+                        self._bg = None
+                        self._bg_frames = 0
+                        self._hits = 0
+                        return result(
+                            True, 'table colours relearned: '
+                            f'{share(suspect):.0%} of the zone was still '
+                            'skin-coloured for '
+                            f'{p.static_skin_s:.0f} s (light or table changed)'
+                            ' - learning the background again', False, (),
+                            True)
+                    self._bg = None
+                    self._bg_frames = 0
+                    self._hits = 0
+                    return result(
+                        True, f'learning: {share(suspect):.0%} of the zone '
+                        'skin-coloured but still - table colours look stale, '
+                        f'relearning them in {p.static_skin_s - held:.0f} s '
+                        'unless it moves (keep the area clear)', True,
+                        arm_blobs, True)
+            self._static_skin_since = None
             if arm_blobs:
                 # skin seen: start again, so an arm is never learned
                 self._bg = None

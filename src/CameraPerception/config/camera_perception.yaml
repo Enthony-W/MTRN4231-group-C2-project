@@ -275,6 +275,12 @@ workspace_guard:
                            # ~/reset_learn_now) after changing the table/light
   skin_table_frac: 0.20    # this much of the zone skin coloured = the table
                            # itself is skin coloured
+  static_skin_frac: 0.25   # learning stuck on "skin" that is really the
+  static_skin_s: 5.0       # table (saved table colours stale: light / table
+                           # changed): this share of the zone, NOT moving, for
+                           # this long -> relearn the table colours from the
+                           # picture and carry on. An arm moves and is far
+                           # smaller, so it still restarts learning. 0 = off
 
   # ---- shadows (a person leaning over the table) ----
   shadow_min_ratio: 0.4    # a shadow keeps at least this share of brightness
