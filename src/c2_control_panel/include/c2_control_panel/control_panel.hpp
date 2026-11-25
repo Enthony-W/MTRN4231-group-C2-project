@@ -8,14 +8,20 @@
 //  - Cameras: camera 1 (Tony's GUI, annotated JPEG) and the overhead camera
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
 //  - Bins:    which bin ArUco marker each fastener type follows
+//  - Guard:   the workspace guard's picture (debug overlay) and full status
 //  - Detector: Tony's fastener detector running headless (no window):
 //             start/stop, camera source, detection switches, tuning, status
+//  - Tuning:  task manager settings live (pick heights, magnet, retract), save
+//  - Health:  every node the lab launch starts, running / missing / twice
+//  - Stats:   this run's parts, failed picks, retries, cycle times, CSV export
+//  - Planner: every arm plan (/manipulator/plan_status): time, IK candidates, cost
 //  - TF:      tick box for RViz's TF display, button for rqt_tf_tree
 //  - Log:     /rosout lines from the C2 nodes
 //
 // ROS callbacks only store data (under a mutex); a Qt timer updates the widgets.
 #pragma once
 
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -82,10 +88,39 @@ private:
   QWidget * buildLogTab();
   QWidget * buildBinsTab();
   QWidget * buildDetectorTab();
+  QWidget * buildGuardTab();
+  void setGuardView(bool on);
+  void refreshGuard();
+  void guardService(rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr client);
   void detectorCommand(int cam, const std::string & cmd);
   void restartCameras();
   void setDetectorParam(const rclcpp::Parameter & p);
   void refreshDetector();
+
+  // Tuning / Health / Stats / Planner tabs (extra_tabs.cpp)
+  QWidget * buildTuningTab();
+  QWidget * buildHealthTab();
+  QWidget * buildStatsTab();
+  QWidget * buildPlannerTab();
+  void subscribeExtras();
+  void refreshExtras();
+  void refreshTuning();
+  void refreshPullback();
+  void refreshHealth();
+  void refreshStats();
+  void refreshPlanner();
+  void setTaskParam(const rclcpp::Parameter & p);
+  void updateEffective();
+  double inUseValue(const std::string & param) const;
+  void saveTuning();
+  void forgetTuning();
+  void showTuningFile();
+  void handleEvent(long long ms, const std::string & text);
+  void finishPart(long long ms, const std::string & result);
+  void clearStats();
+  void exportStats();
+  void handlePlan(long long ms, const std::string & json);
+  void clearPlanner();
   void subscribe();
   void addLog(const std::string & line);
   bool taskIdle() const;
@@ -116,6 +151,22 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr guard_active_sub_;
   int guard_active_ = -1;               // mutex_: -1 unknown (no manipulator), 0 off, 1 on
   QCheckBox * guard_switch_ = nullptr;
+  // Guard tab: the guard's picture (debug overlay) and full status
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr guard_img_sub_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr guard_learn_client_;
+  rclcpp::AsyncParametersClient::SharedPtr guard_params_;
+  QImage guard_image_;                  // mutex_
+  bool guard_image_fresh_ = false;      // mutex_
+  rclcpp::Time guard_image_time_{0, 0, RCL_STEADY_TIME};    // mutex_
+  std::string guard_status_;            // mutex_: last /workspace_guard/status JSON
+  rclcpp::Time guard_status_time_{0, 0, RCL_STEADY_TIME};   // mutex_
+  int guard_debug_value_ = -1;          // mutex_: debug_overlay read back, -1 = none new
+  bool guard_debug_loaded_ = false;
+  QLabel * guard_state_ = nullptr;
+  QLabel * guard_view_ = nullptr;
+  QLabel * guard_img_info_ = nullptr;
+  QLabel * guard_details_ = nullptr;
+  QCheckBox * guard_debug_ = nullptr;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_bins_pub_;
   std::map<std::string, int> bin_of_;   // mutex_: type -> bin index (/cell/bin_labels)
   std::map<std::string, int> marker_of_;  // mutex_: type -> marker id (/cell/bin_marker_types)
@@ -206,6 +257,80 @@ private:
   QPushButton * stop_btn_ = nullptr;
   QTimer * timer_ = nullptr;
   QCheckBox * tf_check_ = nullptr;
+
+  // ---- Tuning tab: /task_manager parameters, set live ----
+  rclcpp::AsyncParametersClient::SharedPtr tm_params_;
+  struct TuneBox
+  {
+    std::string param;
+    double scale = 1.0;         // widget units per parameter unit (1000: m -> mm)
+    bool is_int = false;
+    bool unset_below_zero = false;   // widget minimum (-1) = parameter -1 ("not set")
+    QDoubleSpinBox * box = nullptr;
+  };
+  std::vector<TuneBox> tune_boxes_;
+  std::map<std::string, double> tune_values_;   // mutex_: read back from the task manager
+  bool tune_values_new_ = false;   // mutex_
+  bool tune_requested_ = false;
+  bool tune_loaded_ = false;       // boxes show the task manager's values
+  QLabel * tune_state_ = nullptr;
+  // place_pullback lives in /scene_visualiser (it makes the bin_N_place frames)
+  rclcpp::AsyncParametersClient::SharedPtr sv_params_;
+  QDoubleSpinBox * pullback_box_ = nullptr;
+  QLabel * pullback_state_ = nullptr;
+  double pullback_value_ = 0.0;     // mutex_
+  bool pullback_new_ = false;       // mutex_
+  bool pullback_requested_ = false;
+  bool pullback_loaded_ = false;
+  QLabel * tune_file_ = nullptr;
+  std::map<std::string, QLabel *> tune_effective_;
+  std::vector<QWidget *> tune_controls_;
+
+  // ---- Health tab ----
+  QLabel * health_table_ = nullptr;
+  QLabel * health_time_ = nullptr;
+  int health_tick_ = 0;
+
+  // ---- Stats tab: /task_manager/events ----
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr events_sub_;
+  std::vector<std::pair<long long, std::string>> new_events_;   // mutex_: (ms since epoch, text)
+  struct PartRecord
+  {
+    int n = 0;
+    std::string type, result;
+    long long started = 0, finished = 0;
+    int failed_picks = 0, retries = 0;
+  };
+  std::vector<PartRecord> parts_;
+  PartRecord part_;
+  bool in_part_ = false;
+  std::map<std::string, int> stat_failed_, stat_skipped_;
+  int stat_retries_ = 0, stat_goal_failed_ = 0, stat_pauses_ = 0, stat_errors_ = 0,
+    stat_aborts_ = 0;
+  long long run_start_ = 0, run_end_ = 0;
+  QLabel * stats_run_ = nullptr;
+  QLabel * stats_table_ = nullptr;
+  QLabel * stats_totals_ = nullptr;
+  QPlainTextEdit * stats_log_ = nullptr;
+
+  // ---- Planner tab: /manipulator/plan_status ----
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr plan_sub_;
+  std::vector<std::pair<long long, std::string>> new_plans_;   // mutex_
+  int plan_pose_ = 0, plan_pose_failed_ = 0, plan_line_ = 0, plan_line_failed_ = 0;
+  int plan_compared_ = 0, plan_compare_planned_ = 0, plan_compare_chosen_ = 0,
+    plan_relaxed_ = 0;
+  double plan_time_sum_ = 0.0, plan_time_max_ = 0.0;
+  long long plan_last_ms_ = 0;
+  std::string plan_last_;
+  QLabel * plan_last_label_ = nullptr;
+  QLabel * plan_totals_ = nullptr;
+  QPlainTextEdit * plan_log_ = nullptr;
+  // Planner lines + task manager events, appended to <workspace>/logs/planner.txt
+  std::ofstream plan_file_;
+  QString plan_file_path_;
+  QLabel * plan_file_label_ = nullptr;
+  void openPlanFile();
+  void writePlanFile(const std::string & line);
 };
 
 }  // namespace c2_control_panel

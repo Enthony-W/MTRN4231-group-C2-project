@@ -19,6 +19,7 @@ set(CMAKE_CXX_STANDARD 17)
 
 add_library(${PROJECT_NAME} SHARED
   src/control_panel.cpp
+  src/extra_tabs.cpp
   include/c2_control_panel/control_panel.hpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

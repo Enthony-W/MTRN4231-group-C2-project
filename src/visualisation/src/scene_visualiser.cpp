@@ -110,6 +110,34 @@ public:
     static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
     publish_bin_frames();
 
+    // place_pullback can be changed while running (control panel, Tuning tab):
+    // the bin_N_place frames are sent again and the task manager uses them
+    // from the next place (it looks the frame up for every place)
+    param_callback_ = add_on_set_parameters_callback(
+      [this](const std::vector<rclcpp::Parameter> & params) {
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = true;
+        for (const auto & p : params) {
+          if (p.get_name() != "place_pullback") {continue;}
+          if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
+            result.successful = false;
+            result.reason = "place_pullback must be a number in m (e.g. -0.010)";
+            return result;
+          }
+          const double v = p.as_double();
+          if (v < kMinPullback || v > kMaxPullback) {
+            result.successful = false;
+            result.reason = "place_pullback must be between " + std::to_string(kMinPullback) +
+              " and " + std::to_string(kMaxPullback) + " m";
+            return result;
+          }
+          place_pullback_ = v;
+          publish_bin_frames();
+          RCLCPP_INFO(get_logger(), "place_pullback = %.4f m: bin place frames updated", v);
+        }
+        return result;
+      });
+
     rack_pose_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
       "/storage_bin_rack_pose", 10);
     rack_timer_ = create_wall_timer(
@@ -279,6 +307,11 @@ private:
   bin_rack::RackPlacement rack_;
   double drop_z_{0.40};
   double place_pullback_{0.0};
+  // place_pullback limits (m): further in than 25 mm past the slot target, or
+  // more than 50 mm short of it, is refused
+  static constexpr double kMinPullback{-0.025};
+  static constexpr double kMaxPullback{0.050};
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_;
   double place_roll_{1.5707963};
   bool top_from_above_{false};
   double drop_y_{0.055};

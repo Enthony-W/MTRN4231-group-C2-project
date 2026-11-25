@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstddef>
 #include <cmath>
 #include <functional>
@@ -20,6 +21,7 @@
 
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/float32.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
@@ -131,6 +133,9 @@ public:
     apply_scene_client_ = create_client<moveit_msgs::srv::ApplyPlanningScene>(
       "/apply_planning_scene", rmw_qos_profile_services_default, scene_callback_group_);
     magnet_strength_publisher_ = create_publisher<std_msgs::msg::Float32>("/magnet_strength", 10);
+    // One JSON line per planned move (control panel Planner tab), latched
+    plan_status_publisher_ = create_publisher<std_msgs::msg::String>(
+      "/manipulator/plan_status", rclcpp::QoS(1).transient_local());
 
     // Continuously publishes the last acknowledged magnet strength at 10 Hz
     magnet_strength_timer_ = create_wall_timer(
@@ -282,6 +287,29 @@ private:
   rclcpp::CallbackGroup::SharedPtr scene_callback_group_;
   rclcpp::Client<moveit_msgs::srv::ApplyPlanningScene>::SharedPtr apply_scene_client_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr magnet_strength_publisher_;
+
+  // What the last move_to_pose / move_cartesian did, for /manipulator/plan_status
+  struct PlanReport
+  {
+    std::string kind;                 // "pose" (MoveIt plan) or "line" (Cartesian)
+    std::chrono::steady_clock::time_point start;
+    double plan_s{-1.0};              // planning time, until execution began
+    std::size_t ik_solutions{0};
+    std::size_t chosen{0};            // 1-based IK candidate executed, 0 = none
+    std::size_t primary{0};
+    double primary_cost{std::numeric_limits<double>::quiet_NaN()};
+    std::size_t comparison{0};        // 0 = no comparison planned
+    bool comparison_planned{false};
+    double comparison_cost{std::numeric_limits<double>::quiet_NaN()};
+    bool relaxed_tolerance{false};
+    double fraction{-1.0};            // Cartesian only
+  };
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr plan_status_publisher_;
+  PlanReport report_;
+  std::string report_goal_;
+  std::string report_stage_;
+  std::uint64_t plans_ok_{0};
+  std::uint64_t plans_failed_{0};
 
   rclcpp::TimerBase::SharedPtr magnet_strength_timer_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gripper_state_subscriber_;
@@ -477,6 +505,7 @@ private:
 
     auto publish_stage = [&](const std::string & stage, float progress) {
       feedback->current_stage = stage;
+      report_stage_ = stage;
       feedback->progress = progress;
       goal_handle->publish_feedback(feedback);
     };
@@ -553,6 +582,7 @@ private:
         operation == Manipulate::Goal::MOVE_PLACE;
       const bool is_pure_move =
         operation == Manipulate::Goal::PURE_MOVE;
+      report_goal_ = is_pick ? "pick" : is_place ? "place" : "move";
 
       std::string error;
 
@@ -974,6 +1004,112 @@ private:
 
     reason.clear();
     return true;
+  }
+
+  // What touches in a pose: "a <-> b (2.1 mm), c <-> d (0.4 mm)", or "" if
+  // MoveIt says the pose is fine. ok = false when MoveIt could not be asked.
+  std::string contacts_in(const moveit::core::RobotState & state, bool & ok)
+  {
+    ok = false;
+    if (!state_validity_client_ || !state_validity_client_->service_is_ready()) {
+      return "";
+    }
+    auto request = std::make_shared<moveit_msgs::srv::GetStateValidity::Request>();
+    moveit::core::robotStateToRobotStateMsg(state, request->robot_state);
+    request->group_name = move_group_->getName();
+    auto future = state_validity_client_->async_send_request(request);
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      return "";
+    }
+    ok = true;
+    const auto response = future.get();
+    if (response->valid) {
+      return "";
+    }
+    // one entry per pair of bodies, deepest contact
+    std::vector<std::pair<std::string, double>> pairs;
+    for (const auto & c : response->contacts) {
+      std::string a = c.contact_body_1, b = c.contact_body_2;
+      if (b < a) {std::swap(a, b);}
+      const std::string pair = a + " <-> " + b;
+      auto it = std::find_if(pairs.begin(), pairs.end(),
+        [&pair](const auto & p) {return p.first == pair;});
+      if (it == pairs.end()) {
+        pairs.emplace_back(pair, std::abs(c.depth));
+      } else {
+        it->second = std::max(it->second, std::abs(c.depth));
+      }
+    }
+    if (pairs.empty()) {
+      return "invalid pose (no contact given: joint limits or a path constraint)";
+    }
+    std::string out;
+    for (std::size_t i = 0; i < pairs.size() && i < 3; ++i) {
+      char depth[32];
+      std::snprintf(depth, sizeof(depth), " (%.1f mm)", pairs[i].second * 1000.0);
+      out += (i ? ", " : "") + pairs[i].first + depth;
+    }
+    return out;
+  }
+
+  // After a straight move stopped short: plans the same line again without
+  // collision checking and asks MoveIt what the first blocked step touches.
+  // Returns " (stopped 8 mm short: magnet_holder <-> bin_rack (1.2 mm))" etc.
+  std::string describe_cartesian_block(
+    const geometry_msgs::msg::Pose & waypoint, double fraction)
+  {
+    const auto current = move_group_->getCurrentState(WAIT_TIME);
+    if (!current) {
+      return "";
+    }
+    std::vector<geometry_msgs::msg::Pose> waypoints{waypoint};
+    moveit_msgs::msg::RobotTrajectory free_path;
+    const double free_fraction = move_group_->computeCartesianPath(
+      waypoints, MAX_CARTESIAN_STEP, 0.0, free_path, false);
+    const auto & names = free_path.joint_trajectory.joint_names;
+    const auto & points = free_path.joint_trajectory.points;
+    if (points.size() < 2) {
+      return " (the arm cannot follow this line at all: no IK along it)";
+    }
+
+    std::string link = move_group_->getEndEffectorLink();
+    if (link.empty()) {link = "tool0";}
+    moveit::core::RobotState state(*current);
+    auto tip_at = [&](std::size_t i) {
+        state.setVariablePositions(names, points[i].positions);
+        state.update();
+        return Eigen::Vector3d(state.getGlobalLinkTransform(link).translation());
+      };
+    const Eigen::Vector3d start = tip_at(0);
+    const double length = (tip_at(points.size() - 1) - start).norm();
+    char text[96];
+    std::snprintf(text, sizeof(text), " (stopped %.0f mm short of the %.0f mm line",
+      (1.0 - fraction) * length * 1000.0, length * 1000.0);
+    std::string out = text;
+
+    if (free_fraction < 0.999) {
+      std::snprintf(text, sizeof(text), "%.0f%%", free_fraction * 100.0);
+      return out + "; even ignoring collisions the arm only reaches " + text +
+        " of it: out of reach / joint limits)";
+    }
+    // first blocked step: just after where the collision-checked path ended
+    const std::size_t steps = points.size() - 1;
+    std::size_t first = static_cast<std::size_t>(std::floor(fraction * steps));
+    for (std::size_t i = first; i < points.size() && i < first + 6; ++i) {
+      state.setVariablePositions(names, points[i].positions);
+      state.update();
+      bool asked = false;
+      const std::string touching = contacts_in(state, asked);
+      if (!asked) {
+        return out + "; /check_state_validity did not answer)";
+      }
+      if (!touching.empty()) {
+        std::snprintf(text, sizeof(text), "; at %.0f mm along: ",
+          (tip_at(i) - start).norm() * 1000.0);
+        return out + text + touching + ")";
+      }
+    }
+    return out + "; no contact found near there - IK jump or scene changed)";
   }
 
   // ------------------------------------------------------------------
@@ -1483,7 +1619,20 @@ private:
 
   // Plans online to ranked IK configurations, then compares at most two
   // successful trajectories using wrist-motion and posture costs.
+  // Plans and executes a pose move, then reports it on /manipulator/plan_status
   bool move_to_pose(
+    const geometry_msgs::msg::PoseStamped & target,
+    std::string & error)
+  {
+    report_ = PlanReport{};
+    report_.kind = "pose";
+    report_.start = std::chrono::steady_clock::now();
+    const bool ok = plan_and_move_to_pose(target, error);
+    publish_plan_report(ok, error);
+    return ok;
+  }
+
+  bool plan_and_move_to_pose(
     const geometry_msgs::msg::PoseStamped & target,
     std::string & error)
   {
@@ -1503,6 +1652,7 @@ private:
     // IK candidates are already ranked by weighted joint displacement and
     // endpoint posture. The best candidate is planned with the normal budget.
     const auto solutions = ik_solutions_nearest_first(target.pose, *current_state);
+    report_.ik_solutions = solutions.size();
     if (solutions.empty()) {
       error = "No IK solution for the pose";
       return false;
@@ -1574,6 +1724,7 @@ private:
           i, JOINT_TOL_NEAR_OBSTACLE, MAX_PLAN_TIME, MAX_PLAN_ATTEMPT,
           MAX_PLAN_RETRIES, primary_plan);
         if (primary_planned) {
+          report_.relaxed_tolerance = true;
           RCLCPP_WARN(
             get_logger(),
             "Nearest arm configuration touches an obstacle; finishing up to %.3f rad per joint",
@@ -1616,6 +1767,9 @@ private:
     double best_cost = trajectory_cost(primary_plan.trajectory_, *current_state);
     MoveGroup::Plan best_plan = primary_plan;
     bool have_valid_plan = std::isfinite(best_cost);
+    report_.primary = primary_solution_index + 1;
+    report_.primary_cost = best_cost;
+    report_.chosen = have_valid_plan ? report_.primary : 0;
 
     if (have_valid_plan) {
       RCLCPP_INFO(
@@ -1641,6 +1795,8 @@ private:
         second_solution_index, JOINT_TOL,
         COMPARISON_PLAN_TIME, COMPARISON_PLAN_ATTEMPTS,
         1, comparison_plan);
+      report_.comparison = second_solution_index + 1;
+      report_.comparison_planned = comparison_planned;
 
       // Restore the usual settings immediately after the bounded comparison.
       move_group_->setGoalJointTolerance(JOINT_TOL);
@@ -1655,6 +1811,7 @@ private:
       if (comparison_planned) {
         const double comparison_cost =
           trajectory_cost(comparison_plan.trajectory_, *current_state);
+        report_.comparison_cost = comparison_cost;
         if (std::isfinite(comparison_cost)) {
           RCLCPP_INFO(
             get_logger(),
@@ -1664,6 +1821,7 @@ private:
             best_cost = comparison_cost;
             best_plan = comparison_plan;
             have_valid_plan = true;
+            report_.chosen = report_.comparison;
             RCLCPP_INFO(
               get_logger(),
               "Selected trajectory candidate %zu (lowest wrist/posture cost)",
@@ -1699,6 +1857,8 @@ private:
       return false;
     }
 
+    report_.plan_s = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - report_.start).count();
     AtomicFlagResetGuard motion_guard(executing_motion_);
     const bool executed = static_cast<bool>(move_group_->execute(best_plan));
     move_group_->clearPoseTargets();
@@ -1711,8 +1871,67 @@ private:
     return true;
   }
 
-  // Generates straight-line Cartesian movement
+  // Generates straight-line Cartesian movement, reported on /manipulator/plan_status
   bool move_cartesian(
+    const geometry_msgs::msg::Pose & waypoint,
+    std::string & error)
+  {
+    report_ = PlanReport{};
+    report_.kind = "line";
+    report_.start = std::chrono::steady_clock::now();
+    const bool ok = plan_and_move_cartesian(waypoint, error);
+    publish_plan_report(ok, error);
+    return ok;
+  }
+
+  // One JSON line: {"goal", "stage", "kind", "ok", "error", "plan_s", "total_s",
+  // "ik_solutions", "chosen", "primary", "primary_cost", "comparison",
+  // "comparison_planned", "comparison_cost", "relaxed_tolerance", "fraction",
+  // "plans_ok", "plans_failed"}
+  void publish_plan_report(bool ok, const std::string & error)
+  {
+    ok ? ++plans_ok_ : ++plans_failed_;
+    const double total_s = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - report_.start).count();
+    auto num = [](double v) {
+        if (!std::isfinite(v)) {return std::string("null");}
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.4f", v);
+        return std::string(buf);
+      };
+    auto quote = [](const std::string & text) {
+        std::string out = "\"";
+        for (const char c : text) {
+          if (c == '"' || c == '\\') {out += '\\';}
+          if (c == '\n') {out += "\\n"; continue;}
+          out += c;
+        }
+        return out + "\"";
+      };
+    std_msgs::msg::String msg;
+    msg.data = "{\"goal\": " + quote(report_goal_) +
+      ", \"stage\": " + quote(report_stage_) +
+      ", \"kind\": " + quote(report_.kind) +
+      ", \"ok\": " + (ok ? "true" : "false") +
+      ", \"error\": " + quote(error) +
+      ", \"plan_s\": " + num(report_.plan_s >= 0.0 ? report_.plan_s : total_s) +
+      ", \"total_s\": " + num(total_s) +
+      ", \"ik_solutions\": " + std::to_string(report_.ik_solutions) +
+      ", \"chosen\": " + std::to_string(report_.chosen) +
+      ", \"primary\": " + std::to_string(report_.primary) +
+      ", \"primary_cost\": " + num(report_.primary_cost) +
+      ", \"comparison\": " + std::to_string(report_.comparison) +
+      ", \"comparison_planned\": " + (report_.comparison_planned ? "true" : "false") +
+      ", \"comparison_cost\": " + num(report_.comparison_cost) +
+      ", \"relaxed_tolerance\": " + (report_.relaxed_tolerance ? "true" : "false") +
+      ", \"fraction\": " + num(report_.fraction >= 0.0 ? report_.fraction :
+        std::numeric_limits<double>::quiet_NaN()) +
+      ", \"plans_ok\": " + std::to_string(plans_ok_) +
+      ", \"plans_failed\": " + std::to_string(plans_failed_) + "}";
+    plan_status_publisher_->publish(msg);
+  }
+
+  bool plan_and_move_cartesian(
     const geometry_msgs::msg::Pose & waypoint,
     std::string & error)
   {
@@ -1728,10 +1947,11 @@ private:
 
     const double fraction = move_group_->computeCartesianPath(
       waypoints, MAX_CARTESIAN_STEP, 0.0, trajectory, true);
+    report_.fraction = fraction;
 
     if (fraction < 0.999) {
       error = "Cartesian path incomplete; fraction = " +
-        std::to_string(fraction);
+        std::to_string(fraction) + describe_cartesian_block(waypoint, fraction);
       return false;
     }
 
@@ -1743,6 +1963,8 @@ private:
     if (!begin_motion_if_scene_unchanged(planning_generation, error)) {
       return false;
     }
+    report_.plan_s = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - report_.start).count();
     AtomicFlagResetGuard motion_guard(executing_motion_);
     const bool executed =
       static_cast<bool>(move_group_->execute(trajectory));

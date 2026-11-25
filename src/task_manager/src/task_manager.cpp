@@ -192,6 +192,7 @@ TaskManager::TaskManager()
     "/task_manager/state", rclcpp::QoS(1).transient_local());
   sorted_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/sorted", rclcpp::QoS(1).transient_local());
+  event_pub_ = create_publisher<std_msgs::msg::String>("/task_manager/events", 50);
   held_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/held", rclcpp::QoS(1).transient_local());
   command_srv_ = create_service<TaskCommand>(
@@ -250,6 +251,7 @@ void TaskManager::tick()
   if (guardStopActive()) {
     if (!paused_) {
       paused_ = true;
+      event("paused");
       RCLCPP_WARN(
         get_logger(), "PAUSED in %s: workspace guard reports a person in the work area",
         toString(ur5e_state_).c_str());
@@ -260,6 +262,7 @@ void TaskManager::tick()
   }
   if (paused_) {
     paused_ = false;
+    event("resumed");
     // Restart the state's timeouts, and only trust camera images taken
     // after the person has left
     state_entered_ = now();
@@ -354,6 +357,12 @@ void TaskManager::transitionTo(State next)
   }
   RCLCPP_INFO(
     get_logger(), "%s -> %s", toString(ur5e_state_).c_str(), toString(next).c_str());
+  if (next != ur5e_state_) {
+    if (next == State::DONE) {event("done");}
+    if (next == State::ERROR) {event("error");}
+    if (next == State::READY) {event("ready");}
+    if (next == State::TESTING) {event("test " + test_name_);}
+  }
   ur5e_state_ = next;
   state_entered_ = now();
   goal_retries_ = 0;
@@ -367,9 +376,11 @@ TaskManager::State TaskManager::retryOrError(State current, const std::string & 
     ++goal_retries_;
     RCLCPP_WARN(
       get_logger(), "Retrying %s (%d/%d), via home", what.c_str(), goal_retries_, max_retries);
+    event("retry " + what);
     recovering_ = true;
     return current;
   }
+  event("goal_failed " + what);
   return State::ERROR;
 }
 
@@ -743,6 +754,7 @@ TaskManager::State TaskManager::handleDetecting()
   if (!chooseTarget(*latest_detections_)) {
     return State::ERROR;
   }
+  event("target " + target_.label);
   RCLCPP_INFO(
     get_logger(), "Picking %s at (%.3f, %.3f, %.3f)", target_.label.c_str(),
     target_.pose.pose.position.x, target_.pose.pose.position.y, target_.pose.pose.position.z);
@@ -773,6 +785,7 @@ TaskManager::State TaskManager::handlePicking()
         get_logger(), "Cannot pick %s at (%.3f, %.3f), skipping it", target_.label.c_str(),
         target_.pose.pose.position.x, target_.pose.pose.position.y);
       skipped_.push_back(target_.pose.pose.position);
+      event("skip " + target_.label);
       return State::MOVING_TO_TRAY;
     }
   }
@@ -808,10 +821,12 @@ TaskManager::State TaskManager::handleVerifying()
   if (count_now < count_before_pick_) {
     RCLCPP_INFO(get_logger(), "Pick verified, %d fasteners left on tray", count_now);
     failed_picks_ = 0;
+    event("picked " + target_.label);
     return State::PLACING;
   }
 
   ++failed_picks_;
+  event("pick_failed " + target_.label);
   const int max_attempts = static_cast<int>(get_parameter("max_pick_attempts").as_int());
   if (failed_picks_ >= max_attempts) {
     RCLCPP_ERROR(get_logger(), "Fastener dropped %d times, giving up", failed_picks_);
@@ -887,12 +902,17 @@ TaskManager::State TaskManager::handlePlacing()
       get_logger(), "Placing %s in %s", target_.label.c_str(),
       tagged != bin_for_type_.end() ? tagged->second.c_str() :
       get_parameter("place_" + target_.label + "_frame").as_string().c_str());
+    event("place " + target_.label + " in " + (tagged != bin_for_type_.end() ? tagged->second :
+      get_parameter("place_" + target_.label + "_frame").as_string()) + ", approach " +
+      std::to_string(static_cast<int>(std::lround(
+        get_parameter("place_retract_dist").as_double() * 1000.0))) + " mm");
   }
   const double retract_dist = get_parameter("place_retract_dist").as_double();
   switch (runGoal(Manipulate::Goal::MOVE_PLACE, *bin, retract_dist, "place", true)) {
     case GoalStatus::IN_PROGRESS: return State::PLACING;
     case GoalStatus::SUCCEEDED:
       ++sorted_[target_.label];
+      event("sorted " + target_.label);
       publishSorted();
       if (one_cycle_) {
         RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
@@ -905,6 +925,7 @@ TaskManager::State TaskManager::handlePlacing()
         // place again (and don't switch the magnet back on next to the part);
         // just get the arm out, via home
         ++sorted_[target_.label];
+        event("sorted " + target_.label);
         publishSorted();
         RCLCPP_WARN(
           get_logger(), "%s placed, but the retract failed: backing out via home",
@@ -1369,6 +1390,13 @@ void TaskManager::publishStatus()
   held_pub_->publish(held);
 }
 
+void TaskManager::event(const std::string & text)
+{
+  std_msgs::msg::String msg;
+  msg.data = text;
+  event_pub_->publish(msg);
+}
+
 void TaskManager::publishSorted()
 {
   std::string json = "{";
@@ -1398,6 +1426,7 @@ void TaskManager::onCommand(
     stop_requested_ = true;
     res->message = "stopping after the current fastener";
   } else if (cmd == "abort") {
+    event("abort");
     actuation_client_->async_cancel_all_goals();
     goal_future_ = {};
     result_future_ = {};
@@ -1437,6 +1466,7 @@ void TaskManager::onCommand(
   } else if (cmd == "start") {
     failed_picks_ = 0;
     scan_pending_ = true;
+    event("start");
     transitionTo(State::IDLE);
     res->message = "sorting started";
   } else if (cmd == "locate") {

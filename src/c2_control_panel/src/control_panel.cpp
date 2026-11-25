@@ -276,7 +276,16 @@ ControlPanel::ControlPanel(QWidget * parent)
   tabs->addTab(buildCameraTab(), "Cameras");
   tabs->addTab(buildTestTab(), "Test parts");
   tabs->addTab(buildBinsTab(), "Bins");
+  tabs->addTab(buildTuningTab(), "Tuning");
   tabs->addTab(buildDetectorTab(), "Detector");
+  auto * guard_tab = buildGuardTab();
+  tabs->addTab(guard_tab, "Guard");
+  connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, guard_tab](int) {
+      setGuardView(tabs->currentWidget() == guard_tab);
+    });
+  tabs->addTab(buildHealthTab(), "Health");
+  tabs->addTab(buildStatsTab(), "Stats");
+  tabs->addTab(buildPlannerTab(), "Planner");
   tabs->addTab(buildLogTab(), "Log");
   layout->addWidget(tabs, 1);
   setMinimumWidth(320);
@@ -885,6 +894,215 @@ void ControlPanel::refreshDetector()
   }
 }
 
+QWidget * ControlPanel::buildGuardTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  guard_state_ = new QLabel("no workspace guard");
+  QFont f = guard_state_->font();
+  f.setBold(true);
+  guard_state_->setFont(f);
+  guard_state_->setWordWrap(true);
+  v->addWidget(guard_state_);
+
+  guard_view_ = new QLabel("no picture yet (/workspace_guard/annotated_image/compressed)");
+  guard_view_->setAlignment(Qt::AlignCenter);
+  guard_view_->setMinimumSize(200, 150);
+  guard_view_->setStyleSheet("background:#222; color:#aaa;");
+  guard_view_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+  v->addWidget(guard_view_, 1);
+  guard_img_info_ = new QLabel("");
+  guard_img_info_->setStyleSheet("color:#666;");
+  v->addWidget(guard_img_info_);
+
+  guard_details_ = new QLabel("-");
+  guard_details_->setWordWrap(true);
+  guard_details_->setTextFormat(Qt::RichText);
+  v->addWidget(guard_details_);
+
+  auto * legend = new QLabel(
+    "<span style='background:#4a6fd8;color:white'>&nbsp;blue&nbsp;</span> skin coloured but a "
+    "table colour (ignored) &nbsp; "
+    "<span style='background:#e6c619'>&nbsp;yellow&nbsp;</span> skin coloured, not moving / a "
+    "shadow &nbsp; "
+    "<span style='background:#d32f2f;color:white'>&nbsp;red&nbsp;</span> arm pixels &nbsp; "
+    "<span style='color:#f57c00'><b>orange outline</b></span> arm blob that stops the robot "
+    "&nbsp; <span style='color:#888'><b>grey outline</b></span> too small to count. "
+    "The zone is the area between table markers 7-10.");
+  legend->setWordWrap(true);
+  legend->setTextFormat(Qt::RichText);
+  v->addWidget(legend);
+
+  auto * row = new QHBoxLayout();
+  guard_debug_ = new QCheckBox("Debug overlay (colour every stage)");
+  guard_debug_->setToolTip(
+    "The guard's debug_overlay parameter: tint each stage of the arm test on its picture.\n"
+    "Off = only the zone and the arm blobs are drawn");
+  connect(guard_debug_, &QCheckBox::toggled, this, [this](bool on) {
+      if (!guard_params_ || !guard_params_->service_is_ready()) {
+        addLog("panel: workspace guard not running (cannot set debug_overlay)");
+        return;
+      }
+      guard_params_->set_parameters(
+        {rclcpp::Parameter("debug_overlay", on)},
+        [this, on](std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> fut) {
+          const auto r = fut.get();
+          addLog(std::string("panel: guard debug overlay -> ") + (on ? "on" : "off") +
+          (!r.empty() && r[0].successful ? "" : " REFUSED"));
+        });
+    });
+  row->addWidget(guard_debug_, 1);
+  auto * reset = button("Reset",
+      "Clear a latched stop and relearn the empty work area (keep it clear)");
+  auto * learn = button("Learn background now",
+      "Take the background from the next frame (the area must be clear NOW)");
+  connect(reset, &QPushButton::clicked, this, [this]() {guardService(guard_reset_client_);});
+  connect(learn, &QPushButton::clicked, this, [this]() {guardService(guard_learn_client_);});
+  row->addWidget(reset);
+  row->addWidget(learn);
+  v->addLayout(row);
+  return w;
+}
+
+void ControlPanel::guardService(rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr client)
+{
+  if (!client || !client->service_is_ready()) {
+    addLog("panel: workspace guard not running");
+    return;
+  }
+  const std::string name = client->get_service_name();
+  client->async_send_request(
+    std::make_shared<std_srvs::srv::Trigger::Request>(),
+    [this, name](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture fut) {
+      const auto r = fut.get();
+      addLog("panel: " + name + " -> " + (r->success ? "" : "FAILED: ") + r->message);
+    });
+}
+
+// The guard's picture costs it a JPEG per frame: only subscribed while the
+// Guard tab is open
+void ControlPanel::setGuardView(bool on)
+{
+  if (!node_) {return;}
+  if (!on) {
+    guard_img_sub_.reset();
+    return;
+  }
+  if (guard_img_sub_) {return;}
+  guard_img_sub_ = node_->create_subscription<sensor_msgs::msg::CompressedImage>(
+    "/workspace_guard/annotated_image/compressed", rclcpp::SensorDataQoS(),
+    [this](sensor_msgs::msg::CompressedImage::SharedPtr m) {
+      QImage img;
+      img.loadFromData(m->data.data(), static_cast<int>(m->data.size()));
+      if (img.isNull()) {return;}
+      std::lock_guard<std::mutex> lock(mutex_);
+      guard_image_ = img;
+      guard_image_fresh_ = true;
+      guard_image_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
+}
+
+void ControlPanel::refreshGuard()
+{
+  QImage img;
+  bool fresh;
+  double img_age = -1.0, status_age = -1.0;
+  std::string js;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
+    fresh = guard_image_fresh_;
+    if (fresh) {img = guard_image_;}
+    guard_image_fresh_ = false;
+    if (guard_image_time_.nanoseconds()) {img_age = (now - guard_image_time_).seconds();}
+    if (guard_status_time_.nanoseconds()) {status_age = (now - guard_status_time_).seconds();}
+    js = guard_status_;
+  }
+  if (fresh && guard_view_->width() > 10) {
+    guard_view_->setPixmap(QPixmap::fromImage(img).scaled(
+        guard_view_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+  }
+  guard_img_info_->setText(!guard_img_sub_ ? "" : (img_age < 0 ? "no picture yet" :
+    (img_age > 3.0 ? QString("picture %1 s old").arg(img_age, 0, 'f', 0) : "picture live")));
+
+  const bool alive = status_age >= 0.0 && status_age < 3.0;
+  if (!alive) {
+    guard_state_->setText(status_age < 0.0 ?
+      "Workspace guard not running (lab.launch.py workspace_guard:=true)" :
+      QString("Workspace guard not answering (last status %1 s ago)").arg(status_age, 0, 'f', 0));
+    guard_state_->setStyleSheet("padding:4px; background:#e0e0e0;");
+    guard_details_->setText("-");
+    guard_debug_loaded_ = false;
+    return;
+  }
+  const bool stop = jsonValue(js, "stop") == "true";
+  guard_state_->setText((stop ? QString("STOP: ") : QString("CLEAR: ")) +
+    QString::fromStdString(jsonValue(js, "reason")));
+  guard_state_->setStyleSheet(QString("padding:4px; background:") +
+    (stop ? "#ef9a9a;" : "#a5d6a7;"));
+
+  auto list = [&js](const std::string & key) {
+      const std::regex re("\"" + key + "\"\\s*:\\s*\\[([^\\]]*)\\]");
+      std::smatch m;
+      return std::regex_search(js, m, re) ? QString::fromStdString(m[1].str()).trimmed() :
+             QString();
+    };
+  auto pct = [&js](const std::string & key) {
+      const std::string v = jsonValue(js, key);
+      return v.empty() || v == "null" ? QString("-") :
+             QString("%1%").arg(jsonNumber(js, key) * 100.0, 0, 'f', 1);
+    };
+  // arm blobs: their areas, from "blobs": [{"area": ..}, ...]
+  QStringList areas;
+  {
+    const std::regex blobs_re("\"blobs\"\\s*:\\s*\\[(.*?)\\]\\s*,\\s*\"small_blobs\"");
+    std::smatch bm;
+    if (std::regex_search(js, bm, blobs_re)) {
+      const std::string b = bm[1].str();
+      const std::regex area_re("\"area\"\\s*:\\s*([0-9.]+)");
+      for (std::sregex_iterator it(b.begin(), b.end(), area_re), end; it != end; ++it) {
+        areas << QString::fromStdString((*it)[1].str());
+      }
+    }
+  }
+  const bool zone = jsonValue(js, "zone") != "null" && !jsonValue(js, "zone").empty();
+  guard_details_->setText(QString(
+      "<b>Markers</b> seen: [%1], zone from: [%2], zone %3<br>"
+      "<b>Background</b>: %4 &nbsp; <b>Arm this frame</b>: %5 &nbsp; frames %6<br>"
+      "<b>Arm blobs</b>: %7 &nbsp; too small: %8<br>"
+      "<b>Share of the zone</b>: skin %9, table colour %10, moving %11, still %12, arm %13")
+    .arg(list("markers_seen"), list("markers_used"), zone ? "found" : "<b>NOT found</b>")
+    .arg(jsonValue(js, "learning_background") == "true" ? "<b>learning</b> (keep clear)" :
+         "learned")
+    .arg(jsonValue(js, "arm_present") == "true" ? "<b>yes</b>" : "no")
+    .arg(static_cast<int>(jsonNumber(js, "frames")))
+    .arg(areas.isEmpty() ? QString("none") : QString::number(areas.size()) + " (area " +
+         areas.join(", ") + " px)")
+    .arg(static_cast<int>(jsonNumber(js, "small_blobs")))
+    .arg(pct("skin"), pct("table"), pct("moving"), pct("static"), pct("arm")));
+
+  if (!guard_debug_loaded_ && guard_params_ && guard_params_->service_is_ready()) {
+    guard_debug_loaded_ = true;
+    guard_params_->get_parameters(
+      {"debug_overlay"}, [this](std::shared_future<std::vector<rclcpp::Parameter>> fut) {
+        const auto p = fut.get();
+        if (p.empty()) {return;}
+        std::lock_guard<std::mutex> lock(mutex_);
+        guard_debug_value_ = p[0].as_bool() ? 1 : 0;
+      });
+  }
+  int dbg;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    dbg = guard_debug_value_;
+    guard_debug_value_ = -1;
+  }
+  if (dbg >= 0) {
+    const QSignalBlocker block(guard_debug_);
+    guard_debug_->setChecked(dbg == 1);
+  }
+}
+
 void ControlPanel::applyBins()
 {
   std::string json = "{";
@@ -1055,11 +1273,16 @@ void ControlPanel::subscribe()
     "/workspace_guard/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
       static const std::regex reason_re("\"reason\"\\s*:\\s*\"([^\"]*)\"");
       std::smatch r;
+      std::lock_guard<std::mutex> lock(mutex_);
       if (std::regex_search(m->data, r, reason_re)) {
-        std::lock_guard<std::mutex> lock(mutex_);
         guard_reason_ = r[1].str();
       }
+      guard_status_ = m->data;     // the Guard tab shows all of it
+      guard_status_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
     });
+  guard_learn_client_ = node_->create_client<std_srvs::srv::Trigger>(
+    "/workspace_guard/reset_learn_now");
+  guard_params_ = std::make_shared<rclcpp::AsyncParametersClient>(node_, "/workspace_guard");
   guard_reset_client_ = node_->create_client<std_srvs::srv::Trigger>("/workspace_guard/reset");
   guard_enable_pub_ = node_->create_publisher<std_msgs::msg::Bool>("/workspace_guard/enable", 10);
   guard_active_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
@@ -1086,6 +1309,7 @@ void ControlPanel::subscribe()
   }
   subscribeCamera(0);
   subscribeCamera(1);
+  subscribeExtras();
 }
 
 void ControlPanel::subscribeCamera(int i)
@@ -1339,6 +1563,8 @@ void ControlPanel::refresh()
   }
 
   refreshDetector();
+  refreshGuard();
+  refreshExtras();
 
   for (int i = 0; i < 2; ++i) {
     auto & c = cams_[i];

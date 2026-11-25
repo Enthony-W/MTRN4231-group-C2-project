@@ -415,6 +415,11 @@ private:
   State handleTesting();
   void publishStatus();
   void publishSorted();
+  // One line per run event on /task_manager/events (control panel Run stats):
+  // "start", "target <type>", "picked <type>", "pick_failed <type>",
+  // "skip <type>", "sorted <type>", "retry <what>", "goal_failed <what>",
+  // "paused", "resumed", "abort", "done", "error", "ready"
+  void event(const std::string & text);
   void publishTrayMesh();
 
   /**
@@ -447,6 +452,7 @@ private:
   rclcpp::Service<TaskCommand>::SharedPtr command_srv_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sorted_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr event_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr held_pub_;     // /task_manager/held
   rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,

@@ -1,8 +1,17 @@
+import os
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+
+# Settings saved from the control panel's Tuning tab (pick heights, magnet
+# strengths, retract distances). Loaded after the values below, so a saved
+# value wins, also over the pick_z_<type> launch arguments. Delete the file
+# (or "Forget saved" in the Tuning tab) to go back to the values here.
+TUNING_FILE = os.path.expanduser('~/.ros/c2_tuning.yaml')
 
 
 def generate_launch_description():
@@ -63,6 +72,8 @@ def generate_launch_description():
     # 0.68 m from the base. MoveIt IK reaches the observation pose out to about
     # 0.78 m, so this leaves ~10 cm of margin for fasteners near the far corners
     sim_tray_pose = [-0.48, -0.48, 0.15, 0.0, 0.0, 0.0, 1.0]
+
+    saved_tuning = [TUNING_FILE] if os.path.isfile(TUNING_FILE) else []
 
     task_manager_node = Node(
         package='task_manager',
@@ -136,7 +147,7 @@ def generate_launch_description():
             'sim_tray_pose': sim_tray_pose,
             'sim_num_fasteners': LaunchConfiguration('sim_num_fasteners'),
             'sim_drop_every_n_picks': LaunchConfiguration('sim_drop_every_n_picks'),
-        }],
+        }] + saved_tuning,
     )
 
     return LaunchDescription([
