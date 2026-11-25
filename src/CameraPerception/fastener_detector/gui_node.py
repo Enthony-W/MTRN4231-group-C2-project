@@ -35,6 +35,19 @@ Coordinates (see coordinates.py; mm, robot base = (0, 0)):
 The node is called "fastener_detector", so the classifier settings in
 config/detector_params.yaml apply and can be changed live, e.g.
   ros2 param set /fastener_detector thread_ripple_thresh 0.012
+
+Headless (headless:=true, the default in the lab launch): the same detection,
+the same topics, but no window - the C2 control panel's Detector tab runs it.
+Camera 1 = 'source', camera 2 = 'source2' ('' = off), both at once if set:
+  /fastener_detector/command  custom_interfaces/TaskCommand
+                              start | stop | source:<camera:... or file>
+                              (camera 1); cam2:start | cam2:stop |
+                              cam2:source:<...> (camera 2)
+  /fastener_detector/status, /fastener_detector/cam2/status
+                              std_msgs/String JSON, 1 Hz, latched: running,
+                              source, rates, steady counts, settings
+  settings: ros2 param set /fastener_detector <name> <value> (live)
+With autostart (default) each camera with a source starts straight away.
 """
 import glob
 import json
@@ -57,6 +70,8 @@ from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Header, String
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from tf2_ros import TransformBroadcaster
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from custom_interfaces.srv import TaskCommand
 
 try:
     from PyQt5 import QtCore, QtGui, QtWidgets
@@ -165,6 +180,11 @@ class FastenerRosNode(Node):
         self.declare_parameter('max_width', 1280)
         self.declare_parameter('shrink_videos', True)
         self.declare_parameter('smooth_checks', 5)
+        # headless: no window, run from the control panel (HeadlessDetector)
+        self.declare_parameter('headless', False)
+        self.declare_parameter('source', 'camera:http://localhost:8082/video')
+        self.declare_parameter('source2', '')     # camera 2, '' = off
+        self.declare_parameter('autostart', True)
         # what each camera does (read live by the workers; GUI tick boxes
         # change these too)
         self.roles = {}
@@ -528,6 +548,10 @@ class Worker(QtCore.QObject):
         self.thread = None
 
     def _open(self, source):
+        url = source[len('camera:'):] if source.startswith('camera:') else ''
+        if url.startswith(('http://', 'https://')) and not stream_is_up(url):
+            # quick check: opening a dead URL can block for many seconds
+            raise RuntimeError(f'stream not up (yet): {url}')
         cap, is_cam = open_capture(source)
         if is_cam:
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
@@ -929,6 +953,226 @@ class Worker(QtCore.QObject):
             job_ready.set()
             det_thread.join(timeout=3.0)
         return reason
+
+
+# ---------------------------------------------------------------------- #
+# Headless: the same worker, run from the control panel instead of a window
+# ---------------------------------------------------------------------- #
+class _HeadlessCamera(QtCore.QObject):
+    """One camera's worker without a window (camera 1 or 2), with its own
+    source, running state and status topic (~/status, ~/cam2/status)."""
+
+    RETRY_S = 5.0     # camera gone / stream not up yet: start again this often
+
+    def __init__(self, ros: FastenerRosNode, cam: int, source: str, status_pub):
+        super().__init__()
+        self.ros = ros
+        self.cam = cam                       # 0 = camera 1, 1 = camera 2
+        self.worker = Worker(ros, cam)
+        self.worker.result.connect(self._on_result)
+        self.worker.finished.connect(self._on_finished)
+        self.lock = threading.Lock()
+        self.source = source
+        self.running = False
+        self.wanted = False         # started and not stopped by the operator
+        self.reason = 'off' if not source else 'not started'
+        self.reason_before_start = ''
+        self.info = None
+        self.info_time = 0.0
+        self.finished_at = 0.0
+        self.status_pub = status_pub
+
+    def log(self, text, warn=False):
+        msg = f'camera {self.cam + 1}: {text}'
+        (self.ros.get_logger().warn if warn else self.ros.get_logger().info)(msg)
+
+    def start(self, source=None):
+        source = self.source if source is None else source
+        with self.lock:
+            retrying = self.wanted and source == self.source
+            self.reason_before_start = self.reason
+            self.source = source
+            self.running = True
+            self.wanted = True
+            self.reason = 'starting'
+            self.info = None
+        if not retrying:
+            self.log(f'detecting on {source}')
+        self.worker.start(source)
+
+    def stop(self):
+        self.worker.stop()
+        with self.lock:
+            was = self.wanted
+            self.running = False
+            self.wanted = False
+            self.reason = 'stopped'
+        if was:
+            self.log('stopped')
+
+    def _on_result(self, _img, info):
+        with self.lock:
+            self.info = info
+            self.info_time = time.monotonic()
+
+    def _on_finished(self, reason):
+        with self.lock:
+            self.running = False
+            repeat = reason == self.reason_before_start
+            self.reason = reason
+            self.finished_at = time.monotonic()
+        if not repeat:      # say it once, not on every retry
+            self.log(f'detection stopped: {reason} '
+                     f'(trying again every {self.RETRY_S:.0f} s)', warn=True)
+
+    def tick(self, settings):
+        # the stream not up yet at launch, or it dropped out: keep trying
+        with self.lock:
+            retry = self.wanted and not self.running and \
+                time.monotonic() - self.finished_at > self.RETRY_S
+        if retry:
+            self.start()
+        # let the worker hand over one frame's info (it skips the drawing
+        # for display otherwise, so this costs nothing between ticks)
+        self.worker._gui_ready.set()
+        with self.lock:
+            info = dict(self.info) if self.info else {}
+            age = time.monotonic() - self.info_time if self.info else None
+            status = {'mode': 'headless', 'camera': self.cam + 1,
+                      'running': self.running, 'source': self.source,
+                      'reason': self.reason}
+        data = info.get('data') or {}
+        if self.running and age is not None and age > 5.0:
+            status['reason'] = f'no frames for {age:.0f} s'
+        elif self.running and info:
+            status['reason'] = 'running'
+        status.update({
+            'checks_per_s': round(float(info.get('rate', 0.0)), 1),
+            'cam_fps': round(float(info.get('cam_fps', 0.0)), 1),
+            'detect_ms': round(float(info.get('detect_ms', 0.0)), 1),
+            'frame_size': info.get('size', ''),
+            'frame_age_s': None if info.get('age') is None
+            else round(float(info['age']), 2),
+            'dropped': int(info.get('dropped', 0)),
+            'counts': data.get('steady_counts', {}),
+            'parts_enabled': data.get('parts_enabled'),
+            'work_area_seen': data.get('work_area_seen'),
+            'markers_seen': len(data.get('aruco', []) or []),
+            'settings': settings,
+        })
+        self.status_pub.publish(String(data=json.dumps(status)))
+
+
+class HeadlessDetector(QtCore.QObject):
+    """Tony's detector without the window: camera 1 (parts, the pieces the
+    task manager picks from) and optionally camera 2 at the same time, as
+    the GUI's '2nd webcam'. Controlled over ROS:
+      ~/command  TaskCommand: start, stop, source:<src> (camera 1);
+                 cam2:start, cam2:stop, cam2:source:<src> (camera 2)
+      live parameters (detect_every, min_score, cam2_detect_parts, ...)
+    Reports ~/status (camera 1) and ~/cam2/status, JSON, 1 Hz, latched."""
+
+    # settings the panel shows and changes (live ROS parameters)
+    SETTINGS = ('detect_every', 'min_score', 'smooth_checks', 'max_width',
+                'find_pale_washers', 'aruco_enabled',
+                'cam1_white_rect_only', 'cam2_detect_parts',
+                'cam2_white_rect_only', 'cam2_find_tray')
+
+    def __init__(self, ros: FastenerRosNode):
+        super().__init__()
+        self.ros = ros
+        latched = QoSProfile(depth=1,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.cams = [
+            _HeadlessCamera(ros, 0, str(ros.param('source')),
+                            ros.create_publisher(String, '~/status', latched)),
+            _HeadlessCamera(ros, 1, str(ros.param('source2')),
+                            ros.create_publisher(String, '~/cam2/status',
+                                                 latched)),
+        ]
+        ros.add_on_set_parameters_callback(self._on_params)
+        self.cmd_srv = ros.create_service(TaskCommand, '~/command',
+                                          self._on_command)
+        self.timer = ros.create_timer(1.0, self._tick)
+        if bool(ros.param('autostart')):
+            for c in self.cams:
+                if c.source:
+                    c.start()
+
+    def stop_all(self):
+        for c in self.cams:
+            c.worker.stop()
+
+    def _on_command(self, req, res):
+        cmd = req.command.strip()
+        cam = self.cams[0]
+        if cmd.startswith('cam2:'):
+            cam, cmd = self.cams[1], cmd[len('cam2:'):].strip()
+        elif cmd.startswith('cam1:'):
+            cmd = cmd[len('cam1:'):].strip()
+        name = f'camera {cam.cam + 1}'
+        res.success = True
+        if cmd == 'start':
+            if not cam.source:
+                res.success = False
+                res.message = f'{name}: no source set (source:<camera:... or file>)'
+                return res
+            cam.start()
+            res.message = f'{name} detecting on {cam.source}'
+        elif cmd == 'stop':
+            cam.stop()
+            res.message = f'{name} stopped'
+        elif cmd.startswith('source:'):
+            src = cmd[len('source:'):].strip()
+            if not src:
+                res.success = False
+                res.message = f'{name}: empty source'
+                return res
+            if not src.startswith('camera:'):
+                src = os.path.abspath(os.path.expanduser(src))
+                if not os.path.isfile(src):
+                    res.success = False
+                    res.message = f'file not found: {src}'
+                    return res
+            other = self.cams[1 - cam.cam]
+            usb = src.startswith('camera:/dev/') or \
+                (src.startswith('camera:') and src[len('camera:'):].isdigit())
+            if usb:
+                if other.wanted and other.source == src:
+                    res.success = False
+                    res.message = (f'{src} is already used by camera '
+                                   f'{other.cam + 1} (a USB camera opens once)')
+                    return res
+            cam.start(src)
+            res.message = f'{name} detecting on {src}'
+        else:
+            res.success = False
+            res.message = (f"unknown command '{req.command}' (start, stop, "
+                           "source:<src>; cam2:... for camera 2)")
+        self._tick()
+        return res
+
+    def _on_params(self, params):
+        # the rest (white rectangle, pale washers, min score, ArUco, camera
+        # roles) is read live by FastenerRosNode._on_params
+        for p in params:
+            try:
+                for c in self.cams:
+                    if p.name == 'detect_every':
+                        c.worker.every = max(1, int(p.value))
+                    elif p.name == 'smooth_checks':
+                        c.worker.smoother.set_n(max(1, int(p.value)))
+                    elif p.name == 'max_width':
+                        c.worker.max_width = max(0, int(p.value))
+            except (TypeError, ValueError):
+                return SetParametersResult(
+                    successful=False, reason=f'bad value for {p.name}')
+        return SetParametersResult(successful=True)
+
+    def _tick(self):
+        settings = {n: self.ros.param(n) for n in self.SETTINGS}
+        for c in self.cams:
+            c.tick(settings)
 
 
 # ---------------------------------------------------------------------- #
@@ -1812,8 +2056,34 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(e)
 
 
+def main_headless(node):
+    """No window: a QCoreApplication (no display needed) runs the worker's
+    signals; the control panel's Detector tab drives it."""
+    app = QtCore.QCoreApplication(sys.argv)
+    det = HeadlessDetector(node)
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    threading.Thread(target=executor.spin, daemon=True).start()
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    tick = QtCore.QTimer()
+    tick.start(200)
+    tick.timeout.connect(lambda: None)
+    code = app.exec_() if hasattr(app, 'exec_') else app.exec()
+    det.stop_all()
+    executor.shutdown()
+    node.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()
+    sys.exit(code)
+
+
 def main(args=None):
     rclpy.init(args=args)
+    node = FastenerRosNode()
+    if bool(node.param('headless')):
+        main_headless(node)
+        return
     # scale the GUI on high-DPI / fractionally scaled screens
     if hasattr(QtCore.Qt, 'AA_EnableHighDpiScaling'):
         QtWidgets.QApplication.setAttribute(
@@ -1826,7 +2096,6 @@ def main(args=None):
         QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
             QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QtWidgets.QApplication(sys.argv)
-    node = FastenerRosNode()
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     threading.Thread(target=executor.spin, daemon=True).start()

@@ -141,6 +141,9 @@ class LatestFrameReader:
         self.thread.join(timeout=2.0)
 
 
+RETRY_S = 3.0     # seconds between attempts to open a missing camera / stream
+
+
 class VideoSourceNode(Node):
     def __init__(self):
         super().__init__('video_source')
@@ -169,6 +172,10 @@ class VideoSourceNode(Node):
         self.last_seq = 0
         self.timer = None
         self.period = 1.0 / 30.0
+        # a camera / stream that is not there (yet), or that stopped: try
+        # again every RETRY_S (the Windows streams start with the launch)
+        self.retry_at = 0.0
+        self.logged_error = ''
 
         self.add_on_set_parameters_callback(self._on_params)
         self._set_timer(1.0 / 30.0)
@@ -216,12 +223,22 @@ class VideoSourceNode(Node):
         if not source:
             self._set_timer(0.1)
             return
+        url = source[len('camera:'):] if source.startswith('camera:') else ''
         try:
+            if url.startswith(('http://', 'https://')) and not stream_is_up(url):
+                # quick check: opening a dead URL can block for many seconds
+                raise RuntimeError(f'stream not up (yet): {url}')
             self.cap, self.is_camera = open_capture(source)
         except RuntimeError as e:
             self.error = str(e)
-            self.get_logger().error(self.error)
+            self.retry_at = time.monotonic() + RETRY_S
+            self._set_timer(0.5)
+            if self.error != self.logged_error:     # once, not every retry
+                self.get_logger().error(
+                    f'{self.error} (trying again every {RETRY_S:.0f} s)')
+                self.logged_error = self.error
             return
+        self.logged_error = ''
         w = self.get_parameter('width').value
         h = self.get_parameter('height').value
         if self.is_camera:
@@ -253,7 +270,10 @@ class VideoSourceNode(Node):
 
     # -------------------------------------------------------------- #
     def _tick(self):
-        if self.reopen_needed:
+        source = str(self.get_parameter('source').value)
+        if self.reopen_needed or (
+                self.cap is None and self.error and source.startswith('camera:')
+                and time.monotonic() >= self.retry_at):
             self._reopen()
         if self.cap is None:
             return
@@ -264,7 +284,9 @@ class VideoSourceNode(Node):
             # live camera / stream: the newest frame the reader thread has
             if self.reader.failed:
                 self.error = 'camera read failed'
+                self.get_logger().error('camera read failed (trying again)')
                 self._close()
+                self.retry_at = time.monotonic() + RETRY_S
                 return
             frame, seq = self.reader.latest()
             if frame is None or seq == self.last_seq:

@@ -1,17 +1,25 @@
 #!/bin/bash
-# Detector GUI on the live cameras, in one step:
+# The live camera streams, in one step:
 #   1. starts the Windows camera streams that aren't already running
 #        overhead LifeCam  -> http://localhost:8081/video
 #        wrist RealSense   -> http://localhost:8082/video
 #   2. waits until both answer
-#   3. opens the detector GUI (extra arguments go to the launch, e.g. mode:=nodes)
+#   3. keeps them running until Ctrl+C. The fastener detector itself runs
+#      headless inside the cell launch (ros2 launch c2_bringup lab.launch.py,
+#      control panel Detector tab). lab.launch.py runs this script itself
+#      (camera_streams:=true), so running it by hand is only needed without
+#      the cell launch.
 #
-#   bash scripts/start_detector.sh
+#   bash scripts/start_detector.sh                 # streams only (the normal way)
+#   bash scripts/start_detector.sh mode:=gui       # + Tony's detector window on its
+#                                                  #   own (not with lab.launch.py,
+#                                                  #   which runs the detector too)
 #
-# Closing the GUI or Ctrl+C stops the streams this script started, so keep it
-# open while anything else (overhead camera launch, control panel) needs the
-# cameras. Streams that were already running (overheadcam / fastenercam) are
-# left alone. Stream output: ~/.ros/log/camstream_<port>.log
+# Any arguments = also run the fastener detector launch with them.
+# Ctrl+C (or closing the window) stops the streams this script started, so
+# keep it open while anything needs the cameras. Streams that were already
+# running (overheadcam / fastenercam) are left alone.
+# Stream output: ~/.ros/log/camstream_<port>.log
 
 WS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WIN_PYTHON=/mnt/c/Users/madha/anaconda3/python.exe     # Windows Python with opencv + pygrabber
@@ -83,6 +91,16 @@ for port in "${STARTED[@]}"; do
     wait_for_stream "$port"
 done
 
+if [ $# -eq 0 ]; then
+    if [ -n "$C2_FROM_LAUNCH" ]; then
+        echo "Camera streams running (stopped again when the launch stops)."
+    else
+        echo "Camera streams running. Start the cell in another terminal:"
+        echo "    ros2 launch c2_bringup lab.launch.py"
+        echo "Ctrl+C here stops the streams this script started."
+    fi
+    while true; do sleep 3600; done
+fi
 command -v ros2 > /dev/null || source /opt/ros/humble/setup.bash
 source "$WS/install/setup.bash"
 ros2 launch fastener_detector fastener_detector.launch.py "$@"

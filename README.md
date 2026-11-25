@@ -81,7 +81,7 @@ flowchart LR
   ARD[(Arduino + magnet)]:::hw
   UR[(UR5e)]:::hw
 
-  GUI["fastener_detector<br/>(detector GUI)"]:::cam
+  GUI["fastener_detector<br/>(part detector, headless)"]:::cam
   TL[tray_localiser]:::cam
   BT[bin_tag_detector]:::cam
   WG[workspace_guard]:::cam
@@ -130,7 +130,7 @@ flowchart LR
 ```mermaid
 flowchart TB
   subgraph perception["fastener_detector (src/CameraPerception)"]
-    gui[detector GUI] --- tl[tray_localiser] --- bt[bin_tag_detector] --- wg[workspace_guard]
+    gui[part detector] --- tl[tray_localiser] --- bt[bin_tag_detector] --- wg[workspace_guard]
   end
   subgraph control["task_manager"]
     tm[task_manager state machine]
@@ -157,10 +157,10 @@ flowchart TB
 |---|---|
 | `task_manager` | The sorting state machine; the only node that decides what happens next. |
 | `actuation` | `manipulator` (MoveIt 2 motion planning, `manipulate` action server, collision scene, safety stop) and `gripper_bridge` (ROS ↔ Arduino serial). Launches the UR driver and MoveIt. |
-| `fastener_detector` (`src/CameraPerception`) | All vision: detector GUI (wrist camera), tray + rack localiser (overhead), bin marker reader (wrist), workspace guard (overhead), camera stream sources. |
+| `fastener_detector` (`src/CameraPerception`) | All vision: part detector (wrist camera; runs headless, controlled from the panel's Detector tab, or with its own window via `detector_gui:=true`), tray + rack localiser (overhead), bin marker reader (wrist), workspace guard (overhead), camera stream sources. |
 | `visualisation` | URDF of the UR5e with our end effector; `scene_visualiser` (tray, rack, bins, held part, bin labels in RViz; bin TF frames). |
 | `bin_rack_description` | Bin rack geometry and the slot/place pose of each of the 9 bins. |
-| `c2_control_panel` | RViz panel: start/stop, per-part tests, bin marker assignment, camera views, device status. |
+| `c2_control_panel` | RViz panel: start/stop, per-part tests, bin marker assignment, part detector (start/stop, camera, settings, status), camera views, device status. |
 | `c2_bringup` | Launch files that start the whole cell in one command: `lab.launch.py` (real robot) and `sim.launch.py` (everything simulated). |
 | `custom_interfaces` | Our action and service definitions (below). |
 
@@ -366,7 +366,7 @@ scan does not need the camera's intrinsics.
 
 ```bash
 colcon build && source install/setup.bash
-# Real robot (lab); the Windows camera streams first: bash scripts/start_detector.sh
+# Real robot (lab); it also starts the Windows camera streams (scripts/start_detector.sh):
 ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0 pick_z:=0.013
 # Everything simulated (no robot, cameras or Arduino):
 ros2 launch c2_bringup sim.launch.py
@@ -377,20 +377,29 @@ One launch file (`src/c2_bringup/launch/`) starts every part at once (UR driver
 guard, visualisation, task manager) with RViz and the control panel. Nothing
 waits on anything else; the panel's device table turns green as each part
 connects. On the real robot, press **Play** on the pendant when asked. Other
-arguments: `workspace_guard:=false`, `overhead_source:=`, `wrist_source:=`
+arguments: `workspace_guard:=false`, `overhead_source:=`, `wrist_source:=`,
+`detector_gui:=true` (the part detector with its own window instead of the
+panel's Detector tab), `detector_source2:=camera:http://localhost:8081/video`
+(part detector on a second camera at the same time; also from the Detector
+tab), `camera_streams:=false` (streams started by hand)
 (`ros2 launch c2_bringup lab.launch.py --show-args`).
 
 ### 5.2 Operating
 
 1. **Bins tab**: choose the marker (20-28) for each fastener type (saved
    between runs).
-2. **Test parts tab** (optional): magnet, locate tray + rack, scan bins, a pick
+2. **Detector tab**: the part detector starts on the wrist stream by itself
+   (it keeps retrying until the camera streams are up); check camera 1 says
+   *Running* and counts the parts on the tray (picture: Cameras tab, *Camera 1
+   - pieces*). Camera 2 can run at the same time (choose a camera, Start).
+   Switches and tuning change live.
+3. **Test parts tab** (optional): magnet, locate tray + rack, scan bins, a pick
    and put back.
-3. **Run tab → Start**. Expected sequence in the log: `IDLE → LOCATING_TRAY →
+4. **Run tab → Start**. Expected sequence in the log: `IDLE → LOCATING_TRAY →
    SCANNING_BINS` (`hex_screw -> bin_2 (marker 20)` ...) `→ MOVING_TO_TRAY →
    DETECTING → PICKING → RETURNING → VERIFYING → PLACING`, repeated until
    `DONE`. The sorted counts update per type.
-4. **Stop** finishes the current part; **Abort** cancels the current move and switches the magnet off (a held part drops).
+5. **Stop** finishes the current part; **Abort** cancels the current move and switches the magnet off (a held part drops).
    Shut down with Ctrl+C in the launch terminal.
 
 ### 5.3 Troubleshooting

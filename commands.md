@@ -193,9 +193,11 @@ pkill -f "group-C2-project/install/" ; pkill -f "ros2 launch" ; pkill -f "ros2 r
 pkill -f move_group ; pkill -f ros2_control_node ; pkill -f rviz2 ; pkill -f robot_state_publisher
 sleep 3; pgrep -af "group-C2-project/install|move_group|rviz2" || echo "all stopped"
 
-# 1. camera streams + Tony's detector GUI (Webcam, Fastener RealSense = camera 1, Start)
-#    keep it open: it supplies the parts and the panel's Robot Cam view
-bash ~/group-C2-project/scripts/start_detector.sh
+# 1. camera streams + the part detector (no window: the panel's Detector tab
+#    runs it; mode:=gui for Tony's window). Keep it open: it supplies the
+#    parts and the panel's Robot Cam view. (lab.launch.py does all of this
+#    itself.)
+bash ~/group-C2-project/scripts/start_detector.sh mode:=headless
 
 # 2. robot, simulated magnet
 ros2 launch actuation actuation.launch.py robot_ip:=192.168.0.100 gripper_sim:=true rviz:=false

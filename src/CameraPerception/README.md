@@ -3,6 +3,23 @@
 ### source install/setup.bash
 ### ros2 launch fastener_detector fastener_detector.launch.py
 
+The launch runs the detector **headless** by default: the same one-process
+detector as the GUI, no window, reading `source` (default the wrist stream
+`camera:http://localhost:8082/video`) straight away. The C2 control panel's
+**Detector** tab runs it: status, Start / Stop, camera or video file,
+detection switches and tuning (live parameters on `/fastener_detector`).
+Without the panel: `ros2 topic echo /fastener_detector/status`,
+`ros2 service call /fastener_detector/command custom_interfaces/srv/TaskCommand "{command: stop}"`
+(`start`, `source:camera:0`, `source:/path/video.mp4`),
+`ros2 param set /fastener_detector detect_every 5`.
+Camera 2 at the same time (Tony's "2nd webcam"): `source2:=camera:http://localhost:8081/video`
+or `cam2:source:...` / `cam2:start` / `cam2:stop` on the command service; its
+topics and status are under `/fastener_detector/cam2/`. In headless mode
+camera 2 never publishes the tray TF (`cam2_find_tray: false`): the overhead
+tray localiser owns `base -> tray_markers`.
+The window (tuning, two cameras, coordinate windows): `mode:=gui`
+(`lab.launch.py detector_gui:=true`).
+
 ## Coordinates (camera 2 = where the tablet is, camera 1 = where the parts are)
 
 All in millimetres. Robot base = (0, 0); the tablet sits in the x < 0, y < 0 area.

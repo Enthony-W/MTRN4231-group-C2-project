@@ -8,6 +8,8 @@
 //  - Cameras: camera 1 (Tony's GUI, annotated JPEG) and the overhead camera
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
 //  - Bins:    which bin ArUco marker each fastener type follows
+//  - Detector: Tony's fastener detector running headless (no window):
+//             start/stop, camera source, detection switches, tuning, status
 //  - TF:      tick box for RViz's TF display, button for rqt_tf_tree
 //  - Log:     /rosout lines from the C2 nodes
 //
@@ -46,6 +48,8 @@ class QWidget;
 class QLineEdit;
 class QComboBox;
 class QCheckBox;
+class QSpinBox;
+class QDoubleSpinBox;
 
 namespace rviz_common {class Display;}
 
@@ -77,6 +81,10 @@ private:
   QWidget * buildTestTab();
   QWidget * buildLogTab();
   QWidget * buildBinsTab();
+  QWidget * buildDetectorTab();
+  void detectorCommand(int cam, const std::string & cmd);
+  void setDetectorParam(const rclcpp::Parameter & p);
+  void refreshDetector();
   void subscribe();
   void addLog(const std::string & line);
   bool taskIdle() const;
@@ -115,6 +123,34 @@ private:
   std::map<std::string, QComboBox *> bin_choice_;
   std::map<std::string, QLabel *> bin_now_;
   QComboBox * visit_bin_ = nullptr;
+
+  // ---- Detector tab: /fastener_detector (headless gui_node), camera 1 + 2 ----
+  rclcpp::Client<custom_interfaces::srv::TaskCommand>::SharedPtr det_cmd_client_;
+  rclcpp::AsyncParametersClient::SharedPtr det_params_;
+  struct DetectorCamera
+  {
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub;
+    std::string status;                 // mutex_: last ~/status JSON
+    rclcpp::Time status_time{0, 0, RCL_STEADY_TIME};   // mutex_
+    bool source_loaded = false;         // source box shows the detector's source
+    QLabel * state = nullptr;
+    QLabel * stats = nullptr;
+    QLabel * counts = nullptr;
+    QComboBox * source = nullptr;
+    std::vector<QWidget *> controls;    // enabled only while the detector answers
+  };
+  DetectorCamera det_cams_[2];
+  bool det_loaded_ = false;             // settings widgets show the detector's values
+  QCheckBox * det_rect_ = nullptr;      // camera 1: only inside the white rectangle
+  QCheckBox * det_cam2_parts_ = nullptr;
+  QCheckBox * det_cam2_rect_ = nullptr;
+  QCheckBox * det_pale_ = nullptr;
+  QCheckBox * det_aruco_ = nullptr;
+  QSpinBox * det_every_ = nullptr;
+  QSpinBox * det_smooth_ = nullptr;
+  QDoubleSpinBox * det_score_ = nullptr;
+  QComboBox * det_width_ = nullptr;
+  std::vector<QWidget *> det_controls_;   // shared settings: enabled while it answers
 
   /// One camera view: a topic ending in /compressed is read as JPEG/PNG,
   /// anything else as a raw sensor_msgs/Image.

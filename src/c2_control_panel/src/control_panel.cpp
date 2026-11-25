@@ -9,6 +9,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFont>
 #include <QFormLayout>
 #include <QFrame>
@@ -24,6 +26,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -52,11 +55,13 @@ const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge
 
 // Preset views for the two camera panes (the topic box still takes any topic)
 struct CameraPreset {const char * name; const char * topic;};
-const CameraPreset CAMERA_PRESETS[2][2] = {
+const CameraPreset CAMERA_PRESETS[2][3] = {
   {{"Camera 1 - pieces", "/fastener_detector/annotated_image/compressed"},
-   {"Wrist - bin markers", "/bin_tag_detector/annotated_image"}},
+   {"Wrist - bin markers", "/bin_tag_detector/annotated_image"},
+   {"Detector camera 2", "/fastener_detector/cam2/annotated_image/compressed"}},
   {{"Overhead - tray + rack", "/overhead_camera/image_raw"},
-   {"Workspace guard", "/workspace_guard/annotated_image/compressed"}},
+   {"Workspace guard", "/workspace_guard/annotated_image/compressed"},
+   {"Detector camera 2", "/fastener_detector/cam2/annotated_image/compressed"}},
 };
 
 // index = row * 3 + col; row 0 = top; col 0 = the hex_screw end, which is on
@@ -76,6 +81,34 @@ QPushButton * button(const QString & text, const QString & tip, const QString & 
   if (!style.isEmpty()) {b->setStyleSheet(style);}
   return b;
 }
+
+// One value from a flat-ish JSON string (the detector's status): the text of
+// a "string", or the raw number / true / false / null; "" if the key is missing
+std::string jsonValue(const std::string & json, const std::string & key)
+{
+  const std::regex re("\"" + key + "\"\\s*:\\s*(?:\"([^\"]*)\"|([^,}\\s]+))");
+  std::smatch m;
+  if (!std::regex_search(json, m, re)) {return "";}
+  return m[1].matched ? m[1].str() : m[2].str();
+}
+
+double jsonNumber(const std::string & json, const std::string & key, double fallback = 0.0)
+{
+  const std::string v = jsonValue(json, key);
+  try {
+    return v.empty() || v == "null" ? fallback : std::stod(v);
+  } catch (const std::exception &) {
+    return fallback;
+  }
+}
+
+// Detector sources offered in the Detector tab (the box takes any other
+// camera:... or a video file path too)
+const char * const DETECTOR_SOURCES[] = {
+  "camera:http://localhost:8082/video",   // wrist RealSense, Windows stream
+  "camera:http://localhost:8081/video",   // overhead camera, Windows stream
+  "camera:0",
+};
 
 QImage toQImage(const sensor_msgs::msg::Image & m)
 {
@@ -237,6 +270,7 @@ ControlPanel::ControlPanel(QWidget * parent)
   tabs->addTab(buildCameraTab(), "Cameras");
   tabs->addTab(buildTestTab(), "Test parts");
   tabs->addTab(buildBinsTab(), "Bins");
+  tabs->addTab(buildDetectorTab(), "Detector");
   tabs->addTab(buildLogTab(), "Log");
   layout->addWidget(tabs, 1);
   setMinimumWidth(320);
@@ -500,6 +534,306 @@ QWidget * ControlPanel::buildBinsTab()
   return w;
 }
 
+QWidget * ControlPanel::buildDetectorTab()
+{
+  auto * w = new QWidget();
+  auto * v = new QVBoxLayout(w);
+  auto * note = new QLabel(
+    "Tony's fastener detector runs in the background, no window. Camera 1 (wrist) "
+    "finds the screws, bolts and washers on the tray and publishes "
+    "/fastener_detector/pieces for the task manager; camera 2 can run at the same "
+    "time (as his '2nd webcam'). Pictures: Cameras tab ('Camera 1 - pieces', "
+    "'Detector camera 2'). Settings change live and last until the detector "
+    "restarts (defaults: CameraPerception/config/detector_params.yaml). Tony's "
+    "window instead: lab.launch.py detector_gui:=true.");
+  note->setWordWrap(true);
+  note->setStyleSheet("color:#555;");
+  v->addWidget(note);
+
+  // ---- one box per camera: status, source, start / stop ----
+  for (int i = 0; i < 2; ++i) {
+    auto & c = det_cams_[i];
+    auto * box = new QGroupBox(i == 0 ? "Camera 1 - parts on the tray (wrist)" :
+      "Camera 2 - at the same time (optional)");
+    auto * bl = new QVBoxLayout(box);
+    c.state = new QLabel("no detector");
+    QFont f = c.state->font();
+    f.setBold(true);
+    c.state->setFont(f);
+    c.state->setWordWrap(true);
+    c.stats = new QLabel("-");
+    c.stats->setWordWrap(true);
+    c.counts = new QLabel("-");
+    bl->addWidget(c.state);
+    bl->addWidget(c.stats);
+    bl->addWidget(c.counts);
+    c.source = new QComboBox();
+    c.source->setEditable(true);
+    // camera 1 normally the wrist stream, camera 2 the overhead stream
+    c.source->addItem(DETECTOR_SOURCES[i]);
+    for (const char * s : DETECTOR_SOURCES) {
+      if (c.source->findText(s) < 0) {c.source->addItem(s);}
+    }
+    c.source->setToolTip(
+      "camera:http://localhost:8082/video = wrist RealSense (Windows stream)\n"
+      "camera:http://localhost:8081/video = overhead camera (Windows stream)\n"
+      "camera:0 / camera:/dev/video2 = a USB camera on this PC (one camera each)\n"
+      "or the path of a video file (it loops)");
+    bl->addWidget(c.source);
+    auto * row = new QHBoxLayout();
+    auto * browse = button("Video file...", "Pick a video file for this camera");
+    auto * start = button("Start", "Start detecting on the camera / video above (restarts it)",
+        "font-weight:bold;");
+    auto * stop = button("Stop", i == 0 ?
+        "Stop camera 1 (no more /fastener_detector/pieces: the task manager waits)" :
+        "Stop camera 2");
+    connect(browse, &QPushButton::clicked, this, [this, i]() {
+        const QString f = QFileDialog::getOpenFileName(
+          this, QString("Video for detector camera %1").arg(i + 1), QString(),
+          "Video files (*.mp4 *.avi *.mov *.mkv *.webm *.m4v);;All files (*)");
+        if (!f.isEmpty()) {det_cams_[i].source->setEditText(f);}
+      });
+    connect(start, &QPushButton::clicked, this, [this, i]() {
+        const std::string src = det_cams_[i].source->currentText().trimmed().toStdString();
+        detectorCommand(i, src.empty() ? "start" : "source:" + src);
+      });
+    connect(stop, &QPushButton::clicked, this, [this, i]() {detectorCommand(i, "stop");});
+    row->addWidget(browse);
+    row->addWidget(start);
+    row->addWidget(stop);
+    bl->addLayout(row);
+    c.controls = {c.source, browse, start, stop};
+    v->addWidget(box);
+  }
+
+  // ---- detection switches ----
+  auto * sw_box = new QGroupBox("Detection");
+  auto * swl = new QVBoxLayout(sw_box);
+  det_rect_ = new QCheckBox("Camera 1: only inside the white rectangle");
+  det_rect_->setToolTip(
+    "Finds the white sheet and only looks for parts inside it.\n"
+    "No rectangle in view = no parts counted");
+  det_cam2_parts_ = new QCheckBox("Camera 2: look for screws / bolts / washers");
+  det_cam2_parts_->setToolTip("Off = camera 2 only looks for ArUco markers");
+  det_cam2_rect_ = new QCheckBox("Camera 2: only inside the white rectangle");
+  det_pale_ = new QCheckBox("Find pale washers (both cameras)");
+  det_pale_->setToolTip(
+    "Extra search for washers nearly the colour of the paper.\n"
+    "Off = each check about a third faster");
+  det_aruco_ = new QCheckBox("Detect ArUco markers (both cameras)");
+  det_aruco_->setToolTip(
+    "The tray markers 0-3: needed for part positions (/fastener_detector/pieces)");
+  const std::pair<QCheckBox *, const char *> switches[] = {
+    {det_rect_, "cam1_white_rect_only"}, {det_cam2_parts_, "cam2_detect_parts"},
+    {det_cam2_rect_, "cam2_white_rect_only"}, {det_pale_, "find_pale_washers"},
+    {det_aruco_, "aruco_enabled"}};
+  for (const auto & sw : switches) {
+    const std::string name = sw.second;
+    connect(sw.first, &QCheckBox::toggled, this, [this, name](bool on) {
+        setDetectorParam(rclcpp::Parameter(name, on));
+      });
+    swl->addWidget(sw.first);
+  }
+  v->addWidget(sw_box);
+
+  // ---- tuning (both cameras) ----
+  auto * t_box = new QGroupBox("Tuning (both cameras)");
+  auto * form = new QFormLayout(t_box);
+  det_every_ = new QSpinBox();
+  det_every_->setRange(1, 300);
+  det_every_->setSuffix(" frames");
+  det_every_->setToolTip("Look for parts on every Nth camera frame (1 = every frame)");
+  det_score_ = new QDoubleSpinBox();
+  det_score_->setRange(0.0, 1.0);
+  det_score_->setSingleStep(0.05);
+  det_score_->setDecimals(2);
+  det_score_->setToolTip(
+    "Hide detections scoring below this. Screws/bolts 0.6-1.0 (0.4 if no thread\n"
+    "was seen), washers 0.5-1.0, top-view hex heads 0.5");
+  det_smooth_ = new QSpinBox();
+  det_smooth_->setRange(1, 30);
+  det_smooth_->setSuffix(" checks");
+  det_smooth_->setToolTip(
+    "Counts = the most common result over this many checks (1 = no smoothing)");
+  det_width_ = new QComboBox();
+  for (int wv : {480, 640, 800, 960, 1280, 1920}) {
+    det_width_->addItem(QString("%1 px").arg(wv), wv);
+  }
+  det_width_->addItem("Original size", 0);
+  det_width_->setToolTip(
+    "Frames wider than this are made smaller before detection.\n"
+    "Smaller = faster, but threads need ~30 px of shank to be seen");
+  connect(det_every_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int n) {
+      setDetectorParam(rclcpp::Parameter("detect_every", n));
+    });
+  connect(det_score_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+    [this](double s) {setDetectorParam(rclcpp::Parameter("min_score", s));});
+  connect(det_smooth_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int n) {
+      setDetectorParam(rclcpp::Parameter("smooth_checks", n));
+    });
+  connect(det_width_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+    [this](int) {
+      setDetectorParam(rclcpp::Parameter("max_width", det_width_->currentData().toInt()));
+    });
+  form->addRow("Check every", det_every_);
+  form->addRow("Min score", det_score_);
+  form->addRow("Count smoothing", det_smooth_);
+  form->addRow("Max frame width", det_width_);
+  auto * reload = button("Show current", "Set the boxes back to the detector's values");
+  connect(reload, &QPushButton::clicked, this, [this]() {
+      det_loaded_ = false;
+      for (auto & c : det_cams_) {c.source_loaded = false;}
+    });
+  form->addRow(reload);
+  v->addWidget(t_box);
+  v->addStretch(1);
+
+  det_controls_ = {det_rect_, det_cam2_parts_, det_cam2_rect_, det_pale_, det_aruco_,
+    det_every_, det_score_, det_smooth_, det_width_, reload};
+  for (auto * c : det_controls_) {c->setEnabled(false);}
+  for (auto & c : det_cams_) {
+    for (auto * x : c.controls) {x->setEnabled(false);}
+  }
+  return w;
+}
+
+void ControlPanel::detectorCommand(int cam, const std::string & cmd)
+{
+  if (!det_cmd_client_ || !det_cmd_client_->service_is_ready()) {
+    addLog("panel: fastener detector not running headless (/fastener_detector/command)");
+    return;
+  }
+  auto req = std::make_shared<custom_interfaces::srv::TaskCommand::Request>();
+  req->command = (cam == 1 ? "cam2:" : "") + cmd;
+  const std::string shown = req->command;
+  det_cmd_client_->async_send_request(
+    req, [this, shown](rclcpp::Client<custom_interfaces::srv::TaskCommand>::SharedFuture f) {
+      const auto r = f.get();
+      addLog("panel: detector " + shown + " -> " + (r->success ? "" : "REFUSED: ") + r->message);
+    });
+}
+
+void ControlPanel::setDetectorParam(const rclcpp::Parameter & p)
+{
+  if (!det_loaded_) {return;}     // widgets being filled from the detector
+  if (!det_params_ || !det_params_->service_is_ready()) {
+    addLog("panel: fastener detector not running (cannot set " + p.get_name() + ")");
+    return;
+  }
+  const std::string what = p.get_name() + " = " + p.value_to_string();
+  det_params_->set_parameters(
+    {p}, [this, what](std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> f) {
+      const auto r = f.get();
+      const bool ok = !r.empty() && r[0].successful;
+      addLog("panel: detector " + what + (ok ? "" : " REFUSED: " + (r.empty() ? "" : r[0].reason)));
+    });
+}
+
+void ControlPanel::refreshDetector()
+{
+  std::string js[2];
+  double age[2] = {-1.0, -1.0};
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
+    for (int i = 0; i < 2; ++i) {
+      js[i] = det_cams_[i].status;
+      if (det_cams_[i].status_time.nanoseconds()) {
+        age[i] = (now - det_cams_[i].status_time).seconds();
+      }
+    }
+  }
+  const bool service = det_cmd_client_ && det_cmd_client_->service_is_ready();
+  bool any_alive = false;
+  int settings_from = -1;
+  for (int i = 0; i < 2; ++i) {
+    auto & c = det_cams_[i];
+    const bool alive = service && age[i] >= 0.0 && age[i] < 3.0;
+    for (auto * x : c.controls) {x->setEnabled(alive);}
+    if (!alive) {
+      c.state->setText(age[i] < 0.0 ?
+        "No headless detector (not started, or Tony's window: detector_gui:=true)" :
+        QString("Detector not answering (last status %1 s ago)").arg(age[i], 0, 'f', 0));
+      c.state->setStyleSheet("padding:3px; background:#e0e0e0;");
+      c.stats->setText("-");
+      c.counts->setText("-");
+      c.source_loaded = false;
+      continue;
+    }
+    any_alive = true;
+    if (settings_from < 0) {settings_from = i;}
+    const std::string & j = js[i];
+    const bool running = jsonValue(j, "running") == "true";
+    const std::string reason = jsonValue(j, "reason");
+    const QString source = QString::fromStdString(jsonValue(j, "source"));
+    const bool working = running && reason == "running";
+    if (!running && source.isEmpty()) {
+      c.state->setText("Off (no camera chosen) - pick one below and press Start");
+      c.state->setStyleSheet("padding:3px; background:#e0e0e0;");
+    } else {
+      c.state->setText((running ? QString("Running: ") : QString("Stopped: ")) +
+        QString::fromStdString(reason) + "  (" + source + ")");
+      c.state->setStyleSheet(QString("padding:3px; background:") +
+        (working ? "#a5d6a7;" : (running ? "#fff59d;" : (i == 0 ? "#ef9a9a;" : "#e0e0e0;"))));
+    }
+    const std::string area = jsonValue(j, "work_area_seen");
+    const std::string age_s = jsonValue(j, "frame_age_s");
+    c.stats->setText(QString(
+        "%1 checks/s, camera %2 fps, detect %3 ms, frame %4, frame age %5, "
+        "markers seen %6, white rectangle %7")
+      .arg(jsonNumber(j, "checks_per_s"), 0, 'f', 1)
+      .arg(jsonNumber(j, "cam_fps"), 0, 'f', 1)
+      .arg(jsonNumber(j, "detect_ms"), 0, 'f', 0)
+      .arg(QString::fromStdString(jsonValue(j, "frame_size")))
+      .arg(age_s.empty() || age_s == "null" ? QString("-") :
+           QString("%1 s").arg(jsonNumber(j, "frame_age_s"), 0, 'f', 2))
+      .arg(static_cast<int>(jsonNumber(j, "markers_seen")))
+      .arg(area == "true" ? "seen" : (area == "false" ? "NOT seen" : "-")));
+    if (jsonValue(j, "parts_enabled") == "false") {
+      c.counts->setText("Parts: off for this camera (ArUco markers only)");
+    } else {
+      QStringList counts;
+      for (int k = 0; k < 3; ++k) {
+        counts << QString("%1: %2").arg(TYPE_NAMES[k])
+          .arg(static_cast<int>(jsonNumber(j, TYPES[k], 0.0)));
+      }
+      c.counts->setText("Counted (steady): " + counts.join(",  "));
+    }
+    if (!c.source_loaded) {
+      const QSignalBlocker block(c.source);
+      if (!source.isEmpty()) {c.source->setEditText(source);}
+      c.source_loaded = true;
+    }
+  }
+  for (auto * x : det_controls_) {x->setEnabled(any_alive);}
+  if (!any_alive) {
+    det_loaded_ = false;     // reload the settings when it comes back
+    return;
+  }
+  if (!det_loaded_) {
+    // fill the boxes from the detector without sending anything back
+    const std::string & j = js[settings_from];
+    const QSignalBlocker b1(det_rect_), b2(det_pale_), b3(det_aruco_), b4(det_every_),
+      b5(det_score_), b6(det_smooth_), b7(det_width_), b8(det_cam2_parts_), b9(det_cam2_rect_);
+    det_rect_->setChecked(jsonValue(j, "cam1_white_rect_only") == "true");
+    det_cam2_parts_->setChecked(jsonValue(j, "cam2_detect_parts") == "true");
+    det_cam2_rect_->setChecked(jsonValue(j, "cam2_white_rect_only") == "true");
+    det_pale_->setChecked(jsonValue(j, "find_pale_washers") == "true");
+    det_aruco_->setChecked(jsonValue(j, "aruco_enabled") == "true");
+    det_every_->setValue(static_cast<int>(jsonNumber(j, "detect_every", 10)));
+    det_score_->setValue(jsonNumber(j, "min_score", 0.0));
+    det_smooth_->setValue(static_cast<int>(jsonNumber(j, "smooth_checks", 5)));
+    const int width = static_cast<int>(jsonNumber(j, "max_width", 1280));
+    int idx = det_width_->findData(width);
+    if (idx < 0) {
+      det_width_->addItem(QString("%1 px").arg(width), width);
+      idx = det_width_->count() - 1;
+    }
+    det_width_->setCurrentIndex(idx);
+    det_loaded_ = true;
+  }
+}
+
 void ControlPanel::applyBins()
 {
   std::string json = "{";
@@ -683,6 +1017,19 @@ void ControlPanel::subscribe()
       std::lock_guard<std::mutex> lock(mutex_);
       guard_active_ = m->data ? 1 : 0;
     });
+  det_cmd_client_ = node_->create_client<custom_interfaces::srv::TaskCommand>(
+    "/fastener_detector/command");
+  det_params_ = std::make_shared<rclcpp::AsyncParametersClient>(node_, "/fastener_detector");
+  const char * const det_status_topics[2] = {
+    "/fastener_detector/status", "/fastener_detector/cam2/status"};
+  for (int i = 0; i < 2; ++i) {
+    det_cams_[i].status_sub = node_->create_subscription<std_msgs::msg::String>(
+      det_status_topics[i], latched, [this, i](std_msgs::msg::String::SharedPtr m) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        det_cams_[i].status = m->data;
+        det_cams_[i].status_time = rclcpp::Clock(RCL_STEADY_TIME).now();
+      });
+  }
   subscribeCamera(0);
   subscribeCamera(1);
 }
@@ -898,7 +1245,7 @@ void ControlPanel::refresh()
   tray_total_->setStyleSheet(stale ? "color:#999;" : "");
   sorted_total_->setText(QString::number(s_tot));
   pieces_age_->setText(!have_pieces ? "camera 1: no /fastener_detector/pieces yet" :
-    (stale ? QString("camera 1: last count %1 s ago (tray covered or GUI stopped)")
+    (stale ? QString("camera 1: last count %1 s ago (tray covered or detector stopped)")
     .arg(pieces_age, 0, 'f', 0) : "camera 1: live"));
 
   magnet_label_->setText(magnet < 0 ? "Magnet: no /gripper/state" :
@@ -936,6 +1283,8 @@ void ControlPanel::refresh()
       if (!markers.empty()) {bins_loaded_ = true;}
     }
   }
+
+  refreshDetector();
 
   for (int i = 0; i < 2; ++i) {
     auto & c = cams_[i];

@@ -3,15 +3,19 @@
     ros2 launch c2_bringup lab.launch.py
     ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0 pick_z:=0.013
     ros2 launch c2_bringup lab.launch.py workspace_guard:=false
+    ros2 launch c2_bringup lab.launch.py detector_gui:=true
 
 Starts everything at once - RViz with the C2 control panel, UR driver +
-MoveIt + manipulator + gripper bridge, the detector GUI (wrist camera), the
-bin marker reader, the overhead camera + tray localiser, the workspace guard,
-the scene visualiser and the task manager. Nothing waits for anything else:
+MoveIt + manipulator + gripper bridge, the fastener detector (wrist camera,
+no window: run from the panel's Detector tab; detector_gui:=true for Tony's
+window), the bin marker reader, the overhead camera + tray localiser, the
+workspace guard, the scene visualiser and the task manager. Nothing waits for anything else:
 the panel's device table (top left) turns green as each part connects.
 
-Before: the Windows camera streams must be running (scripts/start_detector.sh,
-overhead :8081, wrist :8082), and the workspace built and sourced
+It also starts the Windows camera streams (overhead :8081, wrist :8082) that
+are not running yet (scripts/start_detector.sh; camera_streams:=false to
+skip) and stops them at the end. The camera nodes keep retrying until the
+streams are up. Before: the workspace built and sourced
 (colcon build && source install/setup.bash).
 Then press Play on the pendant (External Control URCap program) when the
 driver says it is waiting for the robot (~20 s).
@@ -23,11 +27,14 @@ import os
 import subprocess
 
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, LogInfo,
-                            OpaqueFunction)
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription,
+                            LogInfo, OpaqueFunction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -36,6 +43,27 @@ def include(package, launch_file, **args):
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([FindPackageShare(package), 'launch', launch_file])),
         launch_arguments=args.items())
+
+
+def default_workspace():
+    """The repo = colcon workspace: <ws>/install/c2_bringup/share/c2_bringup."""
+    return str(Path(get_package_share_directory('c2_bringup')).parents[3])
+
+
+def camera_streams(context):
+    """The Windows camera streams (overhead :8081, wrist :8082) via
+    scripts/start_detector.sh: starts the ones not already running, stops
+    them again when this launch stops. The camera nodes retry until they
+    are up."""
+    if LaunchConfiguration('camera_streams').perform(context) != 'true':
+        return []
+    ws = LaunchConfiguration('workspace').perform(context)
+    script = os.path.join(ws, 'scripts', 'start_detector.sh')
+    if not os.path.isfile(script):
+        return [LogInfo(msg=f'WARNING: {script} not found - start the camera streams '
+                            'yourself, or set workspace:=<repo folder>')]
+    return [ExecuteProcess(cmd=['bash', script], name='camera_streams', output='screen',
+                           additional_env={'C2_FROM_LAUNCH': '1'})]
 
 
 def checks(context):
@@ -80,7 +108,24 @@ def generate_launch_description():
                               description='overhead camera (Windows stream, or camera:N)'),
         DeclareLaunchArgument('wrist_source',
                               default_value='camera:http://localhost:8082/video',
-                              description='wrist camera for the bin marker reader'),
+                              description='wrist camera: bin marker reader and the '
+                                          'fastener detector'),
+        DeclareLaunchArgument('camera_streams', default_value='true',
+                              choices=['true', 'false'],
+                              description='start the Windows camera streams (overhead :8081, '
+                                          'wrist :8082) not already running, and stop them '
+                                          'at the end (scripts/start_detector.sh)'),
+        DeclareLaunchArgument('workspace', default_value=default_workspace(),
+                              description='repo folder (for scripts/start_detector.sh)'),
+        DeclareLaunchArgument('detector_source2', default_value='',
+                              description='part detector camera 2 at the same time, e.g. '
+                                          'camera:http://localhost:8081/video ("" = off; '
+                                          'it can also be started in the Detector tab)'),
+        DeclareLaunchArgument('detector_gui', default_value='false',
+                              choices=['true', 'false'],
+                              description='true = Tony\'s detector window (tuning); '
+                                          'false = headless, run from the panel\'s '
+                                          'Detector tab'),
         DeclareLaunchArgument('workspace_guard', default_value='true',
                               choices=['true', 'false'],
                               description='overhead camera watching for a person\'s arm; '
@@ -91,6 +136,7 @@ def generate_launch_description():
                               description='remove stale FastDDS shared memory first'),
 
         OpaqueFunction(function=checks),
+        OpaqueFunction(function=camera_streams),
 
         include('c2_control_panel', 'control_gui.launch.py'),
         include('actuation', 'actuation.launch.py',
@@ -98,7 +144,11 @@ def generate_launch_description():
                 gripper_port=LaunchConfiguration('gripper_port'),
                 rviz='false',
                 workspace_guard=guard),
-        include('fastener_detector', 'fastener_detector.launch.py'),
+        include('fastener_detector', 'fastener_detector.launch.py',
+                mode=PythonExpression(["'gui' if '", LaunchConfiguration('detector_gui'),
+                                       "' == 'true' else 'headless'"]),
+                source=LaunchConfiguration('wrist_source'),
+                source2=LaunchConfiguration('detector_source2')),
         include('fastener_detector', 'bin_tags.launch.py',
                 source=LaunchConfiguration('wrist_source')),
         include('fastener_detector', 'overhead_camera.launch.py',
