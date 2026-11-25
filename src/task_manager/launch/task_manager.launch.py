@@ -86,7 +86,7 @@ def generate_launch_description():
             # picking = tray floor + part height. MEASURE in the lab
             'pick_z_offset': ParameterValue(LaunchConfiguration('pick_z'), value_type=float),
             'pick_retract_dist': 0.05,
-            'place_retract_dist': 0.05,
+            'place_retract_dist': 0.025,
             'max_pick_attempts': 3,
             'magnet_strength': 100.0,       # % while picking, holding and placing
             # per type, overrides magnet_strength (-1 = use it). Tune on the robot
@@ -147,7 +147,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'pick_z',
-            default_value='0.017',   # measured on the real robot with the magnet
+            default_value='0.015',   # measured on the real robot with the magnet
             description='Pick height (m) above the tray frame = table surface: tray floor + part',
         ),
         DeclareLaunchArgument(
