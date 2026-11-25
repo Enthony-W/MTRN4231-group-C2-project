@@ -29,6 +29,20 @@ Stamp
   The image's time, so task_manager can ignore frames taken before the arm
   stopped above the tray.
 
+Washer or hex bolt? (depth check, wrist RealSense D435)
+  With depth_source set, every washer / hex bolt is measured in the depth
+  image aligned to the colour picture: its height above the tray around it
+  (thickness.py). Up to washer_max_mm (5) = washer, from bolt_min_mm (6) =
+  hex bolt, and that label is used, whatever the colour classifier said.
+  In between, or no usable depth (shiny metal, no depth image): the colour
+  label stands. Each check is published on ~/thickness (JSON) and a
+  changed label is logged.
+    depth_source ''                       off (default)
+                 'http://localhost:8082'  webcam_http_server.py --realsense
+                                          on Windows (the lab setup)
+                 'topic'                  realsense2_camera, align_depth on:
+                                          depth_topic + depth_info_topic
+
 Assumptions
   Parts lie flat on the same plane as the markers. Parts outside the marker
   rectangle (plus margin_m) are dropped: they are on the table, not the tray.
@@ -45,6 +59,7 @@ Parameters
 """
 import json
 import math
+import time
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
@@ -58,6 +73,9 @@ from vision_msgs.msg import (Detection3D, Detection3DArray,
                              ObjectHypothesisWithPose)
 
 from .coordinates import TrayMarkers, apply_h, local_h_from_markers, wrap90
+from .depth_source import HttpDepthClient, depth_from_imgmsg
+from .thickness import (HEX_BOLT, WASHER, ThicknessParams,
+                        verify_detections)
 
 
 def pieces_on_tray(detections, markers, tm: TrayMarkers, margin_mm: float,
@@ -116,6 +134,42 @@ class LocaliserNode(Node):
         self.declare_parameter('margin_m', 0.03)
         self.declare_parameter('frame_id', 'tray_markers')
         self.declare_parameter('labels', ['hex_screw', 'hex_bolt', 'washer'])
+        # ---- washer / hex bolt by thickness (wrist RealSense depth) ----
+        self.declare_parameter('depth_source', '')   # '', 'topic' or URL
+        self.declare_parameter(
+            'depth_topic', '/camera/camera/aligned_depth_to_color/image_raw')
+        self.declare_parameter(
+            'depth_info_topic',
+            '/camera/camera/aligned_depth_to_color/camera_info')
+        self.declare_parameter('depth_scale_m', 0.001)  # 16UC1 units (mm)
+        self.declare_parameter('depth_max_age_s', 0.5)  # topic: vs picture
+        self.tparams = ThicknessParams()
+        for name, value in vars(ThicknessParams()).items():
+            self.declare_parameter(name, value)
+            setattr(self.tparams, name,
+                    type(value)(self.get_parameter(name).value))
+        self.pub_thick = self.create_publisher(String, '~/thickness', 10)
+        self._http = None
+        self._depth = None                  # topic mode: latest frame
+        self._depth_info = None
+        src = str(self.get_parameter('depth_source').value).strip()
+        if src == 'topic':
+            from sensor_msgs.msg import CameraInfo, Image
+            self.create_subscription(
+                Image, str(self.get_parameter('depth_topic').value),
+                self._on_depth, 5)
+            self.create_subscription(
+                CameraInfo, str(self.get_parameter('depth_info_topic').value),
+                lambda m: setattr(self, '_depth_info', m), 5)
+        elif src:
+            self._http = HttpDepthClient(src)
+        if src:
+            self.get_logger().info(
+                f'washer / hex bolt checked by thickness (<= '
+                f'{self.tparams.washer_max_mm:g} mm washer, >= '
+                f'{self.tparams.bolt_min_mm:g} mm hex bolt), depth from '
+                + (self._http.url if self._http else
+                   str(self.get_parameter('depth_topic').value)))
 
         self.sub = self.create_subscription(
             String, '/fastener_detector/detections_json', self._on_detections, 10)
@@ -136,11 +190,58 @@ class LocaliserNode(Node):
             1000.0 * float(self.get_parameter('spacing_y_m').value),
             1000.0 * float(self.get_parameter('marker_size_m').value))
 
+    def _on_depth(self, msg):
+        try:
+            st = msg.header.stamp
+            self._depth = depth_from_imgmsg(
+                msg, self._depth_info,
+                float(self.get_parameter('depth_scale_m').value),
+                st.sec + st.nanosec * 1e-9)
+        except ValueError as e:
+            self.get_logger().error(str(e), throttle_duration_sec=5.0)
+
+    def _depth_frame(self, stamp: float):
+        """The depth image to check this picture with, or (None, why)."""
+        if self._http is not None:
+            f = self._http.fetch()
+            return (f, '') if f is not None else (None, self._http.error)
+        f = self._depth
+        if f is None:
+            return None, 'no depth image received on ' + \
+                str(self.get_parameter('depth_topic').value)
+        age = abs(stamp - f.stamp)
+        if age > float(self.get_parameter('depth_max_age_s').value):
+            return None, f'depth image {age:.2f} s from the colour picture'
+        return f, ''
+
+    def _check_thickness(self, data):
+        """Washers / hex bolts relabelled by their thickness."""
+        dets = data.get('detections', [])
+        if not str(self.get_parameter('depth_source').value).strip() or \
+                not any(d.get('label') in (WASHER, HEX_BOLT) for d in dets):
+            return dets
+        frame, why = self._depth_frame(float(data.get('stamp', time.time())))
+        if frame is None:
+            self.get_logger().warn(f'thickness check skipped: {why}',
+                                   throttle_duration_sec=5.0)
+        dets, report = verify_detections(dets, frame,
+                                         data.get('image_size'), self.tparams)
+        for r in report:
+            if r['label'] != r['colour_label']:
+                self.get_logger().info(
+                    f'{r["colour_label"]} at box {r["bbox"]} is '
+                    f'{r["height_mm"]:.1f} mm thick -> {r["label"]}')
+        self.pub_thick.publish(String(data=json.dumps(
+            {'stamp': data.get('stamp'), 'depth': why or 'ok',
+             'checks': report})))
+        return dets
+
     def _on_detections(self, msg: String):
         data = json.loads(msg.data)
         tm = self._tray_markers()
+        dets = self._check_thickness(data)
         pieces, ids = pieces_on_tray(
-            data.get('detections', []), data.get('aruco', []), tm,
+            dets, data.get('aruco', []), tm,
             1000.0 * float(self.get_parameter('margin_m').value),
             set(self.get_parameter('labels').value))
         if pieces is None:

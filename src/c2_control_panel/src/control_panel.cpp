@@ -2,6 +2,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <fstream>
+
+#include <signal.h>
+#include <sys/types.h>
 #include <regex>
 
 #include <set>
@@ -550,6 +556,15 @@ QWidget * ControlPanel::buildDetectorTab()
   note->setStyleSheet("color:#555;");
   v->addWidget(note);
 
+  auto * restart = button("Restart cameras",
+      "After a camera was unplugged / plugged back in, or a picture froze:\n"
+      "restarts the Windows camera streams (overhead :8081, wrist :8082; the stream\n"
+      "watcher lab.launch.py starts), then reopens the wrist + overhead camera\n"
+      "readers and the detector's cameras. Takes ~10-30 s; the arm should be still",
+      "font-weight:bold;");
+  connect(restart, &QPushButton::clicked, this, &ControlPanel::restartCameras);
+  v->addWidget(restart);
+
   // ---- one box per camera: status, source, start / stop ----
   for (int i = 0; i < 2; ++i) {
     auto & c = det_cams_[i];
@@ -695,6 +710,42 @@ QWidget * ControlPanel::buildDetectorTab()
     for (auto * x : c.controls) {x->setEnabled(false);}
   }
   return w;
+}
+
+void ControlPanel::restartCameras()
+{
+  // 1. the Windows streams: the watcher (scripts/start_detector.sh, run by
+  //    lab.launch.py) restarts both on SIGUSR1
+  const std::string pid_file = std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+    "/.ros/c2_camera_streams.pid";
+  pid_t pid = 0;
+  {
+    std::ifstream in(pid_file);
+    in >> pid;
+  }
+  if (pid > 0 && ::kill(pid, 0) == 0 && ::kill(pid, SIGUSR1) == 0) {
+    addLog("panel: restarting the camera streams (watcher pid " + std::to_string(pid) +
+      "): ~10-30 s, the camera readers reconnect by themselves");
+  } else {
+    addLog("panel: camera stream watcher not running (lab.launch.py camera_streams:=true "
+      "starts it; or run scripts/start_detector.sh) - only reopening the camera readers");
+  }
+  // 2. the ROS readers: reopen now (they also keep retrying until the streams are up)
+  for (const auto & cl : reopen_clients_) {
+    const std::string name = cl->get_service_name();
+    if (!cl->service_is_ready()) {
+      addLog("panel: " + name + " not running");
+      continue;
+    }
+    cl->async_send_request(
+      std::make_shared<std_srvs::srv::Trigger::Request>(),
+      [this, name](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture f) {
+        const auto r = f.get();
+        addLog("panel: " + name + " -> " + (r->success ? "" : "FAILED: ") + r->message);
+      });
+  }
+  // 3. the detector's cameras (both, if running)
+  detectorCommand(0, "restart");
 }
 
 void ControlPanel::detectorCommand(int cam, const std::string & cmd)
@@ -1020,6 +1071,9 @@ void ControlPanel::subscribe()
   det_cmd_client_ = node_->create_client<custom_interfaces::srv::TaskCommand>(
     "/fastener_detector/command");
   det_params_ = std::make_shared<rclcpp::AsyncParametersClient>(node_, "/fastener_detector");
+  for (const char * srv : {"/wrist_video_source/reopen", "/overhead_video_source/reopen"}) {
+    reopen_clients_.push_back(node_->create_client<std_srvs::srv::Trigger>(srv));
+  }
   const char * const det_status_topics[2] = {
     "/fastener_detector/status", "/fastener_detector/cam2/status"};
   for (int i = 0; i < 2; ++i) {

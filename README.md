@@ -392,7 +392,10 @@ tab), `camera_streams:=false` (streams started by hand)
    (it keeps retrying until the camera streams are up); check camera 1 says
    *Running* and counts the parts on the tray (picture: Cameras tab, *Camera 1
    - pieces*). Camera 2 can run at the same time (choose a camera, Start).
-   Switches and tuning change live.
+   Switches and tuning change live. **Restart cameras** there after a camera
+   was unplugged or a picture froze. The streams also recover by themselves:
+   a lost camera is reopened every 2 s, and a stream that stopped is started
+   again.
 3. **Test parts tab** (optional): magnet, locate tray + rack, scan bins, a pick
    and put back.
 4. **Run tab → Start**. Expected sequence in the log: `IDLE → LOCATING_TRAY →

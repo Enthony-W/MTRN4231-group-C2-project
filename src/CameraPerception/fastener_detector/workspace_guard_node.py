@@ -23,7 +23,11 @@ Publishes
                           so a late subscriber gets the current value.
                           The manipulator treats a missing heartbeat as STOP.
   ~/status                std_msgs/String JSON (reason, blobs, zone, markers)
-  ~/annotated_image/compressed  JPEG with the zone and arm drawn on
+  ~/annotated_image/compressed  JPEG with the zone and arm drawn on; with
+                          debug_overlay every stage of the arm test is
+                          tinted (blue = table colour, ignored; yellow =
+                          skin colour but not moving; red = arm pixels;
+                          orange outline = arm blob; grey = too small)
 
 Services
   ~/reset            std_srvs/Trigger: clear a latched stop and relearn the
@@ -75,7 +79,8 @@ class WorkspaceGuardNode(Node):
                      'camera_fps', 'max_width', 'fallback_fps', 'frame_id',
                      'stop_topic', 'publish_rate', 'stale_timeout_s',
                      'status_period_s', 'publish_annotated', 'jpeg_quality',
-                     'show_window', 'camera_retry_s', 'aruco_dictionary'):
+                     'show_window', 'camera_retry_s', 'aruco_dictionary',
+                     'debug_overlay'):
             dp(name, cfg[name])
 
         self.gparams = GuardParams()
@@ -93,6 +98,7 @@ class WorkspaceGuardNode(Node):
             dictionary=str(self.get_parameter('aruco_dictionary').value))
         self.guard = WorkspaceGuard(self.gparams, self.aparams)
         self.lock = threading.Lock()      # guards self.guard
+        self._log_table_file()
 
         self.stop_pub = self.create_publisher(
             Bool, str(self.get_parameter('stop_topic').value), STOP_QOS)
@@ -152,6 +158,21 @@ class WorkspaceGuardNode(Node):
                     self.guard.aruco = type(self.guard.aruco)(self.aparams)
                     self.guard.reset(forget_markers=True)
         return SetParametersResult(successful=True)
+
+    def _log_table_file(self):
+        path = self.gparams.table_model_file
+        if not (self.gparams.use_table_colours and path):
+            return
+        if self.guard.table_from_file:
+            self.get_logger().info(
+                f'table colours loaded from {path}: an arm in the zone '
+                'while learning the background is spotted even on a '
+                'skin-coloured (wooden) table')
+        else:
+            self.get_logger().warn(
+                f'no saved table colours ({path}): if the table is skin '
+                'coloured, keep the zone clear while the background is '
+                'learned - they are saved for next time')
 
     def _on_reset(self, _req, resp, learn_now=False):
         with self.lock:
@@ -236,12 +257,18 @@ class WorkspaceGuardNode(Node):
             return
         self._frames += 1
         self._last_frame_t = time.monotonic()
+        saved = self.guard.saved_table_to
+        if saved:
+            self.guard.saved_table_to = None
+            self.get_logger().info(f'table colours saved to {saved}')
         self._last_status = res.to_dict()
         self._set_state(res.stop, res.reason)
 
         show = bool(self.get_parameter('show_window').value)
         if bool(self.get_parameter('publish_annotated').value) or show:
-            out = draw_guard(draw_markers(frame.copy(), markers), res)
+            out = draw_guard(
+                draw_markers(frame.copy(), markers), res,
+                debug=bool(self.get_parameter('debug_overlay').value))
             if self.img_pub.get_subscription_count() > 0:
                 hdr = Header(stamp=self.get_clock().now().to_msg(),
                              frame_id=str(

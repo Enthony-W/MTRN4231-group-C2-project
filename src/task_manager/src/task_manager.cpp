@@ -134,6 +134,7 @@ TaskManager::TaskManager()
   declare_parameter("bin_scan_timeout", 10.0);   // s for the scan service to answer
   scan_client_ = create_client<std_srvs::srv::Trigger>(
     declare_parameter("bin_scan_service", std::string("/bin_tags/scan")));
+  magnet_client_ = create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
   // Marker id each type follows (control panel -> scene_visualiser)
   marker_types_sub_ = create_subscription<std_msgs::msg::String>(
     "/cell/bin_marker_types", rclcpp::QoS(1).transient_local(),
@@ -1382,7 +1383,25 @@ void TaskManager::onCommand(
     result_future_ = {};
     recovering_ = false;
     transitionTo(State::READY);
-    res->message = "arm move cancelled - check the magnet (it may still be holding a part)";
+    // Magnet off as well (the manipulator also switches it off when its goal
+    // is cancelled; this covers the time between goals, e.g. holding a part)
+    if (magnet_client_->service_is_ready()) {
+      auto off = std::make_shared<custom_interfaces::srv::SetMagnet::Request>();
+      off->strength_percent = 0.0F;
+      magnet_client_->async_send_request(
+        off, [this](rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedFuture f) {
+          const auto r = f.get();
+          if (r->success) {
+            RCLCPP_WARN(get_logger(), "Abort: magnet off");
+          } else {
+            RCLCPP_ERROR(get_logger(), "Abort: magnet off FAILED: %s", r->message.c_str());
+          }
+        });
+      res->message = "arm move cancelled, magnet off (a held part drops)";
+    } else {
+      res->message = "arm move cancelled - /set_magnet not available, magnet may still be on";
+      RCLCPP_ERROR(get_logger(), "Abort: /set_magnet not available, magnet NOT switched off");
+    }
     RCLCPP_WARN(get_logger(), "Aborted by the operator");
   } else if (cmd == "reset") {
     if (busy) {return refuse("busy - stop or abort first");}

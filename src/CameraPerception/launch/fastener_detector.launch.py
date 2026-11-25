@@ -82,6 +82,9 @@ def generate_launch_description():
                           # camera 2 must not publish TF base -> tray_markers:
                           # the overhead tray localiser does (task manager)
                           'cam2_find_tray': False,
+                          # Tony's arm guard preview: the workspace_guard
+                          # node does the real thing, no window to show it
+                          'cam2_guard_overlay': False,
                           'autostart': ParameterValue(LaunchConfiguration('autostart'),
                                                       value_type=bool)}]),
 

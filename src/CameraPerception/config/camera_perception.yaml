@@ -236,6 +236,14 @@ workspace_guard:
                            # stray marker can't change the zone, and a
                            # missing one -> STOP
   zone_margin_px: 0        # grow (+) / shrink (-) the zone, pixels
+  # push an edge of the zone (left/right/top/bottom as seen in webcam 2's
+  # picture) out by this many mm on the table, measured with the markers.
+  zone_extend_left_mm: 0.0
+  zone_extend_right_mm: 100.0  # covers the front of the bin rack
+  zone_extend_top_mm: 0.0
+  zone_extend_bottom_mm: 0.0
+  zone_marker_size_mm: 70.0  # printed black square side of the zone
+                           # markers (7-10): the ruler for zone_extend_mm
   marker_memory_s: 0.0     # forget a marker not seen this long (0 = never),
                            # so a hand over a marker doesn't drop the zone
   stop_if_no_zone: true    # STOP until all the zone markers have been seen
@@ -249,9 +257,38 @@ workspace_guard:
   use_background: true     # also require a change from the learned background
   bg_diff_thresh: 25.0     # how different from background (0-255)
   bg_learn_rate: 0.02      # 0..1, how fast the background adapts
-  bg_warmup_frames: 15     # frames used to learn the first background
+  bg_warmup_frames: 15     # still frames used to learn the first background
   min_blob_frac: 0.004     # smallest arm blob, fraction of the zone area
   min_blob_px: 250         # ... and in pixels
+
+  # ---- table colours: for a skin-coloured (wooden) table ----
+  # The guard learns which skin-like colours the empty table has and ignores
+  # them (skin is pinker than wood). Without this a wooden bench is one big
+  # "arm". Saved to table_model_file so the next start-up can still tell a
+  # hand from the table while it learns the background.
+  use_table_colours: true
+  table_colour_mass: 0.99  # share of the table's skin-like pixels ignored.
+                           # Lower = more of a hand kept, more table noise
+  table_learn_rate: 0.01   # per frame, from pixels matching the background
+  table_model_file: "~/.cache/fastener_detector/guard_table_colours.npy"
+                           # "" = don't save. Delete it (or call
+                           # ~/reset_learn_now) after changing the table/light
+  skin_table_frac: 0.20    # this much of the zone skin coloured = the table
+                           # itself is skin coloured
+
+  # ---- shadows (a person leaning over the table) ----
+  shadow_min_ratio: 0.4    # a shadow keeps at least this share of brightness
+  shadow_chroma_tol: 0.04  # colour-balance change still called a shadow
+                           # (skin on wood differs by ~0.07-0.10); 0 = off
+
+  # ---- start-up learning: only from still frames ----
+  motion_thresh: 20.0      # frame-to-frame change (0-255) that is movement
+  still_frac: 0.01         # zone share moving above which a frame is skipped
+
+  # ---- debugging false positives ----
+  debug_overlay: true      # tint every stage on ~/annotated_image (blue =
+                           # table colour, yellow = skin but still, red =
+                           # arm pixels, orange = arm blob, grey = too small)
 
   # ---- decision ----
   trigger_frames: 2        # frames in a row with an arm -> STOP

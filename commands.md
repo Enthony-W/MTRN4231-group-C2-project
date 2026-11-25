@@ -15,6 +15,35 @@ ros2 launch fastener_detector fastener_detector.launch.py mode:=nodes source:=ca
 ros2 run rqt_image_view rqt_image_view /fastener_detector/annotated_image
 ```
 
+### Washer or hex bolt? Checked by thickness (RealSense depth)
+
+`fastener_localiser` measures every washer / hex bolt in the D435's depth:
+up to 5 mm thick = washer, 6 mm or more = hex bolt, whatever the colour
+classifier said (in between, or no depth: the colour label is kept). For
+that, the Windows stream must also serve depth - start the RealSense with
+`--realsense` (pyrealsense2 instead of DirectShow; same `/video`, plus
+`/depth` aligned to it):
+
+```bash
+# Windows (once): pip install pyrealsense2
+# scripts/start_detector.sh (run by lab.launch.py) starts the wrist stream
+# with --realsense itself (colour only if that fails). By hand / the
+# fastenercam alias:
+python webcam_http_server.py --realsense --port 8082
+
+# check it: depth served?
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8082/depth   # 200
+
+# watch the checks (each washer / hex bolt: colour label, height, result)
+ros2 topic echo /fastener_detector/thickness     # headless / GUI detector (lab)
+ros2 topic echo /fastener_localiser/thickness    # mode:=nodes
+```
+
+Settings: `fastener_localiser:` in `config/detector_params.yaml`
+(`depth_source`, `washer_max_mm`, `bolt_min_mm`, ...). `depth_source: ""`
+switches the check off; `topic` uses the realsense2_camera ROS driver
+(`align_depth.enable:=true`) instead of the Windows stream.
+
 ## Tray localisation on the overhead LifeCam
 
 The overhead camera does not run the fastener detector (it is too far away

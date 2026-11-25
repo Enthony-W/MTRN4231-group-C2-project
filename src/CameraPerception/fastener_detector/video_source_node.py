@@ -16,6 +16,9 @@ Parameters (all can be changed at runtime, e.g. by the GUI):
 Topics:
   ~/image_raw  -> remapped to /camera/image_raw in the launch file
   ~/status     std_msgs/String JSON: {state, source, frame, frames, fps, error}
+Services:
+  ~/reopen     std_srvs/Trigger: close and open the camera / stream again
+A camera or stream that is missing or stops is retried every few seconds.
 """
 import json
 import os
@@ -34,6 +37,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 
 from .image_utils import cv2_to_imgmsg
 
@@ -178,6 +182,9 @@ class VideoSourceNode(Node):
         self.logged_error = ''
 
         self.add_on_set_parameters_callback(self._on_params)
+        # ~/reopen: close and open the camera / stream again (after it was
+        # unplugged; control panel Detector tab -> Restart cameras)
+        self.create_service(Trigger, '~/reopen', self._on_reopen)
         self._set_timer(1.0 / 30.0)
         self.create_timer(0.5, self._publish_status)
         self.get_logger().info('video_source ready')
@@ -195,6 +202,14 @@ class VideoSourceNode(Node):
                     successful=False,
                     reason=f'file not found: {p.value}')
         return SetParametersResult(successful=True)
+
+    def _on_reopen(self, _req, res):
+        # from the timer, never block in this callback
+        self.reopen_needed = True
+        self.logged_error = ''          # report a failure again
+        res.success = True
+        res.message = f"reopening {self.get_parameter('source').value}"
+        return res
 
     def _set_timer(self, period):
         if self.timer is not None and abs(period - self.period) < 1e-6:

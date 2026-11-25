@@ -77,9 +77,45 @@ fastener_localiser:
     frame_id: tray_markers
     labels: [hex_screw, hex_bolt, washer]
 
+    # ---- washer or hex bolt? measured thickness from the D435's depth ----
+    # Every washer / hex bolt is measured: height above the tray around it.
+    # <= washer_max_mm -> washer, >= bolt_min_mm -> hex bolt, whatever the
+    # colour classifier said; in between / no depth -> colour label kept.
+    # Results on /fastener_localiser/thickness (JSON).
+    depth_source: "http://localhost:8082"   # Windows: fastenercam started
+                             # with --realsense (serves /depth). "topic" =
+                             # realsense2_camera (align_depth.enable:=true).
+                             # "" = off
+    depth_topic: /camera/camera/aligned_depth_to_color/image_raw
+    depth_info_topic: /camera/camera/aligned_depth_to_color/camera_info
+    depth_scale_m: 0.001     # topic: metres per 16UC1 unit (driver: mm)
+    depth_max_age_s: 0.5     # topic: depth this close in time to the picture
+    washer_max_mm: 5.0       # washers are 0-5 mm thick
+    bolt_min_mm: 6.0         # hex bolts 6 mm or more
+    height_percentile: 85.0  # of the part's heights (washer hole ignored)
+    smooth_px: 5             # average depth over this patch first (noise)
+    ring_gap_px: 4           # tray ring this far outside the part's box...
+    ring_width_px: 12        # ...this wide, for the tray plane
+    inner_margin: 0.15       # part = box shrunk by this share per side
+    min_ring_points: 40
+    min_part_points: 15
+    min_part_valid: 0.15     # share of the part's pixels with depth
+    min_valid_vs_ring: 0.4   # ...vs the tray's: less = shiny, no answer
+    max_plane_rms_mm: 2.5    # tray ring flatter than this, or no answer
+    min_part_height_mm: 0.6  # flatter = part not seen in depth, no answer
+    min_depth_m: 0.1
+    max_depth_m: 2.0
+
 fastener_detector:
   ros__parameters:
     backend: classical       # classical | yolo
+    # washer or hex bolt by thickness (wrist RealSense depth), as
+    # fastener_localiser above: the GUI / headless detector (the lab setup)
+    # publishes the pieces itself, so it runs the same check on camera 1.
+    # URL of the Windows stream started with --realsense; "" = off.
+    # Thresholds: washer_max_mm, bolt_min_mm, ... (thickness.py defaults,
+    # the same values as fastener_localiser above; set them here to change)
+    depth_source: "http://localhost:8082"
     yolo_conf: 0.4
     yolo_device: ""          # "" = auto, "cpu", "0" for first GPU
     publish_debug_mask: false

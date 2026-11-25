@@ -57,6 +57,12 @@ def add_arm(img, x0=W // 2, y0=H, x1=320, y1=230, width=55,
 
 
 def make_guard(**kw):
+    kw.setdefault('table_model_file', '')    # never touch ~/.cache in tests
+    # the synthetic scenes use markers 0-3, whatever the lab's settings
+    # file lists (zone_marker_ids "7 8 9 10" there)
+    kw.setdefault('zone_marker_ids', [])
+    for side in ('left', 'right', 'top', 'bottom'):    # ...and no extension
+        kw.setdefault(f'zone_extend_{side}_mm', 0.0)
     p = GuardParams(**kw)
     return WorkspaceGuard(p, ArucoParams(dictionary='DICT_4X4_50'))
 
@@ -190,6 +196,137 @@ def test_draw_and_helpers():
     assert res.to_dict()['stop'] in (True, False)
     assert parse_ids('0, 1 2') == [0, 1, 2]
     assert parse_ids('all') == []
+
+
+# ------------------------------------------------------------------ #
+# Skin-coloured (wooden) table - colours measured from a lab video of
+# webcam 2: wood YCrCb ~(148, 139, 115), a hand ~(111, 147, 126)
+WOOD_BGR = (125, 145, 163)
+LAB_SKIN_BGR = (107, 98, 138)
+TRAY_BGR = (40, 40, 40)            # black tray (the tablet)
+
+
+def wood_scene(tray_at=(250, 180), seed=0):
+    """Markers 0-3 on a striped, slightly noisy wooden table."""
+    img = scene(seed=seed)
+    rng = np.random.default_rng(seed)
+    x0, y0, x1, y1 = 100, 30, 540, 450
+    wood = np.empty((y1 - y0, x1 - x0, 3), np.int16)
+    wood[:] = WOOD_BGR
+    for x in range(0, x1 - x0, 23):                  # planks: light/dark
+        wood[:, x:x + 11] += np.int16(rng.integers(-14, 15))
+    wood += rng.integers(-4, 5, wood.shape).astype(np.int16)
+    img[y0:y1, x0:x1] = np.clip(wood, 0, 255).astype(np.uint8)
+    if tray_at is not None:
+        tx, ty = tray_at
+        cv2.rectangle(img, (tx, ty), (tx + 120, ty + 90), TRAY_BGR, -1)
+    for mid, (x, y) in MARKERS.items():              # markers on top
+        img[y:y + MARKER_PX, x:x + MARKER_PX] = _marker(mid)
+    return img
+
+
+def test_wooden_table_is_not_an_arm():
+    """The lab bench is skin coloured: before table colours the whole
+    table was one arm blob and the guard never cleared."""
+    g = make_guard()
+    res, t = warm(g, wood_scene())
+    assert not res.stop, res.reason
+    res, _ = run(g, [wood_scene(seed=s) for s in range(1, 6)], t0=t)
+    assert not res.stop, res.reason
+    assert res.stats['table'] > 0.3          # most of the zone: table colour
+
+
+def test_hand_on_wooden_table_is_seen():
+    g = make_guard()
+    bg = wood_scene()
+    _, t = warm(g, bg)
+    res, _ = run(g, [add_arm(bg, x1=420, y1=330, colour=LAB_SKIN_BGR)] * 3,
+                 t0=t)
+    assert res.stop and res.arm_present, res.reason
+
+
+def test_moved_tray_leaves_no_ghost():
+    """The wood a moved tray uncovers is table coloured, not an arm."""
+    g = make_guard()
+    _, t = warm(g, wood_scene(tray_at=(250, 180)))
+    res, _ = run(g, [wood_scene(tray_at=(150, 300))] * 10, t0=t)
+    assert not res.stop, res.reason
+
+
+def test_shadow_on_wooden_table_is_ignored():
+    g = make_guard()
+    bg = wood_scene()
+    _, t = warm(g, bg)
+    shadow = bg.copy()
+    shadow[200:400, 300:480] = (shadow[200:400, 300:480] * 0.65).astype(
+        np.uint8)
+    res, _ = run(g, [shadow] * 5, t0=t)
+    assert not res.stop, res.reason
+
+
+def test_arm_at_startup_on_wooden_table_uses_saved_colours(tmp_path):
+    path = str(tmp_path / 'table.npy')
+    bg = wood_scene()
+    first = make_guard(table_model_file=path)
+    res, _ = warm(first, bg)
+    assert not res.stop and os.path.exists(path)
+    # next start-up: an arm is in the zone - it must not be learned
+    g = make_guard(table_model_file=path)
+    assert g.table_from_file
+    arm = add_arm(bg, x1=420, y1=330, colour=LAB_SKIN_BGR)
+    res, t = run(g, [arm] * 20)
+    assert res.stop and res.learning_background
+    assert 'skin in zone' in res.reason
+    res, t = warm(g, bg)                     # area cleared: learns
+    assert not res.stop, res.reason
+    res, _ = run(g, [arm] * 3, t0=t)
+    assert res.stop and res.arm_present
+
+
+def test_learning_waits_for_a_still_zone_and_says_stop():
+    g = make_guard()
+    a, b = wood_scene(tray_at=(250, 180)), wood_scene(tray_at=(300, 250))
+    res, t = run(g, [a, b] * 10)             # tray being moved about
+    assert res.stop and res.learning_background
+    assert 'still' in res.reason
+    res, t = run(g, [a] * 3, t0=t)           # learning, not done yet
+    assert res.stop and res.learning_background
+    res, _ = run(g, [a] * 20, t0=t)
+    assert not res.stop, res.reason
+
+
+def test_debug_overlay_shows_the_stages():
+    g = make_guard()
+    bg = wood_scene()
+    _, t = warm(g, bg)
+    arm = add_arm(bg, x1=420, y1=330, colour=LAB_SKIN_BGR)
+    res, _ = run(g, [arm] * 3, t0=t)
+    assert {'skin', 'table', 'static', 'moving', 'arm'} <= set(res.debug)
+    plain = draw_guard(arm.copy(), res)
+    dbg = draw_guard(arm.copy(), res, debug=True)
+    assert dbg.shape == arm.shape
+    sel = res.debug['arm'] > 0                 # arm pixels tinted red
+    assert dbg[sel][:, 2].mean() > plain[sel][:, 2].mean()
+    assert 'stats' in res.to_dict()
+
+
+def test_zone_extends_right_by_mm():
+    """zone_extend_right_mm pushes the right edge out, using the marker
+    squares as the ruler: MARKER_PX px = zone_marker_size_mm."""
+    base = make_guard(zone_extend_right_mm=0.0)
+    wide = make_guard(zone_extend_right_mm=50.0, zone_marker_size_mm=70.0)
+    r0, _ = warm(base, scene(), n=2)
+    r1, _ = warm(wide, scene(), n=2)
+    grow = r1.zone[:, 0].max() - r0.zone[:, 0].max()
+    assert abs(grow - 50.0 * MARKER_PX / 70.0) <= 2      # ~43 px right
+    assert r1.zone[:, 0].min() == r0.zone[:, 0].min()    # left unchanged
+    assert r1.zone[:, 1].max() == r0.zone[:, 1].max()    # height unchanged
+    # an arm just right of the old zone now stops the robot
+    _, t = warm(base, scene())
+    _, t1 = warm(wide, scene())
+    arm = add_arm(scene(), x0=620, y0=H, x1=620, y1=200, width=40)
+    assert not run(base, [arm] * 3, t0=t)[0].stop
+    assert run(wide, [arm] * 3, t0=t1)[0].stop
 
 
 if __name__ == '__main__':

@@ -328,6 +328,9 @@ class DetectorNode(Node):
         self.pub_json.publish(String(data=json.dumps({
             'stamp': msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             'backend': self.backend_name, 'latency_ms': round(ms, 1),
+            # size of the picture the boxes are in (the depth check scales
+            # them to the depth image)
+            'image_size': [int(frame.shape[1]), int(frame.shape[0])],
             'counts': counts,
             'steady_counts': self.smoother.update(counts),
             'detections': items,

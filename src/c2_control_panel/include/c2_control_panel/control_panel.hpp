@@ -83,6 +83,7 @@ private:
   QWidget * buildBinsTab();
   QWidget * buildDetectorTab();
   void detectorCommand(int cam, const std::string & cmd);
+  void restartCameras();
   void setDetectorParam(const rclcpp::Parameter & p);
   void refreshDetector();
   void subscribe();
@@ -140,6 +141,8 @@ private:
     std::vector<QWidget *> controls;    // enabled only while the detector answers
   };
   DetectorCamera det_cams_[2];
+  // the ROS camera readers' ~/reopen (wrist + overhead video_source)
+  std::vector<rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr> reopen_clients_;
   bool det_loaded_ = false;             // settings widgets show the detector's values
   QCheckBox * det_rect_ = nullptr;      // camera 1: only inside the white rectangle
   QCheckBox * det_cam2_parts_ = nullptr;

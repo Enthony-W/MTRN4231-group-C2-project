@@ -19,6 +19,8 @@ Camera roles (parameters, also tick boxes in the GUI):
   cam1_white_rect_only true   ...only inside the white rectangle it finds
   cam2_detect_parts    false  camera 2: ArUco markers only
   cam2_white_rect_only false
+  cam1_guard_overlay   false  draw the arm guard's debug overlay
+  cam2_guard_overlay   true   ...on camera 2 (webcam 2, the guard's camera)
 The white rectangle's corners are in the JSON as "work_area" (pixels).
 
 Coordinates (see coordinates.py; mm, robot base = (0, 0)):
@@ -42,7 +44,8 @@ Camera 1 = 'source', camera 2 = 'source2' ('' = off), both at once if set:
   /fastener_detector/command  custom_interfaces/TaskCommand
                               start | stop | source:<camera:... or file>
                               (camera 1); cam2:start | cam2:stop |
-                              cam2:source:<...> (camera 2)
+                              cam2:source:<...> (camera 2); restart (both,
+                              e.g. after a camera was unplugged)
   /fastener_detector/status, /fastener_detector/cam2/status
                               std_msgs/String JSON, 1 Hz, latched: running,
                               source, rates, steady counts, settings
@@ -88,6 +91,9 @@ from .classifier import (ALL_CLASSES, CLASS_COLOURS, TARGET_CLASSES,
 from .image_utils import to_jpeg_msg
 from .video_shrink import needs_shrink, shrink_video, video_size
 from .work_area import WorkAreaFinder, WorkAreaParams, draw_work_area
+from .workspace_guard import draw_guard, guard_from_settings
+from .depth_source import HttpDepthClient
+from .thickness import HEX_BOLT, WASHER, ThicknessParams, verify_detections
 from .coordinates import pick_quaternion
 from .locator import PartLocator, TrayLocator, ref_markers_from
 from .coord_files import PIECE_FILE, TRAY_FILE, CoordRecorder, RecorderParams
@@ -193,7 +199,10 @@ class FastenerRosNode(Node):
                             ('cam2_detect_parts', False),
                             ('cam2_white_rect_only', False),
                             ('cam1_coordinates', True),
-                            ('cam2_find_tray', True)):
+                            ('cam2_find_tray', True),
+                            # arm guard debug overlay on the picture
+                            ('cam1_guard_overlay', False),
+                            ('cam2_guard_overlay', True)):
             self.declare_parameter(name, value)
             self.roles[name] = bool(self.get_parameter(name).value)
         # coordinates (all mm)
@@ -255,6 +264,31 @@ class FastenerRosNode(Node):
                             ('camera_cx', 0.0), ('camera_cy', 0.0)):
             self.declare_parameter(name, value)
         self._load_aruco_params()
+
+        # ---- washer or hex bolt? thickness from the wrist RealSense depth
+        # (Tony's check, thickness.py; the same as fastener_localiser in
+        # nodes mode). Camera 1 only. '' = off, or the Windows stream's URL
+        # (webcam_http_server.py --realsense serves /depth)
+        self.declare_parameter('depth_source', '')
+        self.tparams = ThicknessParams()
+        for name, value in vars(ThicknessParams()).items():
+            self.declare_parameter(name, value)
+            setattr(self.tparams, name,
+                    type(value)(self.get_parameter(name).value))
+        src = str(self.get_parameter('depth_source').value).strip()
+        self.depth_client = HttpDepthClient(src) \
+            if src.startswith(('http://', 'https://')) else None
+        if src and self.depth_client is None:
+            self.get_logger().warn(
+                f"depth_source '{src}': only a URL works here (topic: "
+                'fastener_localiser, mode:=nodes) - thickness check off')
+        self.pub_thick = self.create_publisher(String, '~/thickness', 10)
+        if self.depth_client is not None:
+            self.get_logger().info(
+                f'washer / hex bolt checked by thickness (<= '
+                f'{self.tparams.washer_max_mm:g} mm washer, >= '
+                f'{self.tparams.bolt_min_mm:g} mm hex bolt), depth from '
+                f'{self.depth_client.url}')
 
         self.cparams = ClassifierParams()
         for name, value in self.cparams.as_dict().items():
@@ -333,6 +367,13 @@ class FastenerRosNode(Node):
                 except (TypeError, ValueError):
                     return SetParametersResult(
                         successful=False, reason=f'bad value for {p.name}')
+            if hasattr(self.tparams, p.name):
+                cur = getattr(self.tparams, p.name)
+                try:
+                    setattr(self.tparams, p.name, type(cur)(p.value))
+                except (TypeError, ValueError):
+                    return SetParametersResult(
+                        successful=False, reason=f'bad value for {p.name}')
             if hasattr(self.cparams, p.name):
                 cur = getattr(self.cparams, p.name)
                 try:
@@ -344,6 +385,34 @@ class FastenerRosNode(Node):
 
     def param(self, name):
         return self.get_parameter(name).value
+
+    def check_thickness(self, dets, shape):
+        """Washers / hex bolts relabelled by their measured thickness
+        (camera 1, the wrist RealSense). Changes the detections' labels in
+        place; a check is published on ~/thickness (JSON)."""
+        if self.depth_client is None or \
+                not any(d.label in (WASHER, HEX_BOLT) for d in dets):
+            return dets
+        frame = self.depth_client.fetch()
+        why = '' if frame is not None else self.depth_client.error
+        if frame is None:
+            self.get_logger().warn(f'thickness check skipped: {why}',
+                                   throttle_duration_sec=5.0)
+        dicts = [{'label': d.label, 'bbox': list(d.bbox)} for d in dets]
+        out, report = verify_detections(dicts, frame,
+                                        [int(shape[1]), int(shape[0])],
+                                        self.tparams)
+        for d, o in zip(dets, out):
+            if o.get('thickness_mm') is not None:
+                d.info['thickness_mm'] = float(o['thickness_mm'])
+            if o['label'] != d.label:
+                self.get_logger().info(
+                    f'{d.label} at box {list(d.bbox)} is '
+                    f'{o["thickness_mm"]:.1f} mm thick -> {o["label"]}')
+                d.label = o['label']
+        self.pub_thick.publish(String(data=json.dumps(
+            {'stamp': time.time(), 'depth': why or 'ok', 'checks': report})))
+        return dets
 
     def _pose_msg(self, x_mm, y_mm, z_mm, q):
         msg = PoseStamped()
@@ -530,6 +599,8 @@ class Worker(QtCore.QObject):
         # camera can't pile frames up in the Qt queue (which is lag too)
         self._gui_ready = threading.Event()
         self._gui_ready.set()
+        self._guard = None              # arm guard preview (overlay)
+        self._guard_reset = False
 
     def start(self, source: str):
         self.stop()
@@ -588,6 +659,38 @@ class Worker(QtCore.QObject):
     @property
     def find_tray(self):
         return self.ros.roles.get(f'cam{self.cam + 1}_find_tray', False)
+
+    @property
+    def guard_overlay(self):
+        return self.ros.roles.get(f'cam{self.cam + 1}_guard_overlay', False)
+
+    def reset_guard(self):
+        """Relearn the overlay's background (from the worker thread)."""
+        self._guard_reset = True
+
+    def _guard_draw(self, frame, shown, markers):
+        """Arm guard debug overlay: the workspace_guard node's algorithm and
+        settings, run here on this camera's frames, so false positives can
+        be seen on the live picture. Only a preview - the robot listens to
+        the workspace_guard node, not to this."""
+        if not self.guard_overlay or self.view == 'Raw' or shown.ndim != 3:
+            self._guard = None          # start fresh when switched back on
+            return shown
+        try:
+            if self._guard is None:
+                self._guard = guard_from_settings(save_table=False)
+            if self._guard_reset:
+                self._guard_reset = False
+                self._guard.reset()
+            res = self._guard.process(frame, markers=markers or None)
+            if shown is frame:
+                shown = frame.copy()
+            return draw_guard(shown, res, debug=True)
+        except Exception as e:          # never let the overlay stop the video
+            self.ros.get_logger().error(
+                f'camera {self.cam + 1}: guard overlay failed: {e}',
+                throttle_duration_sec=5.0)
+            return shown
 
     @property
     def coordinates(self):
@@ -655,6 +758,12 @@ class Worker(QtCore.QObject):
         """Detection, then coordinates (tray pose / part positions)."""
         t0 = time.perf_counter()
         dets, markers, _ = self._detect_parts(frame)
+        if self.cam == 0 and dets:
+            try:                         # washer / hex bolt by thickness
+                dets = self.ros.check_thickness(dets, frame.shape)
+            except Exception as e:      # never let it stop the detection
+                self.ros.get_logger().error(f'thickness check failed: {e}',
+                                            throttle_duration_sec=5.0)
         loc = {}
         try:
             rec = self.ros.recorder
@@ -784,6 +893,7 @@ class Worker(QtCore.QObject):
             dets, markers, det_ms = self._detect(frame)
             t_det = time.perf_counter()
             shown, annotated = self._draw(frame, dets, markers)
+            shown = self._guard_draw(frame, shown, markers)
             t_draw = time.perf_counter()
 
             data = self.ros.publish(dets, annotated, det_ms, pos / fps,
@@ -938,6 +1048,7 @@ class Worker(QtCore.QObject):
                 if not self._gui_ready.is_set():
                     continue                 # window still painting: skip
                 shown, _ = self._draw(frame, dets, markers)
+                shown = self._guard_draw(frame, shown, markers)
                 info = {'data': det_info['data'] if det_info else None,
                         'pos': n, 'total': 0, 'is_cam': True,
                         'every': every, 'read_ms': read_ms,
@@ -1112,6 +1223,17 @@ class HeadlessDetector(QtCore.QObject):
             cmd = cmd[len('cam1:'):].strip()
         name = f'camera {cam.cam + 1}'
         res.success = True
+        if cmd == 'restart':
+            # every camera that should be running: close and open it again
+            # (after a camera was unplugged / the streams were restarted)
+            again = [c for c in self.cams if c.wanted and c.source]
+            for c in again:
+                c.start()
+            res.message = ('restarted camera ' + ', '.join(
+                str(c.cam + 1) for c in again)) if again else \
+                'no camera running, nothing to restart'
+            self._tick()
+            return res
         if cmd == 'start':
             if not cam.source:
                 res.success = False
@@ -1148,7 +1270,7 @@ class HeadlessDetector(QtCore.QObject):
         else:
             res.success = False
             res.message = (f"unknown command '{req.command}' (start, stop, "
-                           "source:<src>; cam2:... for camera 2)")
+                           "source:<src>, restart; cam2:... for camera 2)")
         self._tick()
         return res
 
@@ -1357,6 +1479,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cam2_parts_cb.setChecked(ros.roles['cam2_detect_parts'])
         self.cam2_parts_cb.toggled.connect(
             lambda v: self._set_role('cam2_detect_parts', v))
+        self.guard_lbl = QtWidgets.QLabel('Arm guard overlay:')
+        self.guard_lbl.setToolTip(
+            'Draw the workspace guard\'s arm detection on the picture, to\n'
+            'debug false stops (same algorithm and settings file as the\n'
+            'workspace_guard node, run here as a preview):\n'
+            '  blue   skin coloured but a table colour - ignored\n'
+            '  yellow skin coloured, not table, but not moving\n'
+            '  red    arm pixels (passed every test)\n'
+            '  orange outline = arm blob that stops the robot\n'
+            '  grey outline = arm pixels in a blob too small to count')
+        self.guard_cam1_cb = QtWidgets.QCheckBox('Cam 1')
+        self.guard_cam1_cb.setChecked(ros.roles['cam1_guard_overlay'])
+        self.guard_cam1_cb.setToolTip('e.g. to replay a recorded video '
+                                      'of webcam 2 as source 1')
+        self.guard_cam1_cb.toggled.connect(
+            lambda v: self._set_role('cam1_guard_overlay', v))
+        self.guard_cam2_cb = QtWidgets.QCheckBox('Cam 2')
+        self.guard_cam2_cb.setChecked(ros.roles['cam2_guard_overlay'])
+        self.guard_cam2_cb.toggled.connect(
+            lambda v: self._set_role('cam2_guard_overlay', v))
+        self.guard_reset_btn = QtWidgets.QPushButton('Relearn')
+        self.guard_reset_btn.setToolTip(
+            'Relearn the overlay\'s background (keep the area clear).\n'
+            'Only the preview: the node has its own '
+            '/workspace_guard/reset service.')
+        self.guard_reset_btn.clicked.connect(
+            lambda: [w.reset_guard() for w in self.workers])
         self.shrink_cb = QtWidgets.QCheckBox('Shrink video first')
         self.shrink_cb.setToolTip(
             'Make a small copy of big video files once (cached in\n'
@@ -1408,11 +1557,18 @@ class MainWindow(QtWidgets.QMainWindow):
         g.addWidget(self.pale_cb, 9, 1, 1, 2)
         g.addWidget(self.rect_cb, 10, 0, 1, 3)
         g.addWidget(self.cam2_parts_cb, 11, 0, 1, 3)
+        guard_row = QtWidgets.QHBoxLayout()
+        guard_row.addWidget(self.guard_lbl)
+        for w in (self.guard_cam1_cb, self.guard_cam2_cb):
+            guard_row.addWidget(w)
+        guard_row.addStretch(1)
+        guard_row.addWidget(self.guard_reset_btn)
+        g.addLayout(guard_row, 12, 0, 1, 3)
         btns = QtWidgets.QHBoxLayout()
         for b in (self.btn_start, self.btn_pause, self.btn_stop):
             btns.addWidget(b)
-        g.addLayout(btns, 12, 0, 1, 3)
-        g.addWidget(self.btn_coords, 13, 0, 1, 3)
+        g.addLayout(btns, 13, 0, 1, 3)
+        g.addWidget(self.btn_coords, 14, 0, 1, 3)
         g.setColumnStretch(1, 1)
         src_box = QtWidgets.QGroupBox('Source')
         src_box.setLayout(g)

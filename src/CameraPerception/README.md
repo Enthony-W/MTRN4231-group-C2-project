@@ -17,6 +17,14 @@ or `cam2:source:...` / `cam2:start` / `cam2:stop` on the command service; its
 topics and status are under `/fastener_detector/cam2/`. In headless mode
 camera 2 never publishes the tray TF (`cam2_find_tray: false`): the overhead
 tray localiser owns `base -> tray_markers`.
+
+Unplugged cameras: `tools/webcam_http_server.py` reopens a camera that stops
+delivering (by name, every 2 s) and no longer resends a frozen last frame;
+`scripts/start_detector.sh` (run by `lab.launch.py`) restarts a stream that
+stopped and restarts both on SIGUSR1 (panel: Detector tab -> Restart
+cameras); `video_source` (wrist / overhead readers) retries a missing stream
+every 3 s and has `~/reopen` (std_srvs/Trigger); the detector retries every
+5 s and takes `restart` on `/fastener_detector/command`.
 The window (tuning, two cameras, coordinate windows): `mode:=gui`
 (`lab.launch.py detector_gui:=true`).
 
@@ -173,12 +181,51 @@ Tests: `python3 -m pytest test/test_bin_tags.py -q`
 * Check what each node will get:
   `python3 -m fastener_detector.settings` (run from this folder)
 
+## Washer or hex bolt? Checked by thickness (wrist RealSense D435)
+
+From above, a washer and a hex bolt / nut can look alike. `fastener_localiser`
+measures each one's height above the tray in the D435's depth image
+(aligned to the colour picture): a plane is fitted to the tray in a ring
+around the part, and the part's height is taken from that plane (allows for
+a tilted camera; the washer's hole is ignored). Up to `washer_max_mm` (5) =
+washer, from `bolt_min_mm` (6) = hex bolt, and that label goes to
+task_manager. Between the two, or with no usable depth (shiny metal, no
+depth image), the colour label stands - a part that shows no depth is never
+called a washer just because the tray around it is flat.
+
+* Depth from Windows: `python tools/webcam_http_server.py --realsense
+  --port 8082` (needs `pip install pyrealsense2`): `/video` as before plus
+  `/depth`. `scripts/start_detector.sh` (and so `lab.launch.py`) starts the
+  wrist stream like that, falling back to colour only (no thickness check)
+  if pyrealsense2 / the RealSense isn't there. Or the ROS driver:
+  `depth_source: topic` (fastener_localiser only).
+* The headless / GUI detector (`fastener_detector`, the lab setup) publishes
+  the pieces itself, so it runs the same check on camera 1
+  (`depth_source` in its section of `detector_params.yaml`; results on
+  `/fastener_detector/thickness`). `fastener_localiser` does it in
+  `mode:=nodes`.
+* Each check: `ros2 topic echo /fastener_localiser/thickness`; a changed
+  label is also logged.
+* Code: `fastener_detector/thickness.py` (measuring, no ROS),
+  `depth_source.py`; tests: `test/test_thickness.py` (synthetic D435 depth:
+  noise, missing pixels, tilted camera).
+* The camera must be at least ~0.2 m from the tray (D435 at 848x480 depth);
+  at the observe pose it is ~0.37 m.
+
 ## Workspace guard (stops the arm when a person reaches in)
 
 Webcam 2 looks down on the cell. The area inside the global ArUco markers is
-the guarded zone; if a human arm (skin-coloured and not part of the learned
-background) is seen inside it, the robot arm stops. It may move again 1 s
-after the area is clear.
+the guarded zone; if a human arm (skin-coloured, not a colour of the table,
+not part of the learned background and not just a shadow) is seen inside
+it, the robot arm stops. It may move again 1 s after the area is clear.
+
+The lab bench is wood, which is skin coloured: the guard learns which
+skin-like colours the empty table has and ignores them (skin is pinker than
+wood). These "table colours" are saved to
+`~/.cache/fastener_detector/guard_table_colours.npy` and keep adapting to the
+light. With the saved file, an arm in the zone while the guard is learning
+its background is still spotted. Delete the file (or call
+`reset_learn_now` with the area clear) after changing the table or lights.
 
     ros2 launch fastener_detector workspace_guard.launch.py                     # opens camera:2
     ros2 launch fastener_detector workspace_guard.launch.py source:=camera:/dev/video2
@@ -190,8 +237,20 @@ after the area is clear.
     ros2 service call /workspace_guard/reset std_srvs/srv/Trigger            # relearn background / clear latch
     ros2 service call /workspace_guard/reset_learn_now std_srvs/srv/Trigger  # background = next frame
 
-* Start it with the work area clear: it learns the background for the first
-  ~15 frames. It reports STOP until it has seen the zone markers.
+* Start it with the work area clear: it learns the background from the
+  first ~15 still frames, and reports STOP until it has, and until it has
+  seen the zone markers. An arm in the zone restarts the learning.
+* Debugging false stops: `debug_overlay: true` (default) tints every stage
+  on `~/annotated_image`: blue = skin coloured but a table colour (ignored),
+  yellow = skin coloured but still or a shadow, red = arm pixels, orange
+  outline = an arm blob that stops the robot, grey outline = too small to
+  count; the legend gives each stage's share of the zone. The fastener GUI
+  draws the same overlay on camera 2's picture ("Arm guard overlay: Cam 2",
+  on by default; Cam 1 for replaying a recording as source 1). That is a
+  preview run in the GUI - the robot listens to the guard node.
+* Replay a recording of webcam 2 (no ROS needed), e.g. after changing a
+  setting: `python3 tools/guard_replay.py recording.mp4 [--set k=v]`.
+  Writes `recording_guard.mp4` with the overlay and prints when it stopped.
 * `manipulator` (actuation) halts the current motion as soon as the flag goes
   true and refuses to start new ones. If the guard's 10 Hz heartbeat stops
   for 0.5 s, that counts as STOP too. On the real robot the arm will not move
@@ -200,7 +259,11 @@ after the area is clear.
 * `task_manager` pauses while stopped and resends the interrupted goal when
   the area is clear, instead of going to ERROR.
 * Settings: the `workspace_guard:` section of `config/camera_perception.yaml`
-  (skin colour range, blob size, debounce, latch, zone margin).
+  (skin colour range, table colours, shadows, blob size, debounce, latch,
+  zone margin). `zone_extend_right_mm: 100` pushes the zone's right edge
+  (in webcam 2's picture) 100 mm past markers 9/10 so the front of the bin
+  rack is guarded too; the 70 mm marker squares (`zone_marker_size_mm`) are
+  the ruler. Left/top/bottom work the same way.
 * Tests: `python3 -m pytest test/test_workspace_guard.py -q`
 
 This is a vision aid, not a certified safety device: gloves, long sleeves or
