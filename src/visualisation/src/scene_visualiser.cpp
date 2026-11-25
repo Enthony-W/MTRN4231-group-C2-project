@@ -177,8 +177,16 @@ public:
     // magnet is holding (task_manager), so RViz shows the parts the arm handles
     // Tray floor above the tray frame (= table): unsorted_tray.obj's floor is 5.5 mm thick
     tray_floor_z_ = declare_parameter("tray_floor_z", 0.0055);
+    // Default: the detections the task manager last read (DETECTING /
+    // VERIFYING, arm settled over the tray), latched and held until the next
+    // read - so the parts don't flicker while the arm moves or covers the tray.
+    // /fastener_detector/pieces = the live detector instead (gone after 3 s)
+    const auto pieces_topic =
+      declare_parameter<std::string>("pieces_topic", "/task_manager/tray_pieces");
+    pieces_frozen_ = pieces_topic.rfind("/task_manager/", 0) == 0;
     pieces_subscriber_ = create_subscription<vision_msgs::msg::Detection3DArray>(
-      declare_parameter<std::string>("pieces_topic", "/fastener_detector/pieces"), rclcpp::QoS(10),
+      pieces_topic,
+      pieces_frozen_ ? rclcpp::QoS(1).transient_local() : rclcpp::QoS(10),
       [this](vision_msgs::msg::Detection3DArray::SharedPtr m) {
         std::lock_guard<std::mutex> lock(parts_mutex_);
         pieces_ = m;
@@ -209,6 +217,7 @@ private:
   rclcpp::Time pieces_time_{0, 0, RCL_ROS_TIME};          // parts_mutex_
   std::string held_;                                       // parts_mutex_
   int drawn_pieces_{0};
+  bool pieces_frozen_{true};   // held task manager reads: no 3 s timeout
   double tray_floor_z_{0.0055};
 
   // One fastener as a small coloured shape: screw = long bar along its
@@ -244,10 +253,10 @@ private:
       std::lock_guard<std::mutex> lock(parts_mutex_);
       pieces = pieces_;
       held = held_;
-      fresh = pieces_ && (now() - pieces_time_).seconds() < 3.0;
+      fresh = pieces_ && (pieces_frozen_ || (now() - pieces_time_).seconds() < 3.0);
     }
 
-    // Parts on the tray (gone after 3 s without camera 1)
+    // Parts on the tray (live topic: gone after 3 s without camera 1)
     int n = 0;
     if (fresh) {
       for (const auto & d : pieces->detections) {

@@ -14,7 +14,7 @@ ros2 launch c2_control_panel control_gui.launch.py                # RViz + this 
 | Devices (top left) | Robot Cam / Overhead Cam / Robot / End Effector: green "Connected" if a message came in the last 3 s (camera 1 image, overhead image, `/joint_states`, `/gripper/state` heartbeat) |
 | State bar | task_manager state (`/task_manager/state`), last log line |
 | Start / Stop / ABORT / Reset | `/task_manager/command`: sort the tray / finish the fastener in hand then wait / cancel the arm's move now, magnet off / clear ERROR or DONE |
-| Fasteners | screws, bolts, washers **on the tray** (camera 1, `/fastener_detector/pieces`) and **sorted** (`/task_manager/sorted`) |
+| Fasteners | screws, bolts, washers **on the tray** (camera 1 as the task manager last read it, in DETECTING / VERIFYING with the arm settled over the tray: `/task_manager/tray_count`, latched; held between counts, so it does not flicker while the arm moves) and **sorted** (`/task_manager/sorted`) |
 | Magnet | `/gripper/state` |
 | Show TF frames / TF tree window | tick box turns RViz's TF display on/off (axes + names of every frame); the button opens `rqt_tf_tree` in its own window |
 | Cameras tab | camera 1 = `/fastener_detector/annotated_image/compressed` (part detector), overhead = `/overhead_camera/image_raw`; topics editable (ending in `/compressed` = JPEG) |

@@ -193,6 +193,10 @@ TaskManager::TaskManager()
   sorted_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/sorted", rclcpp::QoS(1).transient_local());
   event_pub_ = create_publisher<std_msgs::msg::String>("/task_manager/events", 50);
+  tray_count_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/tray_count", rclcpp::QoS(1).transient_local());
+  tray_pieces_pub_ = create_publisher<Detections>(
+    "/task_manager/tray_pieces", rclcpp::QoS(1).transient_local());
   held_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/held", rclcpp::QoS(1).transient_local());
   command_srv_ = create_service<TaskCommand>(
@@ -747,6 +751,7 @@ TaskManager::State TaskManager::handleDetecting()
   }
 
   count_before_pick_ = static_cast<int>(latest_detections_->detections.size());
+  publishTrayCount("DETECTING");
   RCLCPP_INFO(get_logger(), "%d fasteners on tray", count_before_pick_);
   if (count_before_pick_ == 0) {
     return State::DONE;
@@ -818,6 +823,7 @@ TaskManager::State TaskManager::handleVerifying()
   }
 
   const int count_now = static_cast<int>(latest_detections_->detections.size());
+  publishTrayCount("VERIFYING");
   if (count_now < count_before_pick_) {
     RCLCPP_INFO(get_logger(), "Pick verified, %d fasteners left on tray", count_now);
     failed_picks_ = 0;
@@ -1388,6 +1394,25 @@ void TaskManager::publishStatus()
     held.data = target_.label;
   }
   held_pub_->publish(held);
+}
+
+void TaskManager::publishTrayCount(const std::string & when)
+{
+  if (!latest_detections_) {return;}
+  std::map<std::string, int> n;
+  for (const std::string type : FASTENER_TYPES) {n[type] = 0;}
+  int total = 0;
+  for (const auto & d : latest_detections_->detections) {
+    if (!d.results.empty()) {++n[d.results[0].hypothesis.class_id];}
+    ++total;
+  }
+  std::string json = "{";
+  for (const auto & kv : n) {json += "\"" + kv.first + "\": " + std::to_string(kv.second) + ", ";}
+  json += "\"total\": " + std::to_string(total) + ", \"when\": \"" + when + "\"}";
+  std_msgs::msg::String msg;
+  msg.data = json;
+  tray_count_pub_->publish(msg);
+  tray_pieces_pub_->publish(*latest_detections_);
 }
 
 void TaskManager::event(const std::string & text)

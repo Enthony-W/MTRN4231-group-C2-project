@@ -1204,16 +1204,19 @@ void ControlPanel::subscribe()
         sorted_[(*it)[1].str()] = std::stoi((*it)[2].str());
       }
     });
-  pieces_sub_ = node_->create_subscription<vision_msgs::msg::Detection3DArray>(
-    "/fastener_detector/pieces", 10, [this](vision_msgs::msg::Detection3DArray::SharedPtr m) {
+  // On tray: only the counts the task manager read in DETECTING / VERIFYING
+  // (arm settled over the tray), held until the next one - not the live
+  // detector, which changes while the arm moves or covers the tray
+  pieces_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/task_manager/tray_count", latched, [this](std_msgs::msg::String::SharedPtr m) {
       std::map<std::string, int> n;
-      for (const auto & d : m->detections) {
-        if (!d.results.empty()) {++n[d.results[0].hypothesis.class_id];}
-      }
+      for (const char * t : TYPES) {n[t] = static_cast<int>(jsonNumber(m->data, t, 0.0));}
       std::lock_guard<std::mutex> lock(mutex_);
       on_tray_ = n;
       have_pieces_ = true;
       pieces_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+      pieces_when_ = jsonValue(m->data, "when");
+      pieces_clock_ms_ = QDateTime::currentMSecsSinceEpoch();
     });
   set_bins_pub_ = node_->create_publisher<std_msgs::msg::String>("/cell/set_bin_markers", 10);
   marker_types_sub_ = node_->create_subscription<std_msgs::msg::String>(
@@ -1509,22 +1512,31 @@ void ControlPanel::refresh()
   for (auto * b : test_buttons_) {b->setEnabled(idle);}
 
   int t_tot = 0, s_tot = 0;
-  const bool stale = !have_pieces || pieces_age > 3.0;
   for (const char * t : TYPES) {
     const int n = tray.count(t) ? tray[t] : 0;
     const int s = sorted.count(t) ? sorted[t] : 0;
     t_tot += n;
     s_tot += s;
-    tray_labels_[t]->setText(stale && !have_pieces ? "-" : QString::number(n));
-    tray_labels_[t]->setStyleSheet(stale ? "color:#999;" : "");
+    tray_labels_[t]->setText(!have_pieces ? "-" : QString::number(n));
     sorted_labels_[t]->setText(QString::number(s));
   }
   tray_total_->setText(!have_pieces ? "-" : QString::number(t_tot));
-  tray_total_->setStyleSheet(stale ? "color:#999;" : "");
   sorted_total_->setText(QString::number(s_tot));
-  pieces_age_->setText(!have_pieces ? "camera 1: no /fastener_detector/pieces yet" :
-    (stale ? QString("camera 1: last count %1 s ago (tray covered or detector stopped)")
-    .arg(pieces_age, 0, 'f', 0) : "camera 1: live"));
+  {
+    std::string when;
+    long long at_ms = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      when = pieces_when_;
+      at_ms = pieces_clock_ms_;
+    }
+    (void)pieces_age;
+    pieces_age_->setText(!have_pieces ?
+      "On tray: not counted yet - counted when the task manager looks for parts (Start, Sort one, Pick + put back)" :
+      QString("On tray: counted %1 while %2, held until the next count")
+        .arg(QDateTime::fromMSecsSinceEpoch(at_ms).toString("HH:mm:ss"))
+        .arg(QString::fromStdString(when)));
+  }
 
   magnet_label_->setText(magnet < 0 ? "Magnet: no /gripper/state" :
     QString("Magnet: %1%").arg(magnet, 0, 'f', 0));

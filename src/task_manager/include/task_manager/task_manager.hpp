@@ -420,6 +420,12 @@ private:
   // "skip <type>", "sorted <type>", "retry <what>", "goal_failed <what>",
   // "paused", "resumed", "abort", "done", "error", "ready"
   void event(const std::string & text);
+  // The parts camera 1 saw when the task manager read it (DETECTING /
+  // VERIFYING, after the arm settled), latched on /task_manager/tray_count:
+  // {"hex_screw": n, "hex_bolt": n, "washer": n, "total": n, "when": "DETECTING"},
+  // and those detections themselves on /task_manager/tray_pieces (latched, for
+  // the RViz parts on the tray: they only change in DETECTING / VERIFYING)
+  void publishTrayCount(const std::string & when);
   void publishTrayMesh();
 
   /**
@@ -453,6 +459,8 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr sorted_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr event_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr tray_count_pub_;
+  rclcpp::Publisher<Detections>::SharedPtr tray_pieces_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr held_pub_;     // /task_manager/held
   rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,

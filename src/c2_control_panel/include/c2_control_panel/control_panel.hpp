@@ -3,7 +3,8 @@
 //  - Run:     Start / Stop (after this fastener) / ABORT (cancel the move now, magnet off) / Reset
 //  - Devices: top-left table, Robot Cam / Overhead Cam / Robot / End Effector connected
 //  - Status:  task_manager state, last log line, magnet strength
-//  - Counts:  fasteners on the tray (camera 1, /fastener_detector/pieces) and
+//  - Counts:  fasteners on the tray (camera 1, as the task manager last read it
+//             in DETECTING / VERIFYING: /task_manager/tray_count) and
 //             sorted so far (/task_manager/sorted), per type
 //  - Cameras: camera 1 (Tony's GUI, annotated JPEG) and the overhead camera
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
@@ -131,7 +132,7 @@ private:
   rclcpp::Client<custom_interfaces::srv::TaskCommand>::SharedPtr cmd_client_;
   rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedPtr magnet_client_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr state_sub_, sorted_sub_;
-  rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr pieces_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr pieces_sub_;   // /task_manager/tray_count
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr magnet_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr log_sub_;
@@ -232,6 +233,8 @@ private:
   std::map<std::string, int> on_tray_, sorted_;
   bool have_pieces_ = false;
   rclcpp::Time pieces_time_{0, 0, RCL_STEADY_TIME};
+  std::string pieces_when_;             // mutex_: DETECTING / VERIFYING
+  long long pieces_clock_ms_ = 0;       // mutex_: wall time of that count
   float magnet_ = -1.0F;
   // last message from the robot (/joint_states) and the end effector (/gripper/state)
   rclcpp::Time joint_time_{0, 0, RCL_STEADY_TIME}, magnet_time_{0, 0, RCL_STEADY_TIME};
