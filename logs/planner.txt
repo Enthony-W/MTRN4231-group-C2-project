@@ -1,0 +1,95 @@
+
+===== control panel started 2026-11-25 16:21:10 =====
+16:21:18  settings  scene_visualiser place_pullback = 0.0000
+16:21:18  settings  task_manager magnet_strength=100 magnet_strength_hex_bolt=-1 magnet_strength_hex_screw=-1 magnet_strength_washer=-1 max_goal_retries=2 max_pick_attempts=3 pick_retract_dist=0.05 pick_z_change_hex_bolt=0 pick_z_change_hex_screw=0 pick_z_change_washer=-0.008 pick_z_hex_bolt=-1 pick_z_hex_screw=-1 pick_z_offset=0.015 pick_z_washer=-1 place_retract_dist=0.025 settle_time=2
+16:22:41  event  start
+
+===== control panel started 2026-11-25 16:29:03 =====
+16:29:07  settings  scene_visualiser place_pullback = 0.0000
+16:29:07  settings  task_manager magnet_strength=100 magnet_strength_hex_bolt=-1 magnet_strength_hex_screw=-1 magnet_strength_washer=-1 max_goal_retries=2 max_pick_attempts=3 pick_retract_dist=0.05 pick_z_change_hex_bolt=0 pick_z_change_hex_screw=0 pick_z_change_washer=-0.008 pick_z_hex_bolt=-1 pick_z_hex_screw=-1 pick_z_offset=0.015 pick_z_washer=-1 place_retract_dist=0.025 settle_time=2
+16:29:40  event  start
+16:29:46  move  PLANNING           pose  OK    plan 1.10 s, 2 IK, #1 cost 7.846 vs #2 cost invalid -> used #1, total 6.10 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 1.0971, "total_s": 6.1038, "ik_solutions": 2, "chosen": 1, "primary": 1, "primary_cost": 7.8462, "comparison": 2, "comparison_planned": true, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 1, "plans_failed": 0}
+16:29:48  event  retry bin scan move
+16:29:48  move  PLANNING           pose  FAIL  plan 1.01 s, 0 IK, total 1.01 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0098, "total_s": 1.0098, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 1, "plans_failed": 1}
+16:29:49  move  PLANNING           pose  OK    plan 0.81 s, 2 IK, #1 cost 0.100 vs #2 no plan -> used #1, total 0.96 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.8093, "total_s": 0.9649, "ik_solutions": 2, "chosen": 1, "primary": 1, "primary_cost": 0.0996, "comparison": 2, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 2, "plans_failed": 1}
+16:29:50  event  retry bin scan move
+16:29:50  move  PLANNING           pose  FAIL  plan 1.01 s, 0 IK, total 1.01 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0133, "total_s": 1.0133, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 2, "plans_failed": 2}
+16:29:50  move  PLANNING           pose  OK    plan 0.11 s, 1 IK, #1 cost invalid -> used #1, total 0.16 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.1057, "total_s": 0.1629, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 3, "plans_failed": 2}
+16:29:51  move  PLANNING           pose  FAIL  plan 1.01 s, 0 IK, total 1.01 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0110, "total_s": 1.0110, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 3, "plans_failed": 3}
+16:29:52  event  goal_failed bin scan move
+16:29:52  event  error
+16:32:58  event  start
+16:32:58  move  PLANNING           pose  OK    plan 0.15 s, 1 IK, #1 cost invalid -> used #1, total 0.26 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.1521, "total_s": 0.2639, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 4, "plans_failed": 3}
+16:33:00  event  retry bin scan move
+16:33:00  move  PLANNING           pose  FAIL  plan 1.02 s, 0 IK, total 1.02 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0168, "total_s": 1.0168, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 4, "plans_failed": 4}
+16:33:00  move  PLANNING           pose  OK    plan 0.10 s, 1 IK, #1 cost invalid -> used #1, total 0.26 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.1009, "total_s": 0.2555, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 5, "plans_failed": 4}
+16:33:01  event  retry bin scan move
+16:33:01  move  PLANNING           pose  FAIL  plan 1.08 s, 0 IK, total 1.08 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0815, "total_s": 1.0815, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 5, "plans_failed": 5}
+16:33:02  move  PLANNING           pose  OK    plan 0.18 s, 1 IK, #1 cost invalid -> used #1, total 0.23 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.1771, "total_s": 0.2343, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 6, "plans_failed": 5}
+16:33:03  move  PLANNING           pose  FAIL  plan 1.01 s, 0 IK, total 1.01 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0128, "total_s": 1.0128, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 6, "plans_failed": 6}
+16:33:03  event  goal_failed bin scan move
+16:33:03  event  error
+16:34:46  setting  task_manager pick_z_change_hex_bolt = 0.000500
+16:34:53  event  ready
+16:35:02  event  start
+16:35:03  move  PLANNING           pose  OK    plan 0.20 s, 1 IK, #1 cost invalid -> used #1, total 0.36 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.1996, "total_s": 0.3563, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 7, "plans_failed": 6}
+16:35:04  move  PLANNING           pose  FAIL  plan 1.02 s, 0 IK, total 1.02 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0210, "total_s": 1.0210, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 7, "plans_failed": 7}
+16:35:05  event  retry bin scan move
+16:35:05  move  PLANNING           pose  OK    plan 0.28 s, 1 IK, #1 cost invalid -> used #1, total 0.34 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.2793, "total_s": 0.3422, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 8, "plans_failed": 7}
+16:35:06  event  retry bin scan move
+16:35:06  move  PLANNING           pose  FAIL  plan 1.02 s, 0 IK, total 1.02 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0207, "total_s": 1.0207, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 8, "plans_failed": 8}
+16:35:08  move  PLANNING           pose  OK    plan 2.09 s, 2 IK, #1 cost 0.031 vs #2 cost invalid -> used #1, total 2.15 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 2.0948, "total_s": 2.1506, "ik_solutions": 2, "chosen": 1, "primary": 1, "primary_cost": 0.0309, "comparison": 2, "comparison_planned": true, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 9, "plans_failed": 8}
+16:35:09  move  PLANNING           pose  FAIL  plan 1.02 s, 0 IK, total 1.02 s  - No IK solution for the pose
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": false, "error": "No IK solution for the pose", "plan_s": 1.0219, "total_s": 1.0219, "ik_solutions": 0, "chosen": 0, "primary": 0, "primary_cost": null, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 9, "plans_failed": 9}
+16:35:10  event  goal_failed bin scan move
+16:35:10  event  error
+
+===== control panel started 2026-11-25 16:40:20 =====
+16:40:25  settings  scene_visualiser place_pullback = 0.0000
+16:40:25  settings  task_manager magnet_strength=100 magnet_strength_hex_bolt=-1 magnet_strength_hex_screw=-1 magnet_strength_washer=-1 max_goal_retries=2 max_pick_attempts=3 pick_retract_dist=0.05 pick_z_change_hex_bolt=0 pick_z_change_hex_screw=0 pick_z_change_washer=-0.008 pick_z_hex_bolt=-1 pick_z_hex_screw=-1 pick_z_offset=0.015 pick_z_washer=-1 place_retract_dist=0.025 settle_time=2
+16:40:30  event  start
+16:40:31  event  retry home
+16:40:31  event  retry home
+16:40:31  event  goal_failed home
+16:40:31  event  error
+16:40:44  event  start
+16:40:50  move  PLANNING           pose  OK    plan 1.21 s, 1 IK, #1 cost 7.845 -> used #1, total 6.24 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 1.2093, "total_s": 6.2412, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": 7.8453, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 1, "plans_failed": 0}
+16:41:02  move  PLANNING           pose  OK    plan 1.25 s, 1 IK, #1 cost 24.541 -> used #1, total 10.86 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 1.2477, "total_s": 10.8598, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": 24.5409, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 2, "plans_failed": 0}
+16:41:08  event  error
+16:41:38  event  abort
+16:41:38  event  ready
+16:41:41  event  start
+16:41:53  move  PLANNING           pose  OK    plan 2.12 s, 2 IK, #1 cost 24.511 vs #2 cost invalid -> used #1, total 11.73 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 2.1194, "total_s": 11.7260, "ik_solutions": 2, "chosen": 1, "primary": 1, "primary_cost": 24.5106, "comparison": 2, "comparison_planned": true, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 3, "plans_failed": 0}
+16:42:06  move  PLANNING           pose  OK    plan 1.02 s, 1 IK, #1 cost 24.533 -> used #1, total 10.65 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 1.0172, "total_s": 10.6523, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": 24.5327, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 4, "plans_failed": 0}
+16:42:12  event  error
+
+===== control panel started 2026-11-25 16:44:38 =====
+16:44:43  settings  scene_visualiser place_pullback = 0.0000
+16:44:43  settings  task_manager magnet_strength=100 magnet_strength_hex_bolt=-1 magnet_strength_hex_screw=-1 magnet_strength_washer=-1 max_goal_retries=2 max_pick_attempts=3 pick_retract_dist=0.05 pick_z_change_hex_bolt=0 pick_z_change_hex_screw=0 pick_z_change_washer=-0.008 pick_z_hex_bolt=-1 pick_z_hex_screw=-1 pick_z_offset=0.015 pick_z_washer=-1 place_retract_dist=0.025 settle_time=2
+16:45:09  event  start
+16:45:16  move  PLANNING           pose  OK    plan 1.76 s, 2 IK, #1 cost 7.852 vs #2 cost invalid -> used #1, total 6.77 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 1.7555, "total_s": 6.7702, "ik_solutions": 2, "chosen": 1, "primary": 1, "primary_cost": 7.8524, "comparison": 2, "comparison_planned": true, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 1, "plans_failed": 0}
+16:45:27  move  PLANNING           pose  OK    plan 0.90 s, 1 IK, #1 cost 24.550 -> used #1, total 10.51 s
+          {"goal": "move", "stage": "PLANNING", "kind": "pose", "ok": true, "error": "", "plan_s": 0.8975, "total_s": 10.5078, "ik_solutions": 1, "chosen": 1, "primary": 1, "primary_cost": 24.5497, "comparison": 0, "comparison_planned": false, "comparison_cost": null, "relaxed_tolerance": false, "fraction": null, "plans_ok": 2, "plans_failed": 0}
+16:45:33  event  error
