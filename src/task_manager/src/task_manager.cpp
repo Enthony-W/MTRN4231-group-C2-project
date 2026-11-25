@@ -62,6 +62,15 @@ TaskManager::TaskManager()
 
   // Picking and placing
   declare_parameter("pick_z_offset", 0.0);   // above the tray surface, in m
+  // Screws: turn the wrist so the wrist (depth) camera's long side lies along
+  // the screw, from the screw direction in the detection's orientation (x
+  // axis along the screw). The camera's long side is taken as its picture x
+  // axis (a RealSense's stereo bar runs along the picture's width), read
+  // from TF tcp_frame -> camera_frame; camera_long_axis_offset_deg is added
+  // on top (e.g. 90 if the camera is mounted with its long side along the
+  // picture's y). Other parts keep the plain tool-down pick
+  declare_parameter("align_screw_with_camera", true);
+  declare_parameter("camera_long_axis_offset_deg", 0.0);
   declare_parameter("pick_retract_dist", 0.05);
   declare_parameter("place_retract_dist", 0.05);
   declare_parameter("max_pick_attempts", 3);   // failed picks in a row before giving up
@@ -125,7 +134,6 @@ TaskManager::TaskManager()
   declare_parameter("bin_scan_timeout", 10.0);   // s for the scan service to answer
   scan_client_ = create_client<std_srvs::srv::Trigger>(
     declare_parameter("bin_scan_service", std::string("/bin_tags/scan")));
-  magnet_client_ = create_client<custom_interfaces::srv::SetMagnet>("/set_magnet");
   // Marker id each type follows (control panel -> scene_visualiser)
   marker_types_sub_ = create_subscription<std_msgs::msg::String>(
     "/cell/bin_marker_types", rclcpp::QoS(1).transient_local(),
@@ -1057,6 +1065,64 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
   return in_base;
 }
 
+std::optional<geometry_msgs::msg::Quaternion> TaskManager::screwAlignedToolDown(
+  const std_msgs::msg::Header & header, const geometry_msgs::msg::Pose & detected) const
+{
+  // Screw direction in base: the detection's x axis, turned into base
+  geometry_msgs::msg::PoseStamped axis;
+  axis.header = header;
+  axis.pose.orientation = detected.orientation;
+  const auto in_base = toBaseFrame(axis);
+  if (!in_base) {
+    return std::nullopt;
+  }
+  const auto & o = in_base->pose.orientation;
+  const tf2::Vector3 along =
+    tf2::quatRotate(tf2::Quaternion(o.x, o.y, o.z, o.w).normalized(), tf2::Vector3(1, 0, 0));
+  if (std::hypot(along.x(), along.y()) < 1e-6) {
+    return std::nullopt;
+  }
+  const double screw_yaw = std::atan2(along.y(), along.x());
+
+  // Camera's long side (picture x) in the tool frame, as an angle about the
+  // tool's z. Falls back to the tool's own x (the URDF mounts the camera with
+  // no turn) when there is no TF
+  double cam_yaw = 0.0;
+  try {
+    const auto t = tf_buffer_->lookupTransform(
+      get_parameter("tcp_frame").as_string(), get_parameter("camera_frame").as_string(),
+      tf2::TimePointZero);
+    const auto & r = t.transform.rotation;
+    const tf2::Vector3 cam_x =
+      tf2::quatRotate(tf2::Quaternion(r.x, r.y, r.z, r.w), tf2::Vector3(1, 0, 0));
+    if (std::hypot(cam_x.x(), cam_x.y()) > 1e-6) {
+      cam_yaw = std::atan2(cam_x.y(), cam_x.x());
+    }
+  } catch (const tf2::TransformException &) {
+  }
+  cam_yaw += get_parameter("camera_long_axis_offset_deg").as_double() * M_PI / 180.0;
+
+  // Tool down = Rz(turn) * Rx(pi). Rx(pi) mirrors a tool-frame angle a to -a,
+  // so a direction at cam_yaw on the tool lies at turn - cam_yaw in base.
+  // Want that = screw_yaw; a screw looks the same turned 180 deg, so use the
+  // turn within 90 deg of plain tool-down (smallest wrist turn)
+  double turn = std::remainder(screw_yaw + cam_yaw, 2.0 * M_PI);
+  if (turn > M_PI / 2.0) {
+    turn -= M_PI;
+  } else if (turn < -M_PI / 2.0) {
+    turn += M_PI;
+  }
+  geometry_msgs::msg::Quaternion q;
+  q.x = std::cos(turn / 2.0);
+  q.y = std::sin(turn / 2.0);
+  q.z = 0.0;
+  q.w = 0.0;
+  RCLCPP_INFO(
+    get_logger(), "Screw at %.0f deg (base): wrist turned %.0f deg so the camera lies along it",
+    screw_yaw * 180.0 / M_PI, turn * 180.0 / M_PI);
+  return q;
+}
+
 bool TaskManager::chooseTarget(const Detections & detections)
 {
   const double skip_radius = get_parameter("skip_radius").as_double();
@@ -1084,6 +1150,13 @@ bool TaskManager::chooseTarget(const Detections & detections)
       // A frame from TF (e.g. tray_markers, the fastener detector's frame):
       // plain tool-down in base, the smallest wrist turn from home
       pick_pose->pose.orientation = toolDown();
+    }
+
+    const std::string & label = detection.results[0].hypothesis.class_id;
+    if (label == "hex_screw" && get_parameter("align_screw_with_camera").as_bool()) {
+      if (const auto q = screwAlignedToolDown(seen.header, detection.results[0].pose.pose)) {
+        pick_pose->pose.orientation = *q;
+      }
     }
 
     const auto & p = pick_pose->pose.position;
@@ -1309,25 +1382,7 @@ void TaskManager::onCommand(
     result_future_ = {};
     recovering_ = false;
     transitionTo(State::READY);
-    // Magnet off as well (the manipulator also switches it off when its goal
-    // is cancelled; this covers the time between goals, e.g. holding a part)
-    if (magnet_client_->service_is_ready()) {
-      auto off = std::make_shared<custom_interfaces::srv::SetMagnet::Request>();
-      off->strength_percent = 0.0F;
-      magnet_client_->async_send_request(
-        off, [this](rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedFuture f) {
-          const auto r = f.get();
-          if (r->success) {
-            RCLCPP_WARN(get_logger(), "Abort: magnet off");
-          } else {
-            RCLCPP_ERROR(get_logger(), "Abort: magnet off FAILED: %s", r->message.c_str());
-          }
-        });
-      res->message = "arm move cancelled, magnet off (a held part drops)";
-    } else {
-      res->message = "arm move cancelled - /set_magnet not available, magnet may still be on";
-      RCLCPP_ERROR(get_logger(), "Abort: /set_magnet not available, magnet NOT switched off");
-    }
+    res->message = "arm move cancelled - check the magnet (it may still be holding a part)";
     RCLCPP_WARN(get_logger(), "Aborted by the operator");
   } else if (cmd == "reset") {
     if (busy) {return refuse("busy - stop or abort first");}

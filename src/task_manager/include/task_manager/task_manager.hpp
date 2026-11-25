@@ -11,7 +11,6 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "custom_interfaces/action/manipulate.hpp"
 #include "custom_interfaces/srv/locate_tray.hpp"
-#include "custom_interfaces/srv/set_magnet.hpp"
 #include "custom_interfaces/srv/task_command.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -320,6 +319,13 @@ private:
    */
   bool chooseTarget(const Detections & detections);
 
+  /// Tool-down orientation (base frame) for picking a screw, turned about
+  /// the vertical so the wrist camera's long side lies along the screw.
+  /// @p detected's x axis is the screw direction, in @p header's frame.
+  /// nullopt if that frame cannot be turned into base.
+  std::optional<geometry_msgs::msg::Quaternion> screwAlignedToolDown(
+    const std_msgs::msg::Header & header, const geometry_msgs::msg::Pose & detected) const;
+
   /// When the arm has settled at the observation pose: arrived_at_ + settle_time.
   rclcpp::Time settledAt() const;
 
@@ -452,9 +458,6 @@ private:
   std::optional<geometry_msgs::msg::PoseStamped> scan_pose_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr scan_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture scan_future_;
-  /// /set_magnet (gripper_bridge), called directly by ABORT to switch the
-  /// magnet off even when no arm goal is running.
-  rclcpp::Client<custom_interfaces::srv::SetMagnet>::SharedPtr magnet_client_;
   rclcpp::Time scan_sent_at_{0, 0, RCL_ROS_TIME};
   /// Fastener type -> bin marker id, from /cell/bin_marker_types.
   std::map<std::string, int> marker_of_;
