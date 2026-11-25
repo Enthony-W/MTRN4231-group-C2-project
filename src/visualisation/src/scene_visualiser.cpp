@@ -85,7 +85,8 @@ public:
     place_roll_ = declare_parameter("place_roll", 1.5707963);
     // How far short of the slot target (12 mm inside the slot) the magnet
     // stops, in m. 0 = full depth (~2 mm clearance at place_roll 90 deg);
-    // 0.012-0.016 = at the slot mouth, 5-8 mm clearance (parts slide in)
+    // 0.012-0.016 = at the slot mouth, 5-8 mm clearance (parts slide in);
+    // negative = further in than the slot target (cell_layout.yaml: -0.010)
     place_pullback_ = declare_parameter("place_pullback", 0.0);
     top_from_above_ = declare_parameter("top_row_from_above", false);
     drop_z_ = declare_parameter("top_bin_drop_z", 0.40);

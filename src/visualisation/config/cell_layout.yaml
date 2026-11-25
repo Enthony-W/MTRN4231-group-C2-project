@@ -30,8 +30,10 @@
     # place_pullback: stop this far (m) short of the slot target, which is
     # 12 mm inside the slot. 0 = full depth, only ~2 mm clearance at roll
     # 90 deg; 0.012-0.016 = at the slot mouth, 5-8 mm clearance (the 10 deg
-    # slope slides the part in). Try 0.012 if inserts clip on the real rack
-    place_pullback: 0.0
+    # slope slides the part in). Try 0.012 if inserts clip on the real rack.
+    # Negative = deeper than the slot target: -0.010 = 10 mm further into the
+    # bin (22 mm inside the slot), the drop-off point used on the real rack
+    place_pullback: -0.010
     top_row_from_above: false
     # Fastener type in each bin: index = row * 3 + col, row 0 = top,
     # col 0 = most negative rack x. "" = empty. Only used until the bins'
