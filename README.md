@@ -368,6 +368,9 @@ scan does not need the camera's intrinsics.
 colcon build && source install/setup.bash
 # Real robot (lab); it also starts the Windows camera streams (scripts/start_detector.sh):
 ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0 pick_z:=0.013
+# Washers are picked 8 mm lower than pick_z (thinner than bolts / nuts:
+# pick_z_change_washer in task_manager.launch.py). A type's height outright:
+#   ... pick_z_washer:=0.008 pick_z_hex_bolt:=0.016 (m; -1 = the default)
 # Everything simulated (no robot, cameras or Arduino):
 ros2 launch c2_bringup sim.launch.py
 ```

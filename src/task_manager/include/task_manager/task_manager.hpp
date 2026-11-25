@@ -244,6 +244,10 @@ private:
    */
   State retryOrError(State current, const std::string & what);
 
+  /// Pick height (m above the tray surface) for fastener type @p label:
+  /// pick_z_<label> if set (>= 0), otherwise pick_z_offset +
+  /// pick_z_change_<label> (washer: -0.008, 8 mm lower than the rest).
+  double pickZFor(const std::string & label) const;
   /// Magnet strength in % for fastener type @p label: magnet_strength_<label>
   /// if set (>= 0), otherwise magnet_strength.
   double strengthFor(const std::string & label) const;

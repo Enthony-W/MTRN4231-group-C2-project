@@ -62,6 +62,13 @@ TaskManager::TaskManager()
 
   // Picking and placing
   declare_parameter("pick_z_offset", 0.0);   // above the tray surface, in m
+  // Per type, as a change to pick_z_offset (m, + = higher): a washer is
+  // thinner than a hex bolt / nut, so the magnet goes 8 mm lower for it.
+  // pick_z_<type> >= 0 instead sets that type's height outright
+  for (const std::string type : FASTENER_TYPES) {
+    declare_parameter("pick_z_change_" + type, type == std::string("washer") ? -0.008 : 0.0);
+    declare_parameter("pick_z_" + type, -1.0);
+  }
   // Screws: turn the wrist so the wrist (depth) camera's long side lies along
   // the screw, from the screw direction in the detection's orientation (x
   // axis along the screw). The camera's long side is taken as its picture x
@@ -364,6 +371,17 @@ TaskManager::State TaskManager::retryOrError(State current, const std::string & 
     return current;
   }
   return State::ERROR;
+}
+
+double TaskManager::pickZFor(const std::string & label) const
+{
+  const std::string name = "pick_z_" + label;
+  if (has_parameter(name) && get_parameter(name).as_double() >= 0.0) {
+    return get_parameter(name).as_double();
+  }
+  const std::string change = "pick_z_change_" + label;
+  return get_parameter("pick_z_offset").as_double() +
+         (has_parameter(change) ? get_parameter(change).as_double() : 0.0);
 }
 
 double TaskManager::strengthFor(const std::string & label) const
@@ -1135,12 +1153,15 @@ bool TaskManager::chooseTarget(const Detections & detections)
       continue;
     }
 
+    const std::string & label = detection.results[0].hypothesis.class_id;
+
     // The cameras only measure where the fastener is on the tray; the pick
-    // height and tool-down orientation are set here, in the detection's frame
+    // height (per type: pick_z_<type>) and tool-down orientation are set
+    // here, in the detection's frame
     geometry_msgs::msg::PoseStamped seen;
     seen.header = detections.header;
     seen.pose.position = detection.results[0].pose.pose.position;
-    seen.pose.position.z = get_parameter("pick_z_offset").as_double();
+    seen.pose.position.z = pickZFor(label);
     seen.pose.orientation = toolDownAlongTray();
 
     auto pick_pose = toBaseFrame(seen);
@@ -1153,7 +1174,6 @@ bool TaskManager::chooseTarget(const Detections & detections)
       pick_pose->pose.orientation = toolDown();
     }
 
-    const std::string & label = detection.results[0].hypothesis.class_id;
     if (label == "hex_screw" && get_parameter("align_screw_with_camera").as_bool()) {
       if (const auto q = screwAlignedToolDown(seen.header, detection.results[0].pose.pose)) {
         pick_pose->pose.orientation = *q;

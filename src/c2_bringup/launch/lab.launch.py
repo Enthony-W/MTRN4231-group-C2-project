@@ -103,6 +103,13 @@ def generate_launch_description():
         DeclareLaunchArgument('pick_z', default_value='0.015',
                               description='magnet face height above the table when '
                                           'picking (tray floor + part), m'),
+        DeclareLaunchArgument('pick_z_washer', default_value='-1.0',
+                              description='pick height for washers, m; -1 = pick_z - 8 mm '
+                                          '(pick_z_change_washer in task_manager.launch.py)'),
+        DeclareLaunchArgument('pick_z_hex_bolt', default_value='-1.0',
+                              description='pick height for hex bolts / nuts, m; -1 = pick_z'),
+        DeclareLaunchArgument('pick_z_hex_screw', default_value='-1.0',
+                              description='pick height for hex screws, m; -1 = pick_z'),
         DeclareLaunchArgument('overhead_source',
                               default_value='camera:http://localhost:8081/video',
                               description='overhead camera (Windows stream, or camera:N)'),
@@ -162,7 +169,10 @@ def generate_launch_description():
         include('visualisation', 'visualisation.launch.py'),
         include('task_manager', 'task_manager.launch.py',
                 use_sim='false', auto_start='false',
-                pick_z=LaunchConfiguration('pick_z')),
+                pick_z=LaunchConfiguration('pick_z'),
+                pick_z_washer=LaunchConfiguration('pick_z_washer'),
+                pick_z_hex_bolt=LaunchConfiguration('pick_z_hex_bolt'),
+                pick_z_hex_screw=LaunchConfiguration('pick_z_hex_screw')),
 
         LogInfo(msg='Started everything. RViz opens with the C2 Control panel.'),
         LogInfo(msg='>>> When the driver says it is waiting for the robot (~20 s), press '

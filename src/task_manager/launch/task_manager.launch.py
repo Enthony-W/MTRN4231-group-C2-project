@@ -85,6 +85,18 @@ def generate_launch_description():
             # magnet face height above the tray frame (table surface) when
             # picking = tray floor + part height. MEASURE in the lab
             'pick_z_offset': ParameterValue(LaunchConfiguration('pick_z'), value_type=float),
+            # per type: washers are thinner than hex bolts / nuts, so the
+            # magnet goes 8 mm lower for them (pick_z - 0.008)
+            'pick_z_change_washer': -0.008,
+            'pick_z_change_hex_bolt': 0.0,
+            'pick_z_change_hex_screw': 0.0,
+            # ...or a type's height outright (-1 = pick_z + its change above)
+            'pick_z_washer': ParameterValue(LaunchConfiguration('pick_z_washer'),
+                                            value_type=float),
+            'pick_z_hex_bolt': ParameterValue(LaunchConfiguration('pick_z_hex_bolt'),
+                                              value_type=float),
+            'pick_z_hex_screw': ParameterValue(LaunchConfiguration('pick_z_hex_screw'),
+                                               value_type=float),
             'pick_retract_dist': 0.05,
             'place_retract_dist': 0.025,
             'max_pick_attempts': 3,
@@ -149,6 +161,18 @@ def generate_launch_description():
             'pick_z',
             default_value='0.015',   # measured on the real robot with the magnet
             description='Pick height (m) above the tray frame = table surface: tray floor + part',
+        ),
+        DeclareLaunchArgument(
+            'pick_z_washer', default_value='-1.0',
+            description='Pick height (m) for washers; -1 = pick_z - 8 mm',
+        ),
+        DeclareLaunchArgument(
+            'pick_z_hex_bolt', default_value='-1.0',
+            description='Pick height (m) for hex bolts / nuts; -1 = pick_z',
+        ),
+        DeclareLaunchArgument(
+            'pick_z_hex_screw', default_value='-1.0',
+            description='Pick height (m) for hex screws; -1 = pick_z',
         ),
         DeclareLaunchArgument(
             'sim_num_fasteners',
