@@ -74,12 +74,12 @@ constexpr double ELBOW_PENALTY_WEIGHT{250.0};
 constexpr double WRIST_JOINT_WEIGHT{4.0};
 constexpr double WRIST_DELTA_SQUARED_WEIGHT{2.0};
 
-// Compare at most two successful online plans. The second candidate receives
-// a short, single-attempt planning budget so trajectory scoring does not
+// Compare at most three successful online plans. Subsequent candidate receives
+// a short, two-attempt planning budget so trajectory scoring does not
 // substantially increase the normal planning time.
-constexpr std::size_t MAX_TRAJECTORY_CANDIDATES{2};
+constexpr std::size_t MAX_TRAJECTORY_CANDIDATES{3};
 constexpr double COMPARISON_PLAN_TIME{0.5};
-constexpr int COMPARISON_PLAN_ATTEMPTS{1};
+constexpr int COMPARISON_PLAN_ATTEMPTS{2};
 
 // Defines approximate workspace properties for safety plane exclusion zones
 constexpr double XY_EXTENT{1.0};
