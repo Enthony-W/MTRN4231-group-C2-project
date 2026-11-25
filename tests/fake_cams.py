@@ -10,7 +10,9 @@ Fault options (environment variables, for run_error_tests.sh):
   FC_N=<n>           number of pieces (default 3, max 12)
   FC_DROP_EVERY=<k>  every k-th lift drops the piece back (0 = never)
   FC_NEVER_LIFT=1    the magnet never picks anything up
-  FC_RACK=x,y,yaw    where the rack really is (default -0.56,-0.09,-1.53)"""
+  FC_RACK=x,y,yaw    where the rack really is (default -0.76,-0.09,-1.53:
+                     20 cm further from the robot than the lab's -0.56, with
+                     more room around the bins for the arm in sim)"""
 import json, math, os, sys
 import numpy as np
 import rclpy
@@ -25,7 +27,7 @@ from fastener_detector.image_utils import cv2_to_imgmsg
 
 E = os.environ.get
 TRAY_C, TRAY_YAW = (-0.48, -0.45), 0.3
-RACK = tuple(float(v) for v in E('FC_RACK', '-0.56,-0.09,-1.53').split(','))
+RACK = tuple(float(v) for v in E('FC_RACK', '-0.76,-0.09,-1.53').split(','))
 TYPES = ['hex_screw', 'hex_bolt', 'washer']
 SPOTS = [(0.06, 0.05), (0.13, 0.11), (0.20, 0.06), (0.06, 0.13), (0.20, 0.13),
          (0.10, 0.08), (0.17, 0.09), (0.04, 0.09), (0.23, 0.10), (0.13, 0.04),
