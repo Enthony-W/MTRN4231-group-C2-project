@@ -20,8 +20,10 @@ Output frame (frame_id, default "tray_markers")
   Origin at the centre of tray marker 0, x towards marker 3, y towards
   marker 1, z up out of the tray. This is the frame tray_localiser (overhead
   camera) publishes as TF base -> tray_markers, so task_manager can turn
-  every pose into the robot's base frame. Orientation is identity: only the
-  position is measured.
+  every pose into the robot's base frame. Orientation: for screws, a turn
+  about z so the pose's x axis lies along the screw (its long side, from the
+  detector's rotated box; 180 deg either way is the same screw). Other parts
+  get identity: only their position is measured.
 
 Stamp
   The image's time, so task_manager can ignore frames taken before the arm
@@ -42,6 +44,7 @@ Parameters
   labels           classes to output
 """
 import json
+import math
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
@@ -54,7 +57,7 @@ from std_msgs.msg import Header, String
 from vision_msgs.msg import (Detection3D, Detection3DArray,
                              ObjectHypothesisWithPose)
 
-from .coordinates import TrayMarkers, apply_h, local_h_from_markers
+from .coordinates import TrayMarkers, apply_h, local_h_from_markers, wrap90
 
 
 def pieces_on_tray(detections, markers, tm: TrayMarkers, margin_mm: float,
@@ -66,8 +69,10 @@ def pieces_on_tray(detections, markers, tm: TrayMarkers, margin_mm: float,
     @param tm          tray marker ids and spacing, in mm
     @param margin_mm   parts further outside the marker rectangle are dropped
     @param labels      classes to keep
-    @return ([(label, score, x_mm, y_mm)], marker ids seen), or
-            (None, ids seen) if too few tray markers are in view
+    @return ([(label, score, x_mm, y_mm, angle_deg)], marker ids seen), or
+            (None, ids seen) if too few tray markers are in view.
+            angle_deg = the screw's direction on the tray (from tray +x,
+            -90..90), None for other parts or a screw without a rotated box
     """
     seen = [SimpleNamespace(id=m['id'], corners=m['corners']) for m in markers]
     H, ids = local_h_from_markers(seen, tm)
@@ -81,8 +86,24 @@ def pieces_on_tray(detections, markers, tm: TrayMarkers, margin_mm: float,
         lx, ly = apply_h(H, [(x + w / 2.0, y + h / 2.0)])[0]
         if -margin_mm <= lx <= tm.dx + margin_mm and \
                 -margin_mm <= ly <= tm.dy + margin_mm:
-            out.append((d['label'], float(d['score']), float(lx), float(ly)))
+            out.append((d['label'], float(d['score']), float(lx), float(ly),
+                        screw_angle_on_tray(H, d)))
     return out, ids
+
+
+def screw_angle_on_tray(H, d) -> Optional[float]:
+    """Direction of a screw on the tray in degrees from tray +x (-90..90),
+    from its rotated box pushed through the pixel -> tray homography (so a
+    camera looking at a slant still gives the true angle). None if the
+    detection is not a screw or has no rotated box."""
+    box = d.get('rotated_box')
+    if d.get('label') != 'hex_screw' or not box or len(box) != 4:
+        return None
+    b = apply_h(H, [tuple(p) for p in box])
+    e1 = (b[1][0] - b[0][0], b[1][1] - b[0][1])
+    e2 = (b[2][0] - b[1][0], b[2][1] - b[1][1])
+    ax = e1 if math.hypot(*e1) >= math.hypot(*e2) else e2
+    return wrap90(math.degrees(math.atan2(ax[1], ax[0])))
 
 
 class LocaliserNode(Node):
@@ -133,11 +154,18 @@ class LocaliserNode(Node):
             frame_id=self.get_parameter('frame_id').value)
         detections = Detection3DArray(header=header)
         poses = PoseArray(header=header)
-        for label, score, x_mm, y_mm in pieces:
+        for label, score, x_mm, y_mm, angle_deg in pieces:
             pose = Pose()
             pose.position.x = x_mm / 1000.0
             pose.position.y = y_mm / 1000.0
-            pose.orientation.w = 1.0
+            if angle_deg is None:
+                pose.orientation.w = 1.0
+            else:
+                # x axis along the screw; task_manager lines the wrist
+                # camera's long side up with it
+                h = math.radians(angle_deg) / 2.0
+                pose.orientation.z = math.sin(h)
+                pose.orientation.w = math.cos(h)
 
             det = Detection3D(header=header, id=label)
             det.bbox.center = pose

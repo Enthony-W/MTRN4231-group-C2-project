@@ -27,7 +27,7 @@ or with rqt_reconfigure.
 """
 import json
 import time
-from typing import List
+from typing import List, Optional
 
 import cv2
 import numpy as np
@@ -59,6 +59,20 @@ YOLO_NAME_MAP = {
     'hex_bolt': HEX_BOLT, 'hexbolt': HEX_BOLT, 'bolt': HEX_BOLT,
     'washer': WASHER, 'flat_washer': WASHER,
 }
+
+
+def rotated_box_px(d) -> Optional[List[List[float]]]:
+    """4 corners (px) of a screw's tight rotated box, or None for other
+    parts. Uses the classifier's rotated_box, else the contour's."""
+    if d.label != 'hex_screw':
+        return None
+    box = d.rotated_box
+    if box is None and d.contour is not None and len(d.contour) >= 3:
+        box = cv2.boxPoints(cv2.minAreaRect(d.contour))
+    if box is None:
+        return None
+    return [[round(float(x), 1), round(float(y), 1)]
+            for x, y in np.asarray(box, np.float64).reshape(-1, 2)]
 
 
 class YoloBackend:
@@ -301,10 +315,16 @@ class DetectorNode(Node):
         items = []
         for d in dets:
             counts[d.label] = counts.get(d.label, 0) + 1
-            items.append({'label': d.label, 'score': round(d.score, 3),
-                          'bbox': [int(v) for v in d.bbox],
-                          'info': {k: (round(v, 4) if isinstance(v, float)
-                                       else v) for k, v in d.info.items()}})
+            item = {'label': d.label, 'score': round(d.score, 3),
+                    'bbox': [int(v) for v in d.bbox],
+                    'info': {k: (round(v, 4) if isinstance(v, float)
+                                 else v) for k, v in d.info.items()}}
+            box = rotated_box_px(d)
+            if box is not None:
+                # screws: the tight rotated box, so the localiser can tell
+                # which way the screw lies (its long side)
+                item['rotated_box'] = box
+            items.append(item)
         self.pub_json.publish(String(data=json.dumps({
             'stamp': msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             'backend': self.backend_name, 'latency_ms': round(ms, 1),
