@@ -213,7 +213,9 @@ ControlPanel::ControlPanel(QWidget * parent)
   start_btn_ = button("Start", "Sort the whole tray",
       "background:#2e7d32; color:white; font-weight:bold;");
   stop_btn_ = button("Stop", "Finish the fastener in hand, then wait");
-  auto * abort_btn = button("ABORT", "Cancel the arm's move now (the hardware E-stop is still the real stop)",
+  auto * abort_btn = button("ABORT",
+      "Cancel the arm's move now and switch the magnet off (a held part drops). "
+      "The hardware E-stop is still the real stop",
       "background:#c62828; color:white; font-weight:bold;");
   auto * reset_btn = button("Reset", "Clear ERROR / DONE so tests or Start can run");
   run->addWidget(start_btn_);
@@ -223,7 +225,10 @@ ControlPanel::ControlPanel(QWidget * parent)
   layout->addLayout(run);
   connect(start_btn_, &QPushButton::clicked, this, [this]() {sendCommand("start");});
   connect(stop_btn_, &QPushButton::clicked, this, [this]() {sendCommand("stop");});
-  connect(abort_btn, &QPushButton::clicked, this, [this]() {sendCommand("abort");});
+  connect(abort_btn, &QPushButton::clicked, this, [this]() {
+      sendCommand("abort");
+      setMagnet(0.0);   // also straight to the gripper, in case the task manager is down
+    });
   connect(reset_btn, &QPushButton::clicked, this, [this]() {sendCommand("reset");});
 
   // Counts always visible; cameras / tests / log in tabs (cameras first)

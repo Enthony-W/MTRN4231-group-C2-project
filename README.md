@@ -390,7 +390,7 @@ arguments: `workspace_guard:=false`, `overhead_source:=`, `wrist_source:=`
    SCANNING_BINS` (`hex_screw -> bin_2 (marker 20)` ...) `→ MOVING_TO_TRAY →
    DETECTING → PICKING → RETURNING → VERIFYING → PLACING`, repeated until
    `DONE`. The sorted counts update per type.
-4. **Stop** finishes the current part; **Abort** cancels the current move.
+4. **Stop** finishes the current part; **Abort** cancels the current move and switches the magnet off (a held part drops).
    Shut down with Ctrl+C in the launch terminal.
 
 ### 5.3 Troubleshooting

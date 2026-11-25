@@ -149,6 +149,17 @@ public:
         "/storage_bin_rack_pose", rclcpp::QoS(10),
         std::bind(&Manipulator::storage_bin_pose_callback, this, std::placeholders::_1));
 
+    // The magnet can be switched off without this node (task manager ABORT,
+    // control panel Off): follow the gripper's state so /magnet_strength (RViz)
+    // shows it off. Only between goals, so a goal's own setting is never undone.
+    gripper_state_subscriber_ = create_subscription<std_msgs::msg::Float32>(
+        "/gripper/state", rclcpp::QoS(10),
+        [this](std_msgs::msg::Float32::SharedPtr msg) {
+          if (!busy_.load() && msg->data >= 0.0F && msg->data < 0.5F) {
+            current_magnet_strength_.store(0.0F);
+          }
+        });
+
     setup_workspace_guard();
   }
 
@@ -273,6 +284,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr magnet_strength_publisher_;
 
   rclcpp::TimerBase::SharedPtr magnet_strength_timer_;
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gripper_state_subscriber_;
   std::atomic<float> current_magnet_strength_{0.0F};
 
   std::atomic<bool> ready_{false};
@@ -480,6 +492,10 @@ private:
       }
 
       if (cancelled()) {
+        // Cancel = operator ABORT: never leave the magnet on
+        if (!set_magnet_strength(0.0F)) {
+          RCLCPP_ERROR(get_logger(), "Goal cancelled but the magnet could not be switched off");
+        }
         goal_handle->canceled(result);
       } else {
         goal_handle->abort(result);
@@ -680,6 +696,7 @@ private:
       result->message = std::string("Exception: ") + e.what();
 
       if (goal_handle->is_canceling()) {
+        set_magnet_strength(0.0F);   // cancel = operator ABORT: magnet off
         goal_handle->canceled(result);
       } else {
         goal_handle->abort(result);

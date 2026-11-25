@@ -1,6 +1,6 @@
 // RViz control panel for the C2 fastener sorter.
 //
-//  - Run:     Start / Stop (after this fastener) / ABORT (cancel the move now) / Reset
+//  - Run:     Start / Stop (after this fastener) / ABORT (cancel the move now, magnet off) / Reset
 //  - Devices: top-left table, Robot Cam / Overhead Cam / Robot / End Effector connected
 //  - Status:  task_manager state, last log line, magnet strength
 //  - Counts:  fasteners on the tray (camera 1, /fastener_detector/pieces) and

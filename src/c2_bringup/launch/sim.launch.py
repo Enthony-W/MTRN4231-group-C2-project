@@ -84,5 +84,5 @@ def generate_launch_description():
         LogInfo(msg='RViz opens with the C2 Control panel. The device table turns green '
                     'as the robot (~30 s), cameras and magnet come up.'),
         LogInfo(msg='Start = sort the tray, Stop = after this fastener, ABORT = cancel the '
-                    'move now. Test parts tab = each part on its own. Stop: Ctrl+C here.'),
+                    'move now, magnet off. Test parts tab = each part on its own. Stop: Ctrl+C here.'),
     ])
