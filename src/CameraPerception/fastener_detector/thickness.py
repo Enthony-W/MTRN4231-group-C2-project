@@ -1,7 +1,7 @@
 """How thick is a part on the tray? From the wrist RealSense D435's depth.
 
-Used to tell washers from hex bolts: a washer is 0-5 mm thick, a hex bolt
-(lying down, or a nut / bolt head seen from above) 6 mm or more. The colour
+Used to tell washers from hex bolts: a washer is 0-3 mm thick, a hex bolt
+(lying down, or a nut / bolt head seen from above) 5 mm or more. The colour
 classifier can confuse the two from above (both are round-ish metal with a
 middle); the height above the tray can't be confused.
 
@@ -33,7 +33,7 @@ How the height is measured (no ROS in here, so it can be tested alone):
 The D435 is accurate to about a millimetre per pixel at the ~0.35 m observe
 distance; a part covers hundreds of pixels, and the tray plane is fitted
 from hundreds more, so the height is good to a fraction of that - enough
-for 5 vs 6 mm. It must be at least ~0.28 m from the tray (the D435's
+for 3 vs 5 mm. It must be at least ~0.28 m from the tray (the D435's
 shortest range at 1280x720).
 """
 from __future__ import annotations
@@ -68,8 +68,8 @@ class DepthFrame:
 
 @dataclass
 class ThicknessParams:
-    washer_max_mm: float = 5.0      # thicker than this is not a washer
-    bolt_min_mm: float = 6.0        # at least this thick = hex bolt
+    washer_max_mm: float = 3.0      # thicker than this is not a washer
+    bolt_min_mm: float = 5.0        # at least this thick = hex bolt
     ring_gap_px: int = 4            # ring starts this far outside the box
     ring_width_px: int = 12         # ...and is this wide (depth pixels)
     inner_margin: float = 0.15      # shrink the box by this share per side

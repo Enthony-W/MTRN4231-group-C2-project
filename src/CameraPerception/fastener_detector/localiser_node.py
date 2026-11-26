@@ -32,7 +32,7 @@ Stamp
 Washer or hex bolt? (depth check, wrist RealSense D435)
   With depth_source set, every washer / hex bolt is measured in the depth
   image aligned to the colour picture: its height above the tray around it
-  (thickness.py). Up to washer_max_mm (5) = washer, from bolt_min_mm (6) =
+  (thickness.py). Up to washer_max_mm (3) = washer, from bolt_min_mm (5) =
   hex bolt, and that label is used, whatever the colour classifier said.
   In between, or no usable depth (shiny metal, no depth image): the colour
   label stands. Each check is published on ~/thickness (JSON) and a

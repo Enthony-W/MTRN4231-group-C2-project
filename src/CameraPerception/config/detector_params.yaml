@@ -90,8 +90,8 @@ fastener_localiser:
     depth_info_topic: /camera/camera/aligned_depth_to_color/camera_info
     depth_scale_m: 0.001     # topic: metres per 16UC1 unit (driver: mm)
     depth_max_age_s: 0.5     # topic: depth this close in time to the picture
-    washer_max_mm: 5.0       # washers are 0-5 mm thick
-    bolt_min_mm: 6.0         # hex bolts 6 mm or more
+    washer_max_mm: 3.0       # washers are 0-3 mm thick
+    bolt_min_mm: 5.0         # hex bolts 5 mm or more
     height_percentile: 85.0  # of the part's heights (washer hole ignored)
     smooth_px: 5             # average depth over this patch first (noise)
     ring_gap_px: 4           # tray ring this far outside the part's box...

@@ -92,7 +92,7 @@ def classify(frame, box, **kw):
     return label_from_height(m.height_mm), m
 
 
-@pytest.mark.parametrize('thick', [1.5, 2.5, 3.5, 4.5])
+@pytest.mark.parametrize('thick', [1.0, 1.5, 2.0, 2.5])
 def test_washers_measure_thin(thick):
     frame, boxes = render([('washer', 0, 0, (18.0, 8.5, thick))], seed=1)
     label, m = classify(frame, boxes[0])
@@ -106,7 +106,7 @@ def test_bolts_lying_down_measure_thick(length, dia):
     frame, boxes = render([('bolt', 10, -20, (length, dia))], seed=2)
     label, m = classify(frame, boxes[0])
     assert m.height_mm >= 6.0 - 0.3, m
-    assert label == HEX_BOLT or dia == 6, m      # 6 mm: right at the limit
+    assert label == HEX_BOLT, m
 
 
 def test_nut_from_above_is_a_bolt():
@@ -131,7 +131,7 @@ def test_many_noisy_trials_never_swap():
     rng = np.random.default_rng(7)
     swaps = 0
     for k in range(25):
-        wt = rng.uniform(1.0, 4.5)
+        wt = rng.uniform(1.0, 2.5)
         bd = rng.uniform(7.0, 10.0)
         frame, boxes = render(
             [('washer', rng.uniform(-60, 0), rng.uniform(-40, 40),
@@ -169,7 +169,7 @@ def test_verify_label_decisions():
     p = ThicknessParams()
     ok = Measurement(2.0, 'ok')
     thick = Measurement(8.0, 'ok')
-    between = Measurement(5.5, 'ok')
+    between = Measurement(4.0, 'ok')
     assert verify_label(WASHER, ok, p)[0] == WASHER
     assert verify_label(HEX_BOLT, ok, p) == (WASHER, 'CHANGED from hex_bolt '
                                              '(2.0 mm thick)')
@@ -177,9 +177,9 @@ def test_verify_label_decisions():
     assert verify_label(WASHER, between, p)[0] == WASHER          # kept
     assert verify_label(HEX_BOLT, between, p)[0] == HEX_BOLT      # kept
     assert verify_label('hex_screw', thick, p) == ('hex_screw', 'not checked')
-    assert label_from_height(5.0) == WASHER
-    assert label_from_height(6.0) == HEX_BOLT
-    assert label_from_height(5.5) is None
+    assert label_from_height(3.0) == WASHER
+    assert label_from_height(5.0) == HEX_BOLT
+    assert label_from_height(4.0) is None
 
 
 def _two_parts(seed=11):
