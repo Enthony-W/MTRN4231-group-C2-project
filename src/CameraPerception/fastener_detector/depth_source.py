@@ -12,6 +12,7 @@ Two ways, both giving a thickness.DepthFrame aligned to the colour picture:
 """
 from __future__ import annotations
 
+import json
 import time
 import urllib.request
 from typing import Optional
@@ -38,6 +39,10 @@ class HttpDepthClient:
         self._last: Optional[DepthFrame] = None
         self._last_t = -1e9
         self.error = ''
+        # the stream's depth smoothing, from its X-Filters header (None =
+        # an older server without /filters)
+        self.filters: Optional[dict] = None
+        self.base = base
 
     def fetch(self) -> Optional[DepthFrame]:
         now = time.monotonic()
@@ -62,12 +67,36 @@ class HttpDepthClient:
                 return float(hdr.get(name, default))
             except (TypeError, ValueError):
                 return default
+        try:
+            self.filters = json.loads(hdr.get('X-Filters')) \
+                if hdr.get('X-Filters') else None
+        except ValueError:
+            self.filters = None
         self._last = DepthFrame(depth, f('X-Depth-Scale', 0.001),
                                 f('X-Fx'), f('X-Fy'), f('X-Cx'), f('X-Cy'),
                                 time.time())
         self._last_t = now
         self.error = ''
         return self._last
+
+
+def set_stream_filters(client: 'HttpDepthClient', wanted: dict,
+                       timeout_s: float = 1.0) -> Optional[dict]:
+    """Ask the stream to use these depth filters (spatial, delta, magnitude,
+    temporal; webcam_http_server.py /filters). Returns what it now uses, or
+    None if it could not be reached / does not know /filters."""
+    from urllib.parse import urlencode
+    q = urlencode({k: (int(v) if isinstance(v, bool) else v)
+                   for k, v in wanted.items()})
+    try:
+        with urllib.request.urlopen(f'{client.base}/filters?{q}',
+                                    timeout=timeout_s) as r:
+            now = json.loads(r.read().decode())
+    except (OSError, ValueError):
+        return None
+    client.filters = now
+    client._last = None                # the next depth comes with them
+    return now
 
 
 def depth_from_imgmsg(msg, info=None, depth_scale: float = 0.001,

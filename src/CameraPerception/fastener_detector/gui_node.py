@@ -92,7 +92,7 @@ from .image_utils import to_jpeg_msg
 from .video_shrink import needs_shrink, shrink_video, video_size
 from .work_area import WorkAreaFinder, WorkAreaParams, draw_work_area
 from .workspace_guard import draw_guard, guard_from_settings
-from .depth_source import HttpDepthClient
+from .depth_source import HttpDepthClient, set_stream_filters
 from .thickness import HEX_BOLT, WASHER, ThicknessParams, verify_detections
 from .depth_view import ViewParams, ViewPart, placeholder, render_depth_view
 from .coordinates import pick_quaternion
@@ -299,6 +299,16 @@ class FastenerRosNode(Node):
                             ('next_pick_topic', '/task_manager/next_pick')):
             self.declare_parameter(name, value)
         self.last_depth = (None, 'no depth fetched yet', -1e9)
+        # depth smoothing on the wrist stream (webcam_http_server.py
+        # /filters), kept as set here: the spatial filter smooths away steps
+        # smaller than its delta (RealSense default 20 mm flattens washers
+        # and nuts). Control panel Depth tab
+        for name, value in (('depth_spatial_filter', False),
+                            ('depth_smooth_delta_mm', 2),
+                            ('depth_spatial_passes', 1),
+                            ('depth_temporal_filter', True)):
+            self.declare_parameter(name, value)
+        self._filters_sent = -1e9
         self.pick_target = None          # last /task_manager/target (dict)
         self.next_pick = None            # last /task_manager/next_pick
         self._chosen_seq = None          # its seq, once snapshotted
@@ -428,6 +438,7 @@ class FastenerRosNode(Node):
         frame = self.depth_client.fetch()
         why = '' if frame is not None else self.depth_client.error
         self.last_depth = (frame, why, time.monotonic())
+        self.sync_depth_filters()
         if frame is None:
             self.get_logger().warn(f'thickness check skipped: {why}',
                                    throttle_duration_sec=5.0)
@@ -448,7 +459,77 @@ class FastenerRosNode(Node):
                 d.label = o['label']
         self.pub_thick.publish(String(data=json.dumps(
             {'stamp': time.time(), 'depth': why or 'ok', 'checks': report})))
+        self._log_thickness(why, report, frame, shape)
         return dets
+
+    def wanted_depth_filters(self) -> dict:
+        return {'spatial': bool(self.param('depth_spatial_filter')),
+                'delta': int(self.param('depth_smooth_delta_mm')),
+                'magnitude': int(self.param('depth_spatial_passes')),
+                'temporal': bool(self.param('depth_temporal_filter'))}
+
+    def sync_depth_filters(self):
+        """Make the stream use the depth_* filter parameters (the stream
+        reports its settings with every depth picture; at most every 2 s)."""
+        c = self.depth_client
+        if c is None or c.filters is None:
+            return
+        want = self.wanted_depth_filters()
+        if all(c.filters.get(k) == v for k, v in want.items()):
+            return
+        if time.monotonic() - self._filters_sent < 2.0:
+            return
+        self._filters_sent = time.monotonic()
+        now = set_stream_filters(c, want)
+        if now is None:
+            self.get_logger().warn(
+                f'could not set the depth filters on {c.base}/filters',
+                throttle_duration_sec=10.0)
+        else:
+            self.get_logger().info(f'depth filters on the wrist stream: {now}')
+
+    def _log_thickness(self, why, report, frame, shape):
+        """Every thickness check, with why each part did or did not get a
+        thickness, appended to <workspace>/logs/thickness.txt (else
+        ~/.ros/c2_thickness.txt), so a missing thickness can be traced.
+        At most every 2 s, plus whenever the result changes."""
+        now = time.monotonic()
+        key = (why, tuple((r['label'], r['note']) for r in report))
+        last = getattr(self, '_thick_log_last', (None, -1e9))
+        if key == last[0] and now - last[1] < 2.0:
+            return
+        if key != last[0] or now - last[1] >= 2.0:
+            self._thick_log_last = (key, now)
+        f = getattr(self, '_thick_log', None)
+        if f is None:
+            path = None
+            try:
+                from ament_index_python.packages import \
+                    get_package_share_directory
+                ws = os.path.abspath(os.path.join(
+                    get_package_share_directory('fastener_detector'),
+                    '..', '..', '..', '..'))
+                os.makedirs(os.path.join(ws, 'logs'), exist_ok=True)
+                path = os.path.join(ws, 'logs', 'thickness.txt')
+            except Exception:       # noqa: BLE001
+                path = os.path.expanduser('~/.ros/c2_thickness.txt')
+            try:
+                f = self._thick_log = open(path, 'a', buffering=1)
+                f.write(f"\n===== thickness checks {time.strftime('%Y-%m-%d %H:%M:%S')}"
+                        f" (depth {self.depth_client.url}) =====\n")
+            except OSError:
+                self._thick_log = False
+                return
+        if not f:
+            return
+        depth = 'NO DEPTH: ' + why if why else (
+            f'depth {frame.size[0]}x{frame.size[1]}, scale {frame.depth_scale:g}, '
+            f'fx {frame.fx:.0f}, filters {self.depth_client.filters}'
+            if frame is not None else 'no frame')
+        f.write(f"{time.strftime('%H:%M:%S')}  camera {shape[1]}x{shape[0]}, {depth}\n")
+        for r in report:
+            f.write(f"    {r['colour_label']:9s} box {r['bbox']}  "
+                    f"height {r['height_mm']} mm  -> {r['label']}: {r['note']}\n")
 
     # ---------------- depth view (control panel Depth tab) ---------------- #
     def _on_pick_target(self, msg):
@@ -504,6 +585,7 @@ class FastenerRosNode(Node):
             frame = self.depth_client.fetch()
             why = '' if frame is not None else self.depth_client.error
             self.last_depth = (frame, why, time.monotonic())
+            self.sync_depth_filters()
         header = Header()
         header.stamp = self.get_clock().now().to_msg()
         header.frame_id = 'wrist_depth'

@@ -126,6 +126,14 @@ fastener_detector:
     depth_view_mode: height      # height (above the tray) | distance
     depth_view_max_mm: 12.0      # height colouring: this high = red
     depth_view_width: 640        # picture width sent (0 = depth image size)
+    # depth smoothing on the wrist stream (webcam_http_server.py --realsense,
+    # set through its /filters; control panel Depth tab). The spatial filter
+    # smooths away every step smaller than depth_smooth_delta_mm - the
+    # RealSense default, 20 mm, flattens washers and nuts into the tray
+    depth_spatial_filter: false
+    depth_smooth_delta_mm: 2     # spatial filter keeps steps bigger than this
+    depth_spatial_passes: 1      # 1-5
+    depth_temporal_filter: true  # average over frames (parts are still)
     yolo_conf: 0.4
     yolo_device: ""          # "" = auto, "cpu", "0" for first GPU
     publish_debug_mask: false

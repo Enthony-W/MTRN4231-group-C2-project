@@ -21,7 +21,10 @@
 #include <regex>
 #include <string>
 
+#include <QCheckBox>
 #include <QComboBox>
+#include <QSignalBlocker>
+#include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QFont>
 #include <QHBoxLayout>
@@ -145,6 +148,58 @@ QWidget * ControlPanel::buildDepthTab()
   row->addStretch(1);
   v->addLayout(row);
 
+  // ---- depth smoothing on the wrist stream ----
+  auto * frow = new QHBoxLayout();
+  depth_spatial_ = new QCheckBox("Spatial smoothing");
+  depth_spatial_->setToolTip(
+    "RealSense spatial filter on the wrist stream. It smooths away every depth step smaller\n"
+    "than 'keep steps over': at the RealSense default (20 mm) washers and nuts are flattened\n"
+    "into the tray and get no thickness. Off by default. Detector depth_spatial_filter");
+  depth_delta_ = new QSpinBox();
+  depth_delta_->setRange(1, 50);
+  depth_delta_->setSuffix(" mm");
+  depth_delta_->setPrefix("keep steps over ");
+  depth_delta_->setToolTip(
+    "Spatial filter: depth steps bigger than this are kept as edges, smaller ones smoothed.\n"
+    "2 mm keeps a washer (~1.5-3 mm) and a nut (5 mm+). Detector depth_smooth_delta_mm");
+  depth_passes_ = new QSpinBox();
+  depth_passes_->setRange(1, 5);
+  depth_passes_->setPrefix("passes ");
+  depth_passes_->setToolTip("Spatial filter passes (more = smoother). depth_spatial_passes");
+  depth_temporal_ = new QCheckBox("Temporal smoothing");
+  depth_temporal_->setToolTip(
+    "RealSense temporal filter: averages each pixel over frames. Cuts noise without\n"
+    "flattening edges (the parts are still while the arm waits). depth_temporal_filter");
+  for (QWidget * x : std::initializer_list<QWidget *>{
+      depth_spatial_, depth_delta_, depth_passes_, depth_temporal_})
+  {
+    x->setEnabled(false);
+    depth_filter_controls_.push_back(x);
+  }
+  connect(depth_spatial_, &QCheckBox::toggled, this, [this](bool on) {
+      depth_delta_->setEnabled(on && depth_filter_loaded_);
+      depth_passes_->setEnabled(on && depth_filter_loaded_);
+      if (depth_filter_loaded_) {setDepthParam(rclcpp::Parameter("depth_spatial_filter", on));}
+    });
+  connect(depth_temporal_, &QCheckBox::toggled, this, [this](bool on) {
+      if (depth_filter_loaded_) {setDepthParam(rclcpp::Parameter("depth_temporal_filter", on));}
+    });
+  depth_delta_->setKeyboardTracking(false);
+  depth_passes_->setKeyboardTracking(false);
+  connect(depth_delta_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int mm) {
+      if (depth_filter_loaded_) {setDepthParam(rclcpp::Parameter("depth_smooth_delta_mm", mm));}
+    });
+  connect(depth_passes_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int n) {
+      if (depth_filter_loaded_) {setDepthParam(rclcpp::Parameter("depth_spatial_passes", n));}
+    });
+  frow->addWidget(new QLabel("Depth smoothing:"));
+  frow->addWidget(depth_spatial_);
+  frow->addWidget(depth_delta_);
+  frow->addWidget(depth_passes_);
+  frow->addWidget(depth_temporal_);
+  frow->addStretch(1);
+  v->addLayout(frow);
+
   depth_view_ = imageLabel(
     QString("no depth picture yet (%1)\nThe fastener detector draws it while this tab is open; "
     "it needs depth_source (the wrist stream started with --realsense)").arg(LIVE_TOPIC));
@@ -243,9 +298,68 @@ void ControlPanel::setDepthParam(const rclcpp::Parameter & p)
     });
 }
 
+void ControlPanel::refreshDepthFilters()
+{
+  const bool ready = det_params_ && det_params_->service_is_ready();
+  if (!ready) {
+    depth_filter_loaded_ = false;
+    depth_filter_requested_ = false;
+    for (auto * x : depth_filter_controls_) {x->setEnabled(false);}
+    return;
+  }
+  if (!depth_filter_loaded_ && !depth_filter_requested_) {
+    depth_filter_requested_ = true;
+    det_params_->get_parameters(
+      {"depth_spatial_filter", "depth_smooth_delta_mm", "depth_spatial_passes",
+        "depth_temporal_filter"},
+      [this](std::shared_future<std::vector<rclcpp::Parameter>> f) {
+        std::map<std::string, double> v;
+        try {
+          for (const auto & p : f.get()) {
+            if (p.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+              v[p.get_name()] = p.as_bool() ? 1.0 : 0.0;
+            } else if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+              v[p.get_name()] = static_cast<double>(p.as_int());
+            }
+          }
+        } catch (const std::exception &) {
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        depth_filter_values_ = v;
+        depth_filter_new_ = true;
+      });
+  }
+  std::map<std::string, double> v;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!depth_filter_new_) {return;}
+    depth_filter_new_ = false;
+    v = depth_filter_values_;
+  }
+  if (v.size() < 4) {      // an older detector without these parameters
+    depth_spatial_->setToolTip(depth_spatial_->toolTip() +
+      "\n(the running detector has no depth filter parameters - rebuild it)");
+    return;
+  }
+  {
+    const QSignalBlocker b1(depth_spatial_), b2(depth_delta_), b3(depth_passes_),
+      b4(depth_temporal_);
+    depth_spatial_->setChecked(v["depth_spatial_filter"] > 0.5);
+    depth_delta_->setValue(static_cast<int>(v["depth_smooth_delta_mm"]));
+    depth_passes_->setValue(static_cast<int>(v["depth_spatial_passes"]));
+    depth_temporal_->setChecked(v["depth_temporal_filter"] > 0.5);
+  }
+  depth_filter_loaded_ = true;
+  depth_spatial_->setEnabled(true);
+  depth_temporal_->setEnabled(true);
+  depth_delta_->setEnabled(depth_spatial_->isChecked());
+  depth_passes_->setEnabled(depth_spatial_->isChecked());
+}
+
 void ControlPanel::refreshDepth()
 {
   if (!depth_pick_) {return;}
+  refreshDepthFilters();
   std::string target, next, thick_js;
   QImage img;
   bool fresh = false;

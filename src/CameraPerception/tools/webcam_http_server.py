@@ -30,10 +30,18 @@ for the washer / hex bolt thickness check (fastener_localiser):
                                     X-Depth-Scale (m per unit) and X-Fx,
                                     X-Fy, X-Cx, X-Cy (colour intrinsics)
   http://localhost:8082/intrinsics  the same numbers as JSON
+  http://localhost:8082/filters     depth smoothing now (JSON); change it with
+                                    /filters?spatial=0&delta=2&magnitude=1&temporal=1
+                                    (the fastener detector does this from its
+                                    depth_* parameters - control panel Depth tab)
 
 Colour and depth come from the same frameset, the depth is aligned to the
-colour camera (rs.align) and smoothed (spatial + temporal filters; the
-parts don't move while the arm is waiting above the tray). Depth runs at
+colour camera (rs.align) and smoothed: a temporal filter (averages over
+frames; the parts don't move while the arm waits above the tray) and,
+optionally, a spatial filter. The spatial filter smooths away every depth
+step smaller than its smooth delta - the RealSense default, 20 mm, flattens
+washers and nuts into the tray - so it starts OFF here (--spatial on, and
+--smooth-delta in mm, to use it; or change it live on /filters). Depth runs at
 848x480, where the D435 sees from ~0.2 m (at 1280x720 only from ~0.28 m).
 """
 import argparse
@@ -120,7 +128,8 @@ class RealSenseCamera:
     RealSense through pyrealsense2."""
 
     def __init__(self, width, height, quality, depth_width=848,
-                 depth_height=480, fps=30, serial=''):
+                 depth_height=480, fps=30, serial='', spatial=False,
+                 smooth_delta=2, magnitude=1, temporal=True):
         try:
             import pyrealsense2 as rs
         except ImportError:
@@ -150,6 +159,9 @@ class RealSenseCamera:
         self.align = rs.align(rs.stream.color)
         self.spatial = rs.spatial_filter()
         self.temporal = rs.temporal_filter()
+        self.filters = {}
+        self.set_filters(spatial=spatial, delta=smooth_delta,
+                         magnitude=magnitude, temporal=temporal)
         self.quality = quality
         self.size = (ci.width, ci.height)
         self.jpeg = None
@@ -168,7 +180,11 @@ class RealSenseCamera:
             c, d = frames.get_color_frame(), frames.get_depth_frame()
             if not c or not d:
                 continue
-            d = self.temporal.process(self.spatial.process(d))
+            f = self.filters
+            if f['spatial']:
+                d = self.spatial.process(d)
+            if f['temporal']:
+                d = self.temporal.process(d)
             color = np.asanyarray(c.get_data())
             depth = np.asanyarray(d.get_data()).copy()
             ok, buf = cv2.imencode('.jpg', color,
@@ -178,6 +194,32 @@ class RealSenseCamera:
                     self.jpeg, self.depth = buf.tobytes(), depth
                     self.stamp = time.time()
                     self.lock.notify_all()
+
+    def set_filters(self, **kw):
+        """spatial (bool), delta (mm: steps smaller than this are smoothed),
+        magnitude (spatial passes 1-5), temporal (bool). Returns the
+        settings now in use."""
+        rs = self.rs
+        f = dict(self.filters)
+        for key in ('spatial', 'temporal'):
+            if key in kw:
+                f[key] = str(kw[key]).lower() in ('1', 'true', 'on', 'yes')
+        if 'delta' in kw:
+            f['delta'] = max(1, min(50, int(float(kw['delta']))))
+        if 'magnitude' in kw:
+            f['magnitude'] = max(1, min(5, int(float(kw['magnitude']))))
+        f.setdefault('delta', 20)
+        f.setdefault('magnitude', 2)
+        # delta is in depth units: mm on the D435 (depth scale 0.001)
+        units = f['delta'] * 0.001 / max(self.depth_scale, 1e-6)
+        self.spatial.set_option(rs.option.filter_smooth_delta,
+                                float(max(1, min(50, round(units)))))
+        self.spatial.set_option(rs.option.filter_magnitude,
+                                float(f['magnitude']))
+        if f != self.filters:
+            print('depth filters: ' + json.dumps(f), flush=True)
+        self.filters = f
+        return f
 
     def _restart(self):
         """Stop and start the pipeline again (the camera was unplugged and
@@ -225,8 +267,25 @@ def make_handler(camera):
                 for k in ('fx', 'fy', 'cx', 'cy'):
                     self.send_header('X-' + k.capitalize(), repr(i[k]))
                 self.send_header('X-Timestamp', repr(camera.stamp))
+                self.send_header('X-Filters', json.dumps(camera.filters))
                 self.end_headers()
                 self.wfile.write(png)
+            elif self.path.startswith('/filters') and \
+                    isinstance(camera, RealSenseCamera):
+                from urllib.parse import parse_qsl, urlparse
+                query = dict(parse_qsl(urlparse(self.path).query))
+                try:
+                    now = camera.set_filters(**query) if query else \
+                        camera.filters
+                except (ValueError, RuntimeError) as e:
+                    self.send_error(400, f'bad filter setting: {e}')
+                    return
+                body = json.dumps(now).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path.startswith('/intrinsics') and \
                     isinstance(camera, RealSenseCamera):
                 body = json.dumps(camera.intrinsics).encode()
@@ -309,12 +368,24 @@ def main():
     ap.add_argument('--depth-width', type=int, default=848)
     ap.add_argument('--depth-height', type=int, default=480)
     ap.add_argument('--fps', type=int, default=30)
+    ap.add_argument('--spatial', choices=['on', 'off'], default='off',
+                    help='--realsense: spatial depth smoothing (off: it '
+                    'flattens small parts)')
+    ap.add_argument('--smooth-delta', type=float, default=2.0,
+                    help='--realsense: spatial filter keeps depth steps '
+                    'bigger than this, mm (RealSense default 20)')
+    ap.add_argument('--spatial-passes', type=int, default=1)
+    ap.add_argument('--temporal', choices=['on', 'off'], default='on')
     args = ap.parse_args()
 
     if args.realsense:
         camera = RealSenseCamera(args.width, args.height, args.quality,
                                  args.depth_width, args.depth_height,
-                                 args.fps, args.serial)
+                                 args.fps, args.serial,
+                                 spatial=args.spatial == 'on',
+                                 smooth_delta=args.smooth_delta,
+                                 magnitude=args.spatial_passes,
+                                 temporal=args.temporal == 'on')
         w, h = camera.size
         print(f'RealSense delivering {w}x{h} colour, '
               f'{args.depth_width}x{args.depth_height} depth aligned to it '

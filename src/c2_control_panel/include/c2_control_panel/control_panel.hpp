@@ -323,6 +323,18 @@ private:
   QComboBox * depth_show_ = nullptr;     // Live / When the part was chosen
   QComboBox * depth_mode_ = nullptr;     // height above tray / distance
   QDoubleSpinBox * depth_max_ = nullptr;
+  // depth smoothing on the wrist stream (detector depth_* parameters, which
+  // it passes on to webcam_http_server.py /filters)
+  QCheckBox * depth_spatial_ = nullptr;
+  QCheckBox * depth_temporal_ = nullptr;
+  QSpinBox * depth_delta_ = nullptr;
+  QSpinBox * depth_passes_ = nullptr;
+  std::vector<QWidget *> depth_filter_controls_;
+  std::map<std::string, double> depth_filter_values_;   // mutex_: read back
+  bool depth_filter_new_ = false;        // mutex_
+  bool depth_filter_requested_ = false;
+  bool depth_filter_loaded_ = false;
+  void refreshDepthFilters();
 
   // ---- Health tab ----
   QLabel * health_table_ = nullptr;
