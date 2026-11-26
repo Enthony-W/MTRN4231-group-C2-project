@@ -239,7 +239,7 @@ workspace_guard:
   # push an edge of the zone (left/right/top/bottom as seen in webcam 2's
   # picture) out by this many mm on the table, measured with the markers.
   zone_extend_left_mm: 0.0
-  zone_extend_right_mm: 100.0  # covers the front of the bin rack
+  zone_extend_right_mm: 0.0  # covers the front of the bin rack
   zone_extend_top_mm: 0.0
   zone_extend_bottom_mm: 0.0
   zone_marker_size_mm: 70.0  # printed black square side of the zone
