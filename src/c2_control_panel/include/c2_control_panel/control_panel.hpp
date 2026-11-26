@@ -10,6 +10,9 @@
 //  - Tests:   magnet, home, observe tray, locate tray + rack, visit a bin, sort one
 //  - Bins:    which bin ArUco marker each fastener type follows
 //  - Guard:   the workspace guard's picture (debug overlay) and full status
+//  - Depth:   what the wrist depth camera sees (height above the tray), the
+//             part the task manager chose to pick (or would pick next:
+//             nearest the robot) highlighted, and its thickness (washers / nuts)
 //  - Detector: Tony's fastener detector running headless (no window):
 //             start/stop, camera source, detection switches, tuning, status
 //  - Tuning:  task manager settings live (pick heights, magnet, retract), save
@@ -97,6 +100,13 @@ private:
   void restartCameras();
   void setDetectorParam(const rclcpp::Parameter & p);
   void refreshDetector();
+
+  // Depth tab (depth_tab.cpp)
+  QWidget * buildDepthTab();
+  void subscribeDepth();
+  void setDepthView(bool on);
+  void refreshDepth();
+  void setDepthParam(const rclcpp::Parameter & p);
 
   // Tuning / Health / Stats / Planner tabs (extra_tabs.cpp)
   QWidget * buildTuningTab();
@@ -289,8 +299,37 @@ private:
   std::map<std::string, QLabel *> tune_effective_;
   std::vector<QWidget *> tune_controls_;
 
+  // ---- Depth tab: /fastener_detector/depth_image (live, and latched as it
+  // was when the part was chosen), /task_manager/target, ~/thickness ----
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr depth_live_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr depth_chosen_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr pick_target_sub_, thickness_sub_,
+    next_pick_sub_;
+  QImage depth_live_, depth_chosen_;     // mutex_
+  bool depth_live_fresh_ = false;        // mutex_
+  bool depth_chosen_fresh_ = false;      // mutex_
+  rclcpp::Time depth_live_time_{0, 0, RCL_STEADY_TIME};     // mutex_
+  rclcpp::Time depth_chosen_time_{0, 0, RCL_STEADY_TIME};   // mutex_
+  std::string pick_target_;              // mutex_: last /task_manager/target JSON
+  std::string next_pick_;                // mutex_: last /task_manager/next_pick JSON
+  std::string thickness_status_;         // mutex_: last /fastener_detector/thickness JSON
+  rclcpp::Time thickness_time_{0, 0, RCL_STEADY_TIME};      // mutex_
+  bool depth_tab_open_ = false;
+  bool depth_show_chosen_ = false;       // showing the picture at the choice
+  QLabel * depth_pick_ = nullptr;        // banner: chosen part + thickness
+  QLabel * depth_view_ = nullptr;
+  QLabel * depth_info_ = nullptr;
+  QLabel * depth_source_ = nullptr;
+  QComboBox * depth_show_ = nullptr;     // Live / When the part was chosen
+  QComboBox * depth_mode_ = nullptr;     // height above tray / distance
+  QDoubleSpinBox * depth_max_ = nullptr;
+
   // ---- Health tab ----
   QLabel * health_table_ = nullptr;
+  // /controller_watch/status: which UR trajectory controller is active
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr ctrl_watch_sub_;
+  std::string ctrl_watch_;              // mutex_
+  rclcpp::Time ctrl_watch_time_{0, 0, RCL_STEADY_TIME};   // mutex_
   QLabel * health_time_ = nullptr;
   int health_tick_ = 0;
 

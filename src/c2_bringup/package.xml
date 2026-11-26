@@ -11,6 +11,10 @@
 
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>controller_manager_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>actuation</exec_depend>
   <exec_depend>c2_control_panel</exec_depend>
   <exec_depend>fastener_detector</exec_depend>

@@ -539,11 +539,17 @@ class Piece:
     glob: Optional[Tuple[float, float]] = None     # mm
     glob_angle: Optional[float] = None
     px: Tuple[float, float] = (0.0, 0.0)           # camera 1 pixel
+    bbox: Optional[Tuple[int, int, int, int]] = None   # camera 1 box x,y,w,h
+    thickness_mm: Optional[float] = None           # wrist depth (washer/nut)
 
     def to_dict(self) -> dict:
         d = {'label': self.label, 'score': round(self.score, 3),
              'local_mm': [round(self.local[0], 1), round(self.local[1], 1)],
              'pixel': [round(self.px[0], 1), round(self.px[1], 1)]}
+        if self.bbox is not None:
+            d['bbox'] = [int(v) for v in self.bbox]
+        if self.thickness_mm is not None:
+            d['thickness_mm'] = round(float(self.thickness_mm), 2)
         if self.local_angle is not None:
             d['local_angle_deg'] = round(self.local_angle, 1)
         if self.glob is not None:
@@ -569,8 +575,12 @@ def pieces_from_detections(dets, H_local: np.ndarray,
             e1, e2 = b[1] - b[0], b[2] - b[1]
             ax = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
             la = wrap90(math.degrees(math.atan2(ax[1], ax[0])))
+        info = getattr(d, 'info', None) or {}
+        t = info.get('thickness_mm')
         p = Piece(d.label, float(d.score), (float(lx), float(ly)), la,
-                  px=(float(cx), float(cy)))
+                  px=(float(cx), float(cy)),
+                  bbox=tuple(int(v) for v in d.bbox),
+                  thickness_mm=None if t is None else float(t))
         if tray is not None:
             p.glob = tray.to_global(lx, ly)
             if la is not None:

@@ -35,6 +35,7 @@ from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunch
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -167,6 +168,11 @@ def generate_launch_description():
             launch_arguments={'image_topic': '/overhead_camera/image_raw'}.items(),
             condition=IfCondition(guard)),
         include('visualisation', 'visualisation.launch.py'),
+        # writes every controller change (scaled_joint_trajectory_controller
+        # -> joint_trajectory_controller ...) with what could have caused it
+        # to <workspace>/logs/controllers.txt; Health tab shows the active one
+        Node(package='c2_bringup', executable='controller_watch.py',
+             name='controller_watch', output='screen'),
         include('task_manager', 'task_manager.launch.py',
                 use_sim='false', auto_start='false',
                 pick_z=LaunchConfiguration('pick_z'),

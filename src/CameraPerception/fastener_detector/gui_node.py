@@ -94,6 +94,7 @@ from .work_area import WorkAreaFinder, WorkAreaParams, draw_work_area
 from .workspace_guard import draw_guard, guard_from_settings
 from .depth_source import HttpDepthClient
 from .thickness import HEX_BOLT, WASHER, ThicknessParams, verify_detections
+from .depth_view import ViewParams, ViewPart, placeholder, render_depth_view
 from .coordinates import pick_quaternion
 from .locator import PartLocator, TrayLocator, ref_markers_from
 from .coord_files import PIECE_FILE, TRAY_FILE, CoordRecorder, RecorderParams
@@ -283,6 +284,37 @@ class FastenerRosNode(Node):
                 f"depth_source '{src}': only a URL works here (topic: "
                 'fastener_localiser, mode:=nodes) - thickness check off')
         self.pub_thick = self.create_publisher(String, '~/thickness', 10)
+        # ---- depth view for the control panel's Depth tab (depth_view.py):
+        # the wrist depth coloured by height above the tray, every part's
+        # box + thickness, and the part the task manager chose to pick
+        # (/task_manager/target) highlighted - or, while no pick is under
+        # way, the one it would pick next (/task_manager/next_pick: nearest
+        # the robot, the task manager's rule, not this detector's own
+        # screw -> bolt -> washer target). Only drawn while someone looks
+        # (live), plus once per chosen part (latched ~/depth_image/chosen)
+        for name, value in (('depth_view_mode', 'height'),   # | distance
+                            ('depth_view_max_mm', 12.0),
+                            ('depth_view_width', 640),
+                            ('pick_target_topic', '/task_manager/target'),
+                            ('next_pick_topic', '/task_manager/next_pick')):
+            self.declare_parameter(name, value)
+        self.last_depth = (None, 'no depth fetched yet', -1e9)
+        self.pick_target = None          # last /task_manager/target (dict)
+        self.next_pick = None            # last /task_manager/next_pick
+        self._chosen_seq = None          # its seq, once snapshotted
+        self.pub_depth = self.create_publisher(
+            CompressedImage, '~/depth_image/compressed',
+            qos_profile_sensor_data)
+        latched_img = QoSProfile(depth=1,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub_depth_chosen = self.create_publisher(
+            CompressedImage, '~/depth_image/chosen/compressed', latched_img)
+        self.create_subscription(
+            String, str(self.param('pick_target_topic')),
+            self._on_pick_target, latched_img)
+        self.create_subscription(
+            String, str(self.param('next_pick_topic')),
+            self._on_next_pick, latched_img)
         if self.depth_client is not None:
             self.get_logger().info(
                 f'washer / hex bolt checked by thickness (<= '
@@ -395,6 +427,7 @@ class FastenerRosNode(Node):
             return dets
         frame = self.depth_client.fetch()
         why = '' if frame is not None else self.depth_client.error
+        self.last_depth = (frame, why, time.monotonic())
         if frame is None:
             self.get_logger().warn(f'thickness check skipped: {why}',
                                    throttle_duration_sec=5.0)
@@ -402,9 +435,12 @@ class FastenerRosNode(Node):
         out, report = verify_detections(dicts, frame,
                                         [int(shape[1]), int(shape[0])],
                                         self.tparams)
-        for d, o in zip(dets, out):
+        notes = {r['index']: r['note'] for r in report}
+        for i, (d, o) in enumerate(zip(dets, out)):
             if o.get('thickness_mm') is not None:
                 d.info['thickness_mm'] = float(o['thickness_mm'])
+            if i in notes:
+                d.info['thickness_note'] = notes[i]
             if o['label'] != d.label:
                 self.get_logger().info(
                     f'{d.label} at box {list(d.bbox)} is '
@@ -413,6 +449,94 @@ class FastenerRosNode(Node):
         self.pub_thick.publish(String(data=json.dumps(
             {'stamp': time.time(), 'depth': why or 'ok', 'checks': report})))
         return dets
+
+    # ---------------- depth view (control panel Depth tab) ---------------- #
+    def _on_pick_target(self, msg):
+        try:
+            t = json.loads(msg.data)
+        except ValueError:
+            return
+        self.pick_target = t if isinstance(t, dict) else None
+
+    def _on_next_pick(self, msg):
+        try:
+            t = json.loads(msg.data)
+        except ValueError:
+            return
+        self.next_pick = t if isinstance(t, dict) else None
+
+    def _target_for_view(self):
+        """The part the task manager chose (kind 'chosen') or, with no
+        pick under way, the one it would pick next (kind 'next'), with its
+        tray position in mm (only if it is in this detector's tray frame);
+        None if neither."""
+        t = self.pick_target
+        if t and t.get('active'):
+            t = dict(t, kind='chosen')
+        elif self.next_pick and self.next_pick.get('active'):
+            t = dict(self.next_pick, kind='next')
+        else:
+            return None
+        if str(t.get('frame', '')) == str(self.param('tray_frame')) and \
+                t.get('x') is not None and t.get('y') is not None:
+            t['local_mm'] = [float(t['x']) * 1000.0, float(t['y']) * 1000.0]
+        return t
+
+    def publish_depth_view(self, dets, coords, shape):
+        """Camera 1: the depth picture with the parts and the chosen one,
+        on ~/depth_image/compressed (while subscribed) and, the first time
+        the chosen part is found in it, ~/depth_image/chosen/compressed."""
+        target = self._target_for_view()
+        seq = target.get('seq') if target else None
+        live = self.pub_depth.get_subscription_count() > 0
+        want_chosen = target is not None and target['kind'] == 'chosen' \
+            and seq != self._chosen_seq and target.get('local_mm') is not None
+        if not live and not want_chosen:
+            return
+        frame, why, t = self.last_depth
+        if self.depth_client is None:
+            frame, why = None, ('depth_source is off (set it to the wrist '
+                                'stream URL started with --realsense)')
+        elif (frame is None and time.monotonic() - t > 3.0) or \
+                (frame is not None and time.monotonic() - t > 0.5):
+            # a failed fetch is retried every 3 s at most (it can take the
+            # whole HTTP timeout, which would slow the detection down)
+            frame = self.depth_client.fetch()
+            why = '' if frame is not None else self.depth_client.error
+            self.last_depth = (frame, why, time.monotonic())
+        header = Header()
+        header.stamp = self.get_clock().now().to_msg()
+        header.frame_id = 'wrist_depth'
+        if frame is None:
+            if live:
+                self.pub_depth.publish(to_jpeg_msg(
+                    placeholder(why or 'no depth', target=target), header))
+            return
+        pieces = {}
+        for pc in (coords or {}).get('pieces', []) or []:
+            if pc.get('bbox'):
+                pieces[tuple(pc['bbox'])] = pc
+        parts = []
+        for d in dets:
+            if d.label not in CLASS_COLOURS or d.label == 'other':
+                continue
+            pc = pieces.get(tuple(int(v) for v in d.bbox))
+            parts.append(ViewPart(
+                d.label, tuple(d.bbox), d.info.get('thickness_mm'),
+                str(d.info.get('thickness_note', '')),
+                tuple(pc['local_mm']) if pc else None))
+        vp = ViewParams(str(self.param('depth_view_mode')),
+                        float(self.param('depth_view_max_mm')),
+                        int(self.param('depth_view_width')))
+        img, info = render_depth_view(frame, parts, (shape[1], shape[0]),
+                                      target, vp, CLASS_COLOURS,
+                                      self.tparams)
+        msg = to_jpeg_msg(img, header)
+        if live:
+            self.pub_depth.publish(msg)
+        if want_chosen and info['target_index'] is not None:
+            self.pub_depth_chosen.publish(msg)
+            self._chosen_seq = seq
 
     def _pose_msg(self, x_mm, y_mm, z_mm, q):
         msg = PoseStamped()
@@ -505,6 +629,11 @@ class FastenerRosNode(Node):
             det.header = msg.header
             det.id = p['label']
             det.bbox.center = hyp.pose.pose
+            # measured thickness (wrist depth, washers / nuts) as the box
+            # height, metres; 0 = not measured. task_manager passes it on
+            # with its chosen part (/task_manager/target)
+            if p.get('thickness_mm') is not None:
+                det.bbox.size.z = float(p['thickness_mm']) / 1000.0
             det.results.append(hyp)
             msg.detections.append(det)
         self.pub_pieces.publish(msg)
@@ -787,6 +916,13 @@ class Worker(QtCore.QObject):
         except Exception as e:      # never let maths stop the video
             self.ros.get_logger().error(
                 f'camera {self.cam + 1}: coordinates failed: {e}')
+        if self.cam == 0:
+            try:                    # control panel Depth tab
+                self.ros.publish_depth_view(dets, loc.get('coords'),
+                                            frame.shape)
+            except Exception as e:  # never let it stop the detection
+                self.ros.get_logger().error(f'depth view failed: {e}',
+                                            throttle_duration_sec=5.0)
         self._loc = loc
         return dets, markers, (time.perf_counter() - t0) * 1000.0
 

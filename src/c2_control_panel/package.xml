@@ -3,7 +3,7 @@
 <package format="3">
   <name>c2_control_panel</name>
   <version>0.1.0</version>
-  <description>RViz control panel for the C2 fastener sorter: start/stop, live counts, both camera images and per-part tests</description>
+  <description>RViz control panel for the C2 fastener sorter: start/stop, live counts, both camera images, the wrist depth with the chosen part and its thickness, and per-part tests</description>
   <maintainer email="zackamore@gmail.com">Zack Edelman</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

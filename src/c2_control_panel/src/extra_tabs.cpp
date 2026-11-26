@@ -120,6 +120,8 @@ const ExpectedNode EXPECTED_NODES[] = {
    "fastener_detector.launch.py (mode headless) - Detector tab"},
   {"/workspace_guard", "Person / arm in the work area (overhead camera)",
    "only with workspace_guard:=true (the default); see the Guard tab and launch.log"},
+  {"/controller_watch", "Logs every UR controller change to logs/controllers.txt",
+   "lab.launch.py starts it (c2_bringup controller_watch.py)"},
 };
 }  // namespace
 
@@ -705,6 +707,48 @@ void ControlPanel::refreshHealth()
     html += "<tr>" + cell(QString("<b>%1</b>").arg(m.name), colour) + cell(state, colour) +
       cell(m.what, "transparent") + "</tr>";
   }
+  // UR trajectory controller (controller_watch): the real robot should run
+  // scaled_joint_trajectory_controller; NONE is normal while the pendant
+  // program is stopped (controller_stopper)
+  {
+    std::string js;
+    double age = -1.0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      js = ctrl_watch_;
+      if (ctrl_watch_time_.nanoseconds()) {
+        age = (rclcpp::Clock(RCL_STEADY_TIME).now() - ctrl_watch_time_).seconds();
+      }
+    }
+    QString state = "no controller_watch status";
+    const char * colour = "#e0e0e0";
+    QString info = "UR trajectory controller (changes logged to logs/controllers.txt)";
+    if (!js.empty()) {
+      const std::string active = jValue(js, "active_trajectory");
+      const int changes = static_cast<int>(jNumber(js, "changes"));
+      if (jValue(js, "controller_manager_up") != "true") {
+        state = "controller manager not answering";
+        colour = "#ef9a9a";
+      } else if (active == "scaled_joint_trajectory_controller") {
+        state = "scaled (correct)";
+        colour = "#a5d6a7";
+      } else if (active == "NONE") {
+        state = "none active";
+        colour = "#fff59d";
+        info += " - normal while the pendant program is stopped";
+      } else {
+        state = QString::fromStdString(active) + " ACTIVE";
+        colour = "#ef9a9a";
+      }
+      if (changes > 0) {
+        info += QString("<br><i>%1 change(s), last: %2</i>").arg(changes)
+          .arg(QString::fromStdString(jValue(js, "last_change")).toHtmlEscaped());
+      }
+    }
+    (void)age;
+    html += "<tr>" + cell("<b>trajectory controller</b>", colour) + cell(state, colour) +
+      cell(info, "transparent") + "</tr>";
+  }
   html += "</table>";
   health_table_->setText(html);
   health_time_->setText(QString("Checked %1 - %2 missing%3")
@@ -1120,6 +1164,13 @@ void ControlPanel::subscribeExtras()
   tm_params_ = std::make_shared<rclcpp::AsyncParametersClient>(node_, "/task_manager");
   sv_params_ = std::make_shared<rclcpp::AsyncParametersClient>(node_, "/scene_visualiser");
   openPlanFile();
+  ctrl_watch_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/controller_watch/status", rclcpp::QoS(1).transient_local(),
+    [this](std_msgs::msg::String::SharedPtr m) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ctrl_watch_ = m->data;
+      ctrl_watch_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+    });
   events_sub_ = node_->create_subscription<std_msgs::msg::String>(
     "/task_manager/events", rclcpp::QoS(50), [this](std_msgs::msg::String::SharedPtr m) {
       std::lock_guard<std::mutex> lock(mutex_);

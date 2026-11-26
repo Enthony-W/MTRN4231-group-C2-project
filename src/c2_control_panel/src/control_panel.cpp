@@ -57,16 +57,20 @@ constexpr int kLastBinMarker = 28;
 // Nodes whose log lines are shown in the Log tab
 const char * const LOG_NODES[] = {"task_manager", "manipulator", "gripper_bridge",
   "tray_localiser", "scene_visualiser", "fastener_detector", "bin_tag_detector",
-  "workspace_guard"};
+  "workspace_guard", "controller_watch"};
 
 // Preset views for the two camera panes (the topic box still takes any topic)
 struct CameraPreset {const char * name; const char * topic;};
-const CameraPreset CAMERA_PRESETS[2][3] = {
+// "Depth": the wrist RealSense depth coloured near = red .. far = blue, with
+// the detector's last washer / hex bolt thickness checks (fastener_detector)
+const CameraPreset CAMERA_PRESETS[2][4] = {
   {{"Camera 1 - pieces", "/fastener_detector/annotated_image/compressed"},
    {"Wrist - bin markers", "/bin_tag_detector/annotated_image"},
+   {"Wrist - depth (RealSense)", "/fastener_detector/depth_image/compressed"},
    {"Detector camera 2", "/fastener_detector/cam2/annotated_image/compressed"}},
   {{"Overhead - tray + rack", "/overhead_camera/image_raw"},
    {"Workspace guard", "/workspace_guard/annotated_image/compressed"},
+   {"Wrist - depth (RealSense)", "/fastener_detector/depth_image/compressed"},
    {"Detector camera 2", "/fastener_detector/cam2/annotated_image/compressed"}},
 };
 
@@ -278,10 +282,13 @@ ControlPanel::ControlPanel(QWidget * parent)
   tabs->addTab(buildBinsTab(), "Bins");
   tabs->addTab(buildTuningTab(), "Tuning");
   tabs->addTab(buildDetectorTab(), "Detector");
+  auto * depth_tab = buildDepthTab();
+  tabs->addTab(depth_tab, "Depth");
   auto * guard_tab = buildGuardTab();
   tabs->addTab(guard_tab, "Guard");
-  connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, guard_tab](int) {
+  connect(tabs, &QTabWidget::currentChanged, this, [this, tabs, guard_tab, depth_tab](int) {
       setGuardView(tabs->currentWidget() == guard_tab);
+      setDepthView(tabs->currentWidget() == depth_tab);
     });
   tabs->addTab(buildHealthTab(), "Health");
   tabs->addTab(buildStatsTab(), "Stats");
@@ -1313,6 +1320,7 @@ void ControlPanel::subscribe()
   subscribeCamera(0);
   subscribeCamera(1);
   subscribeExtras();
+  subscribeDepth();
 }
 
 void ControlPanel::subscribeCamera(int i)
@@ -1576,6 +1584,7 @@ void ControlPanel::refresh()
 
   refreshDetector();
   refreshGuard();
+  refreshDepth();
   refreshExtras();
 
   for (int i = 0; i < 2; ++i) {

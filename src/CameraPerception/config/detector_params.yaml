@@ -116,6 +116,16 @@ fastener_detector:
     # Thresholds: washer_max_mm, bolt_min_mm, ... (thickness.py defaults,
     # the same values as fastener_localiser above; set them here to change)
     depth_source: "http://localhost:8082"
+    # depth picture for the control panel's Depth tab (depth_view.py), on
+    # ~/depth_image/compressed while subscribed, and latched on
+    # ~/depth_image/chosen/compressed once per part the task manager chose
+    # (/task_manager/target), with that part outlined; with no pick under
+    # way, the part the task manager would pick next (/task_manager/next_pick,
+    # nearest the robot). The outlined piece is the one closest to the task
+    # manager's position, not this detector's own target
+    depth_view_mode: height      # height (above the tray) | distance
+    depth_view_max_mm: 12.0      # height colouring: this high = red
+    depth_view_width: 640        # picture width sent (0 = depth image size)
     yolo_conf: 0.4
     yolo_device: ""          # "" = auto, "cpu", "0" for first GPU
     publish_debug_mask: false

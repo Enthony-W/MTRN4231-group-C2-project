@@ -95,6 +95,12 @@ private:
   {
     std::string label;                      // Type, e.g. "hex_screw"; picks the bin
     geometry_msgs::msg::PoseStamped pose;   // Where to pick it, in base_frame
+    // What the camera reported: its position in the detections' frame (m)
+    // and the thickness the wrist depth measured (washers / nuts; the
+    // detection's bbox.size.z), -1 = not measured
+    std::string seen_frame{};
+    double seen_x{0.0}, seen_y{0.0};
+    double thickness_mm{-1.0};
   };
 
   /// RViz only: a fastener on the simulated tray, in the tray frame.
@@ -312,7 +318,7 @@ private:
    *         the tray has not been located yet.
    */
   std::optional<geometry_msgs::msg::PoseStamped> toBaseFrame(
-    geometry_msgs::msg::PoseStamped pose) const;
+    geometry_msgs::msg::PoseStamped pose, bool quiet = false) const;
 
   /**
    * @brief Chooses the detection closest to the robot base and stores it in
@@ -323,6 +329,17 @@ private:
    * @return False if there is nothing left to pick or it cannot be transformed.
    */
   bool chooseTarget(const Detections & detections);
+  /**
+   * @brief The rule chooseTarget() uses: index of the detection nearest the
+   *        robot base (pick position in base_frame), leaving out given-up
+   *        parts. failed = a detection could not be put in base_frame
+   *        (logged unless quiet). Nothing if no part is left.
+   */
+  std::optional<std::size_t> nearestDetection(
+    const Detections & detections, bool quiet, int & skipped, bool & failed) const;
+  Target targetFrom(
+    const Detections & detections, std::size_t index,
+    const geometry_msgs::msg::PoseStamped & pick_pose) const;
 
   /// Tool-down orientation (base frame) for picking a screw, turned about
   /// the vertical so the wrist camera's long side lies along the screw.
@@ -462,6 +479,22 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr tray_count_pub_;
   rclcpp::Publisher<Detections>::SharedPtr tray_pieces_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr held_pub_;     // /task_manager/held
+  // The part chosen to pick, latched JSON on /task_manager/target (control
+  // panel Depth tab, and the detector highlights it in its depth picture):
+  // {"seq", "active", "status", "label", "thickness_mm" (null = not
+  // measured), "frame", "x", "y" (detections' frame, m), "base": [x, y, z]}.
+  // Sent from event(): "target" = active, picked / sorted / skip / ... = not
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr target_pub_;
+  int target_seq_{0};
+  bool target_active_{false};
+  void publishTarget(bool active, const std::string & status);
+  std::string targetJson(const Target & t, int seq, bool active, const std::string & status) const;
+  // What chooseTarget() would pick from the latest detections while no pick
+  // is under way (same JSON, "status": "next"), latched on
+  // /task_manager/next_pick, sent when it changes
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr next_pick_pub_;
+  std::string next_pick_json_;
+  void publishNextPick();
   rclcpp::TimerBase::SharedPtr status_timer_;
   /// Fastener type -> bin TF frame, from /cell/bin_labels (bin ArUco tags,
   /// else cell_layout.yaml). Overrides place_<type>_frame when present.
@@ -520,6 +553,15 @@ private:
   bool guard_stop_{false};
   rclcpp::Time guard_last_msg_;
   bool paused_{false};
+  // Set when the workspace guard stopped a running sort (a person reached in
+  // and may have moved the tray or the bin rack). At the next point with
+  // nothing on the magnet the task manager goes home, locates the tray and
+  // rack again (overhead camera) and re-reads the bin markers, before picking
+  // again. Parameter rescan_after_guard (default true)
+  bool rescan_after_guard_{false};
+  // That rescan with a part on the magnet (the guard stopped it on the way to
+  // a bin): home, locate, bin markers - all with the magnet ON - then PLACING
+  bool rescan_holding_{false};
 
   /// RViz only: fakes the overhead camera (/locate_tray) and wrist camera.
   bool use_sim_;

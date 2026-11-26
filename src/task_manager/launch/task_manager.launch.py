@@ -126,6 +126,10 @@ def generate_launch_description():
                 "'", LaunchConfiguration('scan_bins'), "' == 'true' or ('",
                 LaunchConfiguration('scan_bins'), "' == 'auto' and '",
                 LaunchConfiguration('use_sim'), "' != 'true')"]), value_type=bool),
+            # after the workspace guard stopped a sort (a person reached in):
+            # go home, locate the tray + rack and read the bin markers again
+            # before the next pick / place (a part on the magnet is held throughout)
+            'rescan_after_guard': True,
             'bin_scan_frame': bin_scan_frame,
             'bin_scan_target': bin_scan_target,
             'bin_scan_tilt_deg': bin_scan_tilt_deg,

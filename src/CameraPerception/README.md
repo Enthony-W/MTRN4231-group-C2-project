@@ -212,6 +212,25 @@ called a washer just because the tray around it is flat.
 * The camera must be at least ~0.2 m from the tray (D435 at 848x480 depth);
   at the observe pose it is ~0.37 m.
 
+### Depth picture (control panel Depth tab)
+
+The detector also draws what the depth sees (`depth_view.py`):
+`/fastener_detector/depth_image/compressed`, only while someone subscribes.
+The depth is coloured by height above the tray (`depth_view_mode: height`,
+0 .. `depth_view_max_mm` = blue .. red; a plane is fitted to the whole
+picture) or by distance; every part's box is drawn with each washer / nut's
+measured thickness. The part the task manager chose
+(`/task_manager/target`, latched JSON: `label`, `thickness_mm`, tray `x`,
+`y` in m, `active`, `status`) is outlined in magenta: the detector piece
+closest to that tray position. While no pick is under way, the part the
+task manager would pick next is outlined instead (`/task_manager/next_pick`,
+same JSON: the task manager's rule, nearest the robot base, not this
+detector's own screw -> bolt -> washer target).
+The first picture it is found in is also sent, latched, on
+`/fastener_detector/depth_image/chosen/compressed`. The thickness reaches
+the task manager as each piece's `bbox.size.z` (m, 0 = not measured) on
+`/fastener_detector/pieces`.
+
 ## Workspace guard (stops the arm when a person reaches in)
 
 Webcam 2 looks down on the cell. The area inside the global ArUco markers is

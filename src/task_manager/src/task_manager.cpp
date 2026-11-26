@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <regex>
 
 #include "tf2/LinearMath/Matrix3x3.h"
@@ -115,7 +116,10 @@ TaskManager::TaskManager()
   const auto topic = declare_parameter(
     "detections_topic", std::string("/fastener_detector/pieces"));
   detections_sub_ = create_subscription<Detections>(
-    topic, 10, [this](Detections::SharedPtr msg) { latest_detections_ = msg; });
+    topic, 10, [this](Detections::SharedPtr msg) {
+      latest_detections_ = msg;
+      if (next_pick_pub_) {publishNextPick();}
+    });
 
   // Bin frames (bin_0 ... from scene_visualiser) and what each bin holds
   // (cell_layout.yaml until the bins' ArUco markers are read, then the bin
@@ -134,6 +138,9 @@ TaskManager::TaskManager()
   // the same camera distance as at the tray observe pose (observe_height +
   // the camera's height above the magnet face, from TF)
   declare_parameter("scan_bins", true);   // false = keep the cell_layout.yaml bins
+  // after the workspace guard stopped a sort: locate the tray + rack and read
+  // the bin markers again before the next pick (a person may have moved them)
+  declare_parameter("rescan_after_guard", true);
   declare_parameter("bin_scan_frame", std::string("bin_rack"));
   declare_parameter("bin_scan_target", std::vector<double>{0.0, 0.0965, 0.2631});
   declare_parameter("bin_scan_tilt_deg", 45.0);
@@ -199,6 +206,10 @@ TaskManager::TaskManager()
     "/task_manager/tray_pieces", rclcpp::QoS(1).transient_local());
   held_pub_ = create_publisher<std_msgs::msg::String>(
     "/task_manager/held", rclcpp::QoS(1).transient_local());
+  target_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/target", rclcpp::QoS(1).transient_local());
+  next_pick_pub_ = create_publisher<std_msgs::msg::String>(
+    "/task_manager/next_pick", rclcpp::QoS(1).transient_local());
   command_srv_ = create_service<TaskCommand>(
     "/task_manager/command",
     [this](const std::shared_ptr<TaskCommand::Request> req,
@@ -267,6 +278,27 @@ void TaskManager::tick()
   if (paused_) {
     paused_ = false;
     event("resumed");
+    const bool sorting = ur5e_state_ != State::READY && ur5e_state_ != State::TESTING;
+    if (sorting && get_parameter("rescan_after_guard").as_bool()) {
+      rescan_after_guard_ = true;
+      RCLCPP_WARN(
+        get_logger(), "Workspace guard stopped the sort: the tray, rack and bins are located "
+        "again before the next pick");
+    }
+    // Over the tray waiting for a picture (nothing on the magnet, no move in
+    // flight): go and locate everything again now. Other states get there at
+    // their next move back to the tray (transitionTo)
+    // On the way to a bin with a part (PLACING, no move in flight): take the
+    // part home and locate everything again first, magnet on throughout.
+    // (A move still in flight: runGoal reads its SAFETY STOP first, which
+    // pauses once more, and this runs at the next resume.)
+    const bool goal_in_flight = goal_future_.valid() || result_future_.valid();
+    if (rescan_after_guard_ && !goal_in_flight &&
+      (ur5e_state_ == State::DETECTING || ur5e_state_ == State::PLACING))
+    {
+      transitionTo(ur5e_state_);
+      return;
+    }
     // Restart the state's timeouts, and only trust camera images taken
     // after the person has left
     state_entered_ = now();
@@ -282,7 +314,7 @@ void TaskManager::tick()
     const int retries = goal_retries_;
     const auto status = home ?
       runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "recovery move (home)",
-              ur5e_state_ == State::PLACING) :
+              ur5e_state_ == State::PLACING || rescan_holding_) :
       GoalStatus::FAILED;
     if (status == GoalStatus::IN_PROGRESS) {
       return;
@@ -337,8 +369,8 @@ void TaskManager::tick()
 void TaskManager::transitionTo(State next)
 {
   // Stop button / single-step tests: only stop where nothing is held
-  const bool safe_stop = next == State::IDLE || next == State::SCANNING_BINS ||
-    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING;
+  const bool safe_stop = !rescan_holding_ && (next == State::IDLE || next == State::SCANNING_BINS ||
+    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING);
   if (stop_requested_ && safe_stop) {
     RCLCPP_INFO(get_logger(), "Stopped by the operator");
     stop_requested_ = false;
@@ -347,7 +379,30 @@ void TaskManager::transitionTo(State next)
     stop_at_.reset();
     next = State::READY;
   }
+  // After a workspace guard stop: at the first point with nothing on the
+  // magnet (going back over the tray), go home, locate the tray + rack and
+  // read the bin markers again first (IDLE -> LOCATING_TRAY -> SCANNING_BINS)
+  // With a part on the magnet (about to place it) the same, holding it:
+  // IDLE -> LOCATING_TRAY -> SCANNING_BINS -> PLACING, magnet on throughout
+  if (rescan_after_guard_ && !stop_at_ &&
+    (next == State::MOVING_TO_TRAY || next == State::DETECTING || next == State::PLACING))
+  {
+    rescan_after_guard_ = false;
+    rescan_holding_ = next == State::PLACING;
+    scan_pending_ = get_parameter("scan_bins").as_bool();
+    tray_located_ = false;
+    RCLCPP_WARN(
+      get_logger(), "After the workspace guard stop: going home%s to locate the tray and rack%s",
+      rescan_holding_ ? (" holding the " + target_.label).c_str() : "",
+      scan_pending_ ? " and read the bin markers again" : "");
+    event(std::string("rescan after guard") + (rescan_holding_ ? " holding " + target_.label : ""));
+    next = State::IDLE;
+  } else if (rescan_holding_ && next == State::PLACING) {
+    rescan_holding_ = false;     // rescanned: place the part as usual
+  }
   if (next == State::READY || next == State::DONE || next == State::ERROR) {
+    rescan_after_guard_ = false;
+    rescan_holding_ = false;
     one_cycle_ = false;
     stop_requested_ = false;
     stop_at_.reset();
@@ -414,7 +469,7 @@ TaskManager::State TaskManager::handleIdle()
   if (!home) {
     return State::ERROR;
   }
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", false)) {
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", rescan_holding_)) {
     case GoalStatus::IN_PROGRESS: return State::IDLE;
     case GoalStatus::SUCCEEDED:   return State::LOCATING_TRAY;
     case GoalStatus::FAILED:      return retryOrError(State::IDLE, "home");
@@ -479,7 +534,7 @@ TaskManager::State TaskManager::handleScanningBins()
 {
   if (!get_parameter("scan_bins").as_bool()) {
     scan_pending_ = false;
-    return State::MOVING_TO_TRAY;
+    return rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY;
   }
 
   // 1. Move so the wrist camera sees every bin's marker
@@ -501,7 +556,7 @@ TaskManager::State TaskManager::handleScanningBins()
         return State::ERROR;
       }
     }
-    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan_pose_, 0.0, "bin scan", false)) {
+    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan_pose_, 0.0, "bin scan", rescan_holding_)) {
       case GoalStatus::IN_PROGRESS:
         return State::SCANNING_BINS;
       case GoalStatus::SUCCEEDED:
@@ -589,7 +644,7 @@ TaskManager::State TaskManager::handleScanningBins()
     RCLCPP_INFO(
       get_logger(), "  %s -> %s (marker %d)", type.c_str(), next[type].c_str(), marker_of_[type]);
   }
-  return finishScan(State::MOVING_TO_TRAY);
+  return finishScan(rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY);
 }
 
 TaskManager::State TaskManager::finishScan(State next)
@@ -721,7 +776,8 @@ TaskManager::State TaskManager::handleLocatingTray()
     observe_pose_.pose.position.x, observe_pose_.pose.position.y,
     observe_pose_.pose.position.z);
   // Start: read the bins' markers before the first pick (the rack is located now)
-  return scan_pending_ ? State::SCANNING_BINS : State::MOVING_TO_TRAY;
+  if (scan_pending_) {return State::SCANNING_BINS;}
+  return rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY;
 }
 
 TaskManager::State TaskManager::handleMovingToTray()
@@ -1081,7 +1137,7 @@ geometry_msgs::msg::Quaternion TaskManager::toolDownAlongTray() const
 }
 
 std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
-  geometry_msgs::msg::PoseStamped pose) const
+  geometry_msgs::msg::PoseStamped pose, bool quiet) const
 {
   if (pose.header.frame_id == base_frame_) {
     return pose;
@@ -1092,13 +1148,16 @@ std::optional<geometry_msgs::msg::PoseStamped> TaskManager::toBaseFrame(
     try {
       return tf_buffer_->transform(pose, base_frame_);
     } catch (const tf2::TransformException & e) {
-      RCLCPP_ERROR(
-        get_logger(), "Cannot transform %s to %s: %s", pose.header.frame_id.c_str(),
-        base_frame_.c_str(), e.what());
+      if (!quiet) {
+        RCLCPP_ERROR(
+          get_logger(), "Cannot transform %s to %s: %s", pose.header.frame_id.c_str(),
+          base_frame_.c_str(), e.what());
+      }
       return std::nullopt;
     }
   }
   if (!tray_located_) {
+    if (quiet) {return std::nullopt;}
     RCLCPP_ERROR(
       get_logger(), "Cannot transform %s to %s%s", pose.header.frame_id.c_str(),
       base_frame_.c_str(), tray_located_ ? "" : ": tray not located yet");
@@ -1169,45 +1228,32 @@ std::optional<geometry_msgs::msg::Quaternion> TaskManager::screwAlignedToolDown(
   return q;
 }
 
-bool TaskManager::chooseTarget(const Detections & detections)
+std::optional<std::size_t> TaskManager::nearestDetection(
+  const Detections & detections, bool quiet, int & skipped, bool & failed) const
 {
   const double skip_radius = get_parameter("skip_radius").as_double();
-  std::optional<Target> best;
+  std::optional<std::size_t> best;
   double best_dist = 0.0;
-  int skipped = 0;
-  for (const auto & detection : detections.detections) {
+  skipped = 0;
+  failed = false;
+  for (std::size_t i = 0; i < detections.detections.size(); ++i) {
+    const auto & detection = detections.detections[i];
     if (detection.results.empty()) {
       continue;
     }
-
-    const std::string & label = detection.results[0].hypothesis.class_id;
-
-    // The cameras only measure where the fastener is on the tray; the pick
-    // height (per type: pick_z_<type>) and tool-down orientation are set
-    // here, in the detection's frame
+    // Where it would be picked, in base: the detection's tray position at
+    // the pick height for its type (orientation does not change the place)
     geometry_msgs::msg::PoseStamped seen;
     seen.header = detections.header;
     seen.pose.position = detection.results[0].pose.pose.position;
-    seen.pose.position.z = pickZFor(label);
-    seen.pose.orientation = toolDownAlongTray();
-
-    auto pick_pose = toBaseFrame(seen);
-    if (!pick_pose) {
-      return false;
+    seen.pose.position.z = pickZFor(detection.results[0].hypothesis.class_id);
+    seen.pose.orientation.w = 1.0;
+    const auto in_base = toBaseFrame(seen, quiet);
+    if (!in_base) {
+      failed = true;
+      return std::nullopt;
     }
-    if (detections.header.frame_id != tray_frame_) {
-      // A frame from TF (e.g. tray_markers, the fastener detector's frame):
-      // plain tool-down in base, the smallest wrist turn from home
-      pick_pose->pose.orientation = toolDown();
-    }
-
-    if (label == "hex_screw" && get_parameter("align_screw_with_camera").as_bool()) {
-      if (const auto q = screwAlignedToolDown(seen.header, detection.results[0].pose.pose)) {
-        pick_pose->pose.orientation = *q;
-      }
-    }
-
-    const auto & p = pick_pose->pose.position;
+    const auto & p = in_base->pose.position;
     const bool given_up = std::any_of(
       skipped_.begin(), skipped_.end(), [&](const geometry_msgs::msg::Point & q) {
         return std::hypot(p.x - q.x, p.y - q.y) < skip_radius;
@@ -1218,17 +1264,104 @@ bool TaskManager::chooseTarget(const Detections & detections)
     }
     const double dist = std::hypot(p.x, p.y);
     if (!best || dist < best_dist) {
-      best = Target{detection.results[0].hypothesis.class_id, *pick_pose};
+      best = i;
       best_dist = dist;
     }
   }
-  if (!best) {
+  return best;
+}
+
+bool TaskManager::chooseTarget(const Detections & detections)
+{
+  int skipped = 0;
+  bool failed = false;
+  const auto index = nearestDetection(detections, false, skipped, failed);
+  if (failed) {
+    return false;
+  }
+  if (!index) {
     RCLCPP_ERROR(
       get_logger(), "No usable detections to pick from (%d skipped as unreachable)", skipped);
     return false;
   }
-  target_ = *best;
+  const auto & detection = detections.detections[*index];
+  const std::string & label = detection.results[0].hypothesis.class_id;
+
+  // The cameras only measure where the fastener is on the tray; the pick
+  // height (per type: pick_z_<type>) and tool-down orientation are set
+  // here, in the detection's frame
+  geometry_msgs::msg::PoseStamped seen;
+  seen.header = detections.header;
+  seen.pose.position = detection.results[0].pose.pose.position;
+  seen.pose.position.z = pickZFor(label);
+  seen.pose.orientation = toolDownAlongTray();
+
+  auto pick_pose = toBaseFrame(seen);
+  if (!pick_pose) {
+    return false;
+  }
+  if (detections.header.frame_id != tray_frame_) {
+    // A frame from TF (e.g. tray_markers, the fastener detector's frame):
+    // plain tool-down in base, the smallest wrist turn from home
+    pick_pose->pose.orientation = toolDown();
+  }
+  if (label == "hex_screw" && get_parameter("align_screw_with_camera").as_bool()) {
+    if (const auto q = screwAlignedToolDown(seen.header, detection.results[0].pose.pose)) {
+      pick_pose->pose.orientation = *q;
+    }
+  }
+  target_ = targetFrom(detections, *index, *pick_pose);
   return true;
+}
+
+TaskManager::Target TaskManager::targetFrom(
+  const Detections & detections, std::size_t index,
+  const geometry_msgs::msg::PoseStamped & pick_pose) const
+{
+  const auto & detection = detections.detections[index];
+  Target t{detection.results[0].hypothesis.class_id, pick_pose};
+  t.seen_frame = detections.header.frame_id;
+  t.seen_x = detection.results[0].pose.pose.position.x;
+  t.seen_y = detection.results[0].pose.pose.position.y;
+  // the detector puts the measured thickness in the box height (m)
+  t.thickness_mm = detection.bbox.size.z > 0.0 ? detection.bbox.size.z * 1000.0 : -1.0;
+  return t;
+}
+
+void TaskManager::publishNextPick()
+{
+  // What DETECTING would choose from the latest detections (the same rule:
+  // nearest the robot base, given-up parts left out), while no pick is
+  // under way. Quiet: no log lines when the tray is not located yet
+  if (!latest_detections_ || target_active_) {
+    return;
+  }
+  int skipped = 0;
+  bool failed = false;
+  const auto index = nearestDetection(*latest_detections_, true, skipped, failed);
+  std::string json;
+  if (failed || !index) {
+    json = std::string("{\"active\": false, \"status\": \"") +
+      (failed ? "tray not located yet" :
+      latest_detections_->detections.empty() ? "no parts seen" : "all parts given up") + "\"}";
+  } else {
+    const auto & d = latest_detections_->detections[*index];
+    geometry_msgs::msg::PoseStamped seen;
+    seen.header = latest_detections_->header;
+    seen.pose.position = d.results[0].pose.pose.position;
+    seen.pose.position.z = pickZFor(d.results[0].hypothesis.class_id);
+    seen.pose.orientation.w = 1.0;
+    const auto in_base = toBaseFrame(seen, true);
+    if (!in_base) {return;}
+    json = targetJson(targetFrom(*latest_detections_, *index, *in_base), 0, true, "next");
+  }
+  if (json == next_pick_json_) {
+    return;     // latched: only send changes
+  }
+  next_pick_json_ = json;
+  std_msgs::msg::String msg;
+  msg.data = json;
+  next_pick_pub_->publish(msg);
 }
 
 rclcpp::Time TaskManager::settledAt() const
@@ -1389,7 +1522,7 @@ void TaskManager::publishStatus()
   // VERIFYING drops it again if camera 1 still sees the part on the tray
   std_msgs::msg::String held;
   if (ur5e_state_ == State::RETURNING || ur5e_state_ == State::VERIFYING ||
-    ur5e_state_ == State::PLACING)
+    ur5e_state_ == State::PLACING || rescan_holding_)
   {
     held.data = target_.label;
   }
@@ -1420,6 +1553,53 @@ void TaskManager::event(const std::string & text)
   std_msgs::msg::String msg;
   msg.data = text;
   event_pub_->publish(msg);
+
+  // /task_manager/target follows the same events
+  const auto starts = [&text](const char * p) {return text.rfind(p, 0) == 0;};
+  if (starts("target ")) {
+    ++target_seq_;
+    publishTarget(true, "chosen");
+  } else if (starts("sorted ")) {
+    publishTarget(false, "sorted");
+  } else if (target_active_) {
+    if (starts("picked ")) {publishTarget(false, "picked - on the magnet");}
+    else if (starts("pick_failed ")) {publishTarget(false, "pick failed");}
+    else if (starts("skip ")) {publishTarget(false, "skipped - cannot be picked");}
+    else if (starts("abort")) {publishTarget(false, "aborted");}
+    else if (starts("error")) {publishTarget(false, "error");}
+    else if (starts("ready") || starts("done")) {publishTarget(false, text);}
+  }
+}
+
+void TaskManager::publishTarget(bool active, const std::string & status)
+{
+  target_active_ = active;
+  std_msgs::msg::String msg;
+  msg.data = targetJson(target_, target_seq_, active, status);
+  target_pub_->publish(msg);
+  if (!active) {
+    next_pick_json_.clear();    // the preview may now point elsewhere
+    publishNextPick();
+  }
+}
+
+std::string TaskManager::targetJson(
+  const Target & t, int seq, bool active, const std::string & status) const
+{
+  const auto & p = t.pose.pose.position;
+  char thick[32] = "null";
+  if (t.thickness_mm >= 0.0) {
+    std::snprintf(thick, sizeof(thick), "%.2f", t.thickness_mm);
+  }
+  char buf[512];
+  std::snprintf(
+    buf, sizeof(buf),
+    "{\"seq\": %d, \"active\": %s, \"status\": \"%s\", \"label\": \"%s\", "
+    "\"thickness_mm\": %s, \"frame\": \"%s\", \"x\": %.4f, \"y\": %.4f, "
+    "\"base\": [%.4f, %.4f, %.4f]}",
+    seq, active ? "true" : "false", status.c_str(), t.label.c_str(), thick,
+    t.seen_frame.c_str(), t.seen_x, t.seen_y, p.x, p.y, p.z);
+  return buf;
 }
 
 void TaskManager::publishSorted()
