@@ -1,63 +1,158 @@
 Panels:
-  - Class: c2_control_panel/ControlPanel
+  - Camera1Topic: /fastener_detector/annotated_image/compressed
+    Class: c2_control_panel/ControlPanel
     Name: C2 Control
-    Camera1Topic: /fastener_detector/annotated_image/compressed
     OverheadTopic: /overhead_camera/image_raw
 Visualization Manager:
   Class: ""
   Displays:
-    - Class: rviz_default_plugins/Grid
-      Name: Grid
+    - Alpha: 0.4000000059604645
+      Cell Size: 0.10000000149011612
+      Class: rviz_default_plugins/Grid
+      Color: 160; 160; 164
       Enabled: true
-      Cell Size: 0.1
+      Line Style:
+        Line Width: 0.029999999329447746
+        Value: Lines
+      Name: Grid
+      Normal Cell Count: 0
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0
+      Plane: XY
       Plane Cell Count: 20
       Reference Frame: base
-      Color: 160; 160; 164
-      Alpha: 0.4
       Value: true
-    - Class: rviz_default_plugins/RobotModel
-      Name: UR5e
-      Enabled: true
+    - Alpha: 1
+      Class: rviz_default_plugins/RobotModel
+      Collision Enabled: false
+      Description File: ""
       Description Source: Topic
       Description Topic:
-        Value: /robot_description
         Depth: 5
         Durability Policy: Transient Local
         History Policy: Keep Last
         Reliability Policy: Reliable
-      Alpha: 1
-      Visual Enabled: true
-      Collision Enabled: false
-      Value: true
-    - Class: rviz_default_plugins/MarkerArray
-      Name: Scene (tool, tray, fasteners, rack, bins, safety planes)
+        Value: /robot_description
       Enabled: true
-      # safety_planes = solid boxes, off so they don't hide the cell;
-      # safety_walls = the same planes as thin see-through walls
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        Link Tree Style: Links in Alphabetic Order
+        base:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        base_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        base_link_inertia:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        flange:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        forearm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ft_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        magnet_tip:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        shoulder_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        tool0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        tool_attachment:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        upper_arm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        world:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        wrist_1_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist_2_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist_3_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist_camera_optical:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+      Mass Properties:
+        Inertia: false
+        Mass: false
+      Name: UR5e
+      TF Prefix: ""
+      Update Interval: 0
+      Value: true
+      Visual Enabled: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Scene (tool, tray, fasteners, rack, bins, safety planes)
       Namespaces:
         bin_labels: true
-        fasteners: true
-        held_fastener: true
         magnet_status: true
         safety_planes: false
         safety_walls: true
         storage_bin: true
         tool_attachment: true
-        unsorted_tray: true
+        tray: true
       Topic:
-        Value: /scene_visualiser/markers
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
+        Value: /scene_visualiser/markers
       Value: true
     - Class: rviz_default_plugins/TF
-      Name: TF (bins, tray_markers, magnet_tip)
       Enabled: false
-      Marker Scale: 0.3
+      Frame Timeout: 15
+      Frames:
+        All Enabled: true
+      Marker Scale: 0.30000001192092896
+      Name: TF (bins, tray_markers, magnet_tip)
       Show Arrows: false
       Show Axes: true
       Show Names: true
+      Tree:
+        {}
+      Update Interval: 0
       Value: false
   Enabled: true
   Global Options:
@@ -79,26 +174,33 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 2.2
+      Distance: 1.9359999895095825
+      Enable Stereo Rendering:
+        Stereo Eye Separation: 0.05999999865889549
+        Stereo Focal Distance: 1
+        Swap Stereo Eyes: false
+        Value: false
       Focal Point:
-        X: -0.4
+        X: -0.4000000059604645
         Y: -0.25
-        Z: 0.1
+        Z: 0.10000000149011612
       Focal Shape Fixed Size: true
-      Focal Shape Size: 0.05
+      Focal Shape Size: 0.05000000074505806
+      Invert Z Axis: false
       Name: Current View
-      Near Clip Distance: 0.01
-      Pitch: 0.55
+      Near Clip Distance: 0.009999999776482582
+      Pitch: 0.550000011920929
       Target Frame: <Fixed Frame>
-      Yaw: 3.75
       Value: Orbit (rviz)
+      Yaw: 3.75
     Saved: ~
 Window Geometry:
   C2 Control:
     collapsed: false
-  Height: 600
-  Width: 1024
-  X: 0
-  Y: 0
+  Height: 1495
   Hide Left Dock: false
   Hide Right Dock: false
+  QMainWindow State: 000000ff00000000fd00000001000000000000021c00000581fc0200000001fb000000140043003200200043006f006e00740072006f006c010000003b000005810000005a00ffffff000007d20000058100000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Width: 2548
+  X: 0
+  Y: 0

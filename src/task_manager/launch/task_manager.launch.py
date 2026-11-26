@@ -170,7 +170,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'pick_z',
-            default_value='0.015',   # measured on the real robot with the magnet
+            default_value='0.013',   # measured on the real robot with the magnet
             description='Pick height (m) above the tray frame = table surface: tray floor + part',
         ),
         DeclareLaunchArgument(

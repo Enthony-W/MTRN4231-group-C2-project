@@ -302,7 +302,12 @@ class WorkspaceGuardNode(Node):
             if stop != self._last_published:
                 log = self.get_logger().warn if stop \
                     else self.get_logger().info
-                log(('STOP: ' if stop else 'CLEAR: ') + reason)
+                # One call per severity: rclpy raises "Logger severity cannot
+                # be changed between calls" if one line logs at two levels
+                if stop:
+                    self.get_logger().warn('STOP: ' + reason)
+                else:
+                    self.get_logger().info('CLEAR: ' + reason)
                 # Loud, easy-to-spot announcement for testing the stop
                 if stop and reason.startswith('ARM IN ZONE'):
                     log('#### HUMAN ARM DETECTED - STOP SIGNAL SENT on '
