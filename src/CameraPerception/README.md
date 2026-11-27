@@ -1,4 +1,5 @@
 ### pip3 install --user opencv-python-headless PyQt5 "numpy<2"
+### pip3 install --user torch transformers pillow   # optional: CLIP labels
 ### colcon build --packages-select fastener_detector
 ### source install/setup.bash
 ### ros2 launch fastener_detector fastener_detector.launch.py
@@ -180,6 +181,53 @@ Tests: `python3 -m pytest test/test_bin_tags.py -q`
   `export CAMERA_PERCEPTION_CONFIG=/path/to/my_settings.yaml`
 * Check what each node will get:
   `python3 -m fastener_detector.settings` (run from this folder)
+
+## Screw, nut or washer? CLIP second opinion
+
+The classical classifier (`classifier.py`) still finds and measures every
+part. CLIP (OpenAI's image/text model, `clip_labeller.py`) then looks at a
+small square picture of each part and says screw, nut or washer. No
+training is needed: CLIP compares each picture with a few written
+descriptions of each type (`PROMPTS` in `clip_labeller.py`).
+
+**CLIP only changes the label, never the geometry.** Each part's outline
+and centre, and a screw's rotated box (its direction, so the pick yaw) and
+head, always come from the edge-based measurements in `classifier.py`. If
+CLIP turns a part into a screw, its box and head are measured from its
+edges the same way (`minAreaRect` of the outline, `_screw_head`). If CLIP
+turns a screw into something else, it loses them.
+
+How each label is decided:
+
+| CLIP says | Result |
+|---|---|
+| a type, at least `clip_min_conf` (0.6) sure | CLIP's label (`info.reason` says so) |
+| a type, less sure | the classical label stands |
+| "not a fastener", sure | kept, or dropped with `clip_drop_non_fasteners: true` |
+| a type, for a blob the rules threw away | kept only at `clip_rescue_min_conf` (0.8) or more |
+
+Every detection's `info` (in `detections_json`) has `clip_label`,
+`clip_conf` and `classical_label`, so you can see where they disagree.
+The thickness check (below) runs after CLIP and still has the last word on
+washer vs hex bolt when the depth gives an answer.
+
+* Install: `pip3 install torch transformers pillow` (the Docker image does
+  this, with CPU-only torch, and pre-downloads the model;
+  `--build-arg INSTALL_CLIP=0` skips it). The first run downloads the model
+  (~600 MB) into `~/.cache/huggingface`. If anything is missing, the
+  detector prints one warning and uses the classical labels.
+* Settings: `clip_*` in the `classifier:` section of
+  `config/camera_perception.yaml`. They are live ROS parameters too:
+  `ros2 param set /fastener_detector clip_enabled false`,
+  `ros2 param set /fastener_detector clip_min_conf 0.7`.
+* Speed: ViT-B/32 on a CPU takes ~30-60 ms per part, and only runs on
+  checks (`detect_every`), not on every frame. `clip_model:
+  openai/clip-vit-large-patch14` is more accurate but ~5x slower; use it
+  with a GPU (`clip_device: "0"`).
+* Off everywhere for one run: `FASTENER_DISABLE_CLIP=1`.
+* Tests: `python3 -m pytest test/test_clip_labeller.py -q` (stand-in model,
+  no torch needed). The other classifier tests run with CLIP off.
+* Not used by the `yolo` backend (a trained YOLO already gives labels).
 
 ## Washer or hex bolt? Checked by thickness (wrist RealSense D435)
 
