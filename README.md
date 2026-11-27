@@ -281,21 +281,26 @@ needs `pyrealsense2` in the Windows Python) and set `depth_source:
 
 ### 3.2 Custom end effector
 
-A DC electromagnet in a 3D-printed, spring-loaded holder on the UR5e tool
-flange, with the Intel RealSense D435 wrist camera mounted beside it. Strength
-is set in software (0-100 % PWM), so the magnet can grip firmly while moving
-and release cleanly into the bin.
+A DC electromagnet in a 3D-printed, spring-loaded (foam) holder on the UR5e
+tool flange, with the Intel RealSense D435 wrist camera mounted beside it.
+Strength is set in software (0-100 % PWM), so the magnet can grip firmly while
+moving and release cleanly into the bin.
 
-![End effector CAD](docs/images/end_effector_cad.png)
+![End effector on the UR5e flange](docs/images/end_effector_tool.png)
+
+![End effector: magnet assembly](docs/images/end_effector_cad.png)
+
+![End effector: section through the magnet holder](docs/images/end_effector_section.png)
 
 **Mechanical design**
 
 | Part | Purpose |
 |---|---|
 | Flange plate + camera mount | Bolts to the UR5e tool flange (`tool0`); carries the RealSense about 100 mm to the side of the magnet, looking along the tool axis, 70 mm above the magnet face |
-| Housing + cover | Holds the magnet holder and the MOSFET driver board; the cover closes it |
-| Spring-loaded magnet holder | The electromagnet sits in a holder that slides in the housing against a spring, so the magnet can give a little when it touches a part or the tray instead of the arm pressing into it; the housing leaves clearance for the holder at full travel |
-| Electromagnet | 12 V DC holding magnet; its face is the tool centre point (`magnet_tip`, 130 mm from the flange) |
+| Housing + side cover | Dovetails onto the flange plate; holds the magnet holder and, in its own pocket on the side, the MOSFET driver board; the side cover closes it |
+| Foam spring | A 12 mm foam block between the housing and the top of the magnet holder |
+| Magnet holder | Carries the electromagnet and slides in the housing: when the magnet touches a part or the tray it can move up about 8 mm, squashing the foam, instead of the arm pressing the part into the tray. This makes picks tolerant of a few mm error in the pick height. The housing leaves clearance for the holder at full travel |
+| Electromagnet | 20 x 15 mm, 12 V DC holding magnet; its face is the tool centre point (`magnet_tip`, 130 mm from the flange) |
 | Wiring | The magnet lead leaves the holder on the side opposite the MOSFET board and crosses the open space to it, so it cannot catch on the holder as it moves |
 
 **Electronics and firmware**
