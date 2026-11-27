@@ -44,7 +44,9 @@ cell an operator can load with a tray of mixed ferrous fasteners, press
    reads the ArUco marker on each bin. The operator has told the system which
    marker each fastener type belongs to, so bins can be swapped freely.
 3. **Classifies** the parts on the tray with the wrist camera (classical
-   OpenCV shape analysis) and chooses the next one to pick.
+   OpenCV shape analysis finds and measures each part from its edges, and
+   OpenAI's CLIP gives a second opinion on whether it is a screw, nut or
+   washer) and chooses the next one to pick.
 4. **Picks** it with the electromagnet, returns above the tray and
    **verifies** the part really left the tray (re-picks if it was dropped).
 5. **Places** it through the front slot of the bin for its type, then repeats
@@ -235,7 +237,7 @@ Two physical cameras do all the sensing:
 |---|---|---|---|
 | Table frame | overhead | ArUco markers 7-10 (DICT_4X4_50) at known positions in the robot base frame act as a ruler | pixel → base-frame mapping |
 | Tray + rack | overhead | Tray corner markers 0-3, rack markers 4, 5, 14, 15; re-located every 0.5 s | `tray` and `bin_rack` TF frames |
-| Parts | wrist | Tray markers give a pixel → tray mapping; parts segmented against the tray floor (local brightness, line removal); contours classified by elongation (screw), hexagonal outline (nut) and see-through centre (washer) | `/fastener_detector/pieces` |
+| Parts | wrist | Tray markers give a pixel → tray mapping; parts segmented against the tray floor (local brightness, line removal); contours classified by elongation (screw), hexagonal outline (nut) and see-through centre (washer); a screw's centre, direction and head come from its edges. CLIP (zero-shot, no training) then checks each part's picture and overrides the label when it is confident, without moving any part | `/fastener_detector/pieces` |
 | Bins | wrist | 25 mm bin markers (IDs 20-28) solved with `solvePnP`; each marker matched to the nearest bin slot in 3D. One depth scale is fitted per picture so an uncalibrated focal length doesn't matter | bin → marker table |
 | Safety | overhead | Background model + skin-colour mask inside the zone bounded by markers 7-10, debounced and latched | `/workspace_guard/stop` |
 

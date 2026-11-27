@@ -201,6 +201,26 @@ classifier:
                            # (also the "Min confidence" box in the GUI)
   show_other: false        # also draw/report blobs that aren't a fastener
 
+  # ---- CLIP second opinion on the label (clip_labeller.py) ----
+  # The rules above still find every part and measure it (outline, a
+  # screw's rotated box / direction and head, from its edges). CLIP only
+  # looks at a picture of each part and says screw, nut or washer. It never
+  # moves a box, so pick positions and screw angles are unchanged.
+  # Needs: pip install torch transformers pillow. Missing -> a warning, and
+  # the classical labels are used. FASTENER_DISABLE_CLIP=1 turns it off.
+  clip_enabled: true
+  clip_model: "openai/clip-vit-base-patch32"  # or a local folder; ViT-L/14
+                           # (openai/clip-vit-large-patch14) is more accurate
+                           # but ~5x slower - use it with a GPU
+  clip_device: ""          # "" = auto (cuda, mps, cpu), "cpu", "0" = 1st GPU
+  clip_min_conf: 0.6       # CLIP's label replaces the classical one only when
+                           # it is at least this sure (0-1)
+  clip_rescue_other: true  # also show CLIP the blobs the rules threw away...
+  clip_rescue_min_conf: 0.8  # ...and keep one if CLIP is this sure it's a part
+  clip_drop_non_fasteners: false  # drop parts CLIP is sure are not fasteners
+  clip_mask_neighbours: true  # blank out other parts in each part's picture
+  clip_crop_pad: 0.2       # margin round each part's picture (x its size)
+
 
 # -------------------------------------------------------------------------
 # workspace_guard: stops the arm when webcam 2 sees a person's arm inside

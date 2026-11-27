@@ -49,7 +49,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from . import settings
+from . import clip_labeller, settings
 
 WASHER = 'washer'
 HEX_BOLT = 'hex_bolt'
@@ -136,6 +136,16 @@ class ClassifierParams:
     # --- output ---
     min_score: float
     show_other: bool
+    # --- CLIP second opinion on the label (clip_labeller.py) ---
+    clip_enabled: bool
+    clip_model: str
+    clip_device: str
+    clip_min_conf: float
+    clip_rescue_other: bool
+    clip_rescue_min_conf: float
+    clip_drop_non_fasteners: bool
+    clip_mask_neighbours: bool
+    clip_crop_pad: float
 
     @classmethod
     def field_names(cls) -> List[str]:
@@ -181,6 +191,7 @@ class FastenerClassifier:
         self._exclude = None
         self._gray = None
         self._tex = None
+        self._keep_other = False
 
     # ------------------------------------------------------------------ #
     # Segmentation
@@ -233,10 +244,17 @@ class FastenerClassifier:
             else None
         if self._exclude is not None:
             bgr = self._paint_over(bgr, exclude)
-        if self.params.mode == 'thread':
-            dets = self._detect_thread(bgr)
-        else:
-            dets = self._detect_shape(bgr)
+        use_clip = self.clip_active
+        # with CLIP, the blobs the shape rules call "other" are kept for now
+        # so CLIP can rescue real parts among them (dropped again below)
+        self._keep_other = use_clip and bool(self.params.clip_rescue_other)
+        try:
+            if self.params.mode == 'thread':
+                dets = self._detect_thread(bgr)
+            else:
+                dets = self._detect_shape(bgr)
+        finally:
+            self._keep_other = False
         if self.params.mode == 'thread':
             for d in dets:
                 if d.label in (HEX_SCREW, HEX_BOLT) and \
@@ -251,7 +269,17 @@ class FastenerClassifier:
                 return exclude[min(h - 1, max(0, int(cy))),
                                min(w - 1, max(0, int(cx)))] == 0
             dets = [d for d in dets if outside(d)]
+        if use_clip:
+            # CLIP only changes labels; contours, screw boxes and heads stay
+            # the edge-based ones measured above
+            dets = clip_labeller.relabel(dets, bgr, self.params, self)
+            dets = [d for d in dets if d.score >= self.params.min_score]
         return dets
+
+    @property
+    def clip_active(self) -> bool:
+        return bool(self.params.clip_enabled) and \
+            not clip_labeller.disabled_by_env()
 
     @staticmethod
     def _paint_over(bgr, exclude):
@@ -440,9 +468,10 @@ class FastenerClassifier:
             if p.ignore_border and b['border']:
                 continue
             det = self._classify_shape(b, diff)
-            if det.label == OTHER and not p.show_other:
+            if det.label == OTHER and not (p.show_other or self._keep_other):
                 continue
-            if det.score < p.min_score:
+            if det.score < p.min_score and \
+                    not (det.label == OTHER and self._keep_other):
                 continue
             detections.append(det)
         detections = self._drop_overlaps(detections)
@@ -1465,9 +1494,10 @@ class FastenerClassifier:
             hole_area = max((cv2.contourArea(c) for c in holes), default=0.0)
 
             det = self._classify(gray, cnt, area, hole_area)
-            if det.label == OTHER and not p.show_other:
+            if det.label == OTHER and not (p.show_other or self._keep_other):
                 continue
-            if det.score < p.min_score:
+            if det.score < p.min_score and \
+                    not (det.label == OTHER and self._keep_other):
                 continue
             detections.append(det)
         return detections

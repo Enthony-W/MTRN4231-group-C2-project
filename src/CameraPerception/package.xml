@@ -25,6 +25,9 @@
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>
+  <!-- optional, not in rosdep: pip3 install torch transformers pillow
+       (CLIP labels, clip_labeller.py; without them the classical labels
+       are used) -->
 
   <test_depend>python3-pytest</test_depend>
 
