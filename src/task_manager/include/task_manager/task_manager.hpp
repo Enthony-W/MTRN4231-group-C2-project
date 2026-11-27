@@ -520,6 +520,15 @@ private:
   bool guard_stop_{false};
   rclcpp::Time guard_last_msg_;
   bool paused_{false};
+  // Set when the workspace guard stopped a running sort (a person reached in
+  // and may have moved the tray or the bin rack). At the next point with
+  // nothing on the magnet the task manager goes home, locates the tray and
+  // rack again (overhead camera) and re-reads the bin markers, before picking
+  // again. Parameter rescan_after_guard (default true)
+  bool rescan_after_guard_{false};
+  // That rescan with a part on the magnet (the guard stopped it on the way to
+  // a bin): home, locate, bin markers - all with the magnet ON - then PLACING
+  bool rescan_holding_{false};
 
   /// RViz only: fakes the overhead camera (/locate_tray) and wrist camera.
   bool use_sim_;

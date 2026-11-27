@@ -134,6 +134,9 @@ TaskManager::TaskManager()
   // the same camera distance as at the tray observe pose (observe_height +
   // the camera's height above the magnet face, from TF)
   declare_parameter("scan_bins", true);   // false = keep the cell_layout.yaml bins
+  // after the workspace guard stopped a sort: locate the tray + rack and read
+  // the bin markers again before the next pick (a person may have moved them)
+  declare_parameter("rescan_after_guard", true);
   declare_parameter("bin_scan_frame", std::string("bin_rack"));
   declare_parameter("bin_scan_target", std::vector<double>{0.0, 0.0965, 0.2631});
   declare_parameter("bin_scan_tilt_deg", 45.0);
@@ -267,6 +270,27 @@ void TaskManager::tick()
   if (paused_) {
     paused_ = false;
     event("resumed");
+    const bool sorting = ur5e_state_ != State::READY && ur5e_state_ != State::TESTING;
+    if (sorting && get_parameter("rescan_after_guard").as_bool()) {
+      rescan_after_guard_ = true;
+      RCLCPP_WARN(
+        get_logger(), "Workspace guard stopped the sort: the tray, rack and bins are located "
+        "again before the next pick");
+    }
+    // Over the tray waiting for a picture (nothing on the magnet, no move in
+    // flight): go and locate everything again now. Other states get there at
+    // their next move back to the tray (transitionTo)
+    // On the way to a bin with a part (PLACING, no move in flight): take the
+    // part home and locate everything again first, magnet on throughout.
+    // (A move still in flight: runGoal reads its SAFETY STOP first, which
+    // pauses once more, and this runs at the next resume.)
+    const bool goal_in_flight = goal_future_.valid() || result_future_.valid();
+    if (rescan_after_guard_ && !goal_in_flight &&
+      (ur5e_state_ == State::DETECTING || ur5e_state_ == State::PLACING))
+    {
+      transitionTo(ur5e_state_);
+      return;
+    }
     // Restart the state's timeouts, and only trust camera images taken
     // after the person has left
     state_entered_ = now();
@@ -282,7 +306,7 @@ void TaskManager::tick()
     const int retries = goal_retries_;
     const auto status = home ?
       runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "recovery move (home)",
-              ur5e_state_ == State::PLACING) :
+              ur5e_state_ == State::PLACING || rescan_holding_) :
       GoalStatus::FAILED;
     if (status == GoalStatus::IN_PROGRESS) {
       return;
@@ -337,8 +361,8 @@ void TaskManager::tick()
 void TaskManager::transitionTo(State next)
 {
   // Stop button / single-step tests: only stop where nothing is held
-  const bool safe_stop = next == State::IDLE || next == State::SCANNING_BINS ||
-    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING;
+  const bool safe_stop = !rescan_holding_ && (next == State::IDLE || next == State::SCANNING_BINS ||
+    next == State::LOCATING_TRAY || next == State::MOVING_TO_TRAY || next == State::DETECTING);
   if (stop_requested_ && safe_stop) {
     RCLCPP_INFO(get_logger(), "Stopped by the operator");
     stop_requested_ = false;
@@ -347,7 +371,30 @@ void TaskManager::transitionTo(State next)
     stop_at_.reset();
     next = State::READY;
   }
+  // After a workspace guard stop: at the first point with nothing on the
+  // magnet (going back over the tray), go home, locate the tray + rack and
+  // read the bin markers again first (IDLE -> LOCATING_TRAY -> SCANNING_BINS)
+  // With a part on the magnet (about to place it) the same, holding it:
+  // IDLE -> LOCATING_TRAY -> SCANNING_BINS -> PLACING, magnet on throughout
+  if (rescan_after_guard_ && !stop_at_ &&
+    (next == State::MOVING_TO_TRAY || next == State::DETECTING || next == State::PLACING))
+  {
+    rescan_after_guard_ = false;
+    rescan_holding_ = next == State::PLACING;
+    scan_pending_ = get_parameter("scan_bins").as_bool();
+    tray_located_ = false;
+    RCLCPP_WARN(
+      get_logger(), "After the workspace guard stop: going home%s to locate the tray and rack%s",
+      rescan_holding_ ? (" holding the " + target_.label).c_str() : "",
+      scan_pending_ ? " and read the bin markers again" : "");
+    event(std::string("rescan after guard") + (rescan_holding_ ? " holding " + target_.label : ""));
+    next = State::IDLE;
+  } else if (rescan_holding_ && next == State::PLACING) {
+    rescan_holding_ = false;     // rescanned: place the part as usual
+  }
   if (next == State::READY || next == State::DONE || next == State::ERROR) {
+    rescan_after_guard_ = false;
+    rescan_holding_ = false;
     one_cycle_ = false;
     stop_requested_ = false;
     stop_at_.reset();
@@ -414,7 +461,7 @@ TaskManager::State TaskManager::handleIdle()
   if (!home) {
     return State::ERROR;
   }
-  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", false)) {
+  switch (runGoal(Manipulate::Goal::PURE_MOVE, *home, 0.0, "home", rescan_holding_)) {
     case GoalStatus::IN_PROGRESS: return State::IDLE;
     case GoalStatus::SUCCEEDED:   return State::LOCATING_TRAY;
     case GoalStatus::FAILED:      return retryOrError(State::IDLE, "home");
@@ -479,7 +526,7 @@ TaskManager::State TaskManager::handleScanningBins()
 {
   if (!get_parameter("scan_bins").as_bool()) {
     scan_pending_ = false;
-    return State::MOVING_TO_TRAY;
+    return rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY;
   }
 
   // 1. Move so the wrist camera sees every bin's marker
@@ -501,7 +548,7 @@ TaskManager::State TaskManager::handleScanningBins()
         return State::ERROR;
       }
     }
-    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan_pose_, 0.0, "bin scan", false)) {
+    switch (runGoal(Manipulate::Goal::PURE_MOVE, *scan_pose_, 0.0, "bin scan", rescan_holding_)) {
       case GoalStatus::IN_PROGRESS:
         return State::SCANNING_BINS;
       case GoalStatus::SUCCEEDED:
@@ -589,7 +636,7 @@ TaskManager::State TaskManager::handleScanningBins()
     RCLCPP_INFO(
       get_logger(), "  %s -> %s (marker %d)", type.c_str(), next[type].c_str(), marker_of_[type]);
   }
-  return finishScan(State::MOVING_TO_TRAY);
+  return finishScan(rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY);
 }
 
 TaskManager::State TaskManager::finishScan(State next)
@@ -721,7 +768,8 @@ TaskManager::State TaskManager::handleLocatingTray()
     observe_pose_.pose.position.x, observe_pose_.pose.position.y,
     observe_pose_.pose.position.z);
   // Start: read the bins' markers before the first pick (the rack is located now)
-  return scan_pending_ ? State::SCANNING_BINS : State::MOVING_TO_TRAY;
+  if (scan_pending_) {return State::SCANNING_BINS;}
+  return rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY;
 }
 
 TaskManager::State TaskManager::handleMovingToTray()
@@ -1389,7 +1437,7 @@ void TaskManager::publishStatus()
   // VERIFYING drops it again if camera 1 still sees the part on the tray
   std_msgs::msg::String held;
   if (ur5e_state_ == State::RETURNING || ur5e_state_ == State::VERIFYING ||
-    ur5e_state_ == State::PLACING)
+    ur5e_state_ == State::PLACING || rescan_holding_)
   {
     held.data = target_.label;
   }
