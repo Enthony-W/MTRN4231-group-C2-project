@@ -50,7 +50,8 @@ namespace c2_control_panel
 namespace
 {
 const char * const TYPES[] = {"hex_screw", "hex_bolt", "washer"};
-const char * const TYPE_NAMES[] = {"Screws (hex_screw)", "Bolts (hex_bolt)", "Washers"};
+// What people call them: the detector's "hex_screw" is a bolt, "hex_bolt" a nut
+const char * const TYPE_NAMES[] = {"Bolts (hex_screw)", "Nuts (hex_bolt)", "Washers"};
 // The bins' ArUco markers (DICT_4X4_50, one per bin)
 constexpr int kFirstBinMarker = 20;
 constexpr int kLastBinMarker = 28;
@@ -555,7 +556,7 @@ QWidget * ControlPanel::buildDetectorTab()
   auto * v = new QVBoxLayout(w);
   auto * note = new QLabel(
     "Tony's fastener detector runs in the background, no window. Camera 1 (wrist) "
-    "finds the screws, bolts and washers on the tray and publishes "
+    "finds the bolts, nuts and washers on the tray and publishes "
     "/fastener_detector/pieces for the task manager; camera 2 can run at the same "
     "time (as his '2nd webcam'). Pictures: Cameras tab ('Camera 1 - pieces', "
     "'Detector camera 2'). Settings change live and last until the detector "
@@ -637,7 +638,7 @@ QWidget * ControlPanel::buildDetectorTab()
   det_rect_->setToolTip(
     "Finds the white sheet and only looks for parts inside it.\n"
     "No rectangle in view = no parts counted");
-  det_cam2_parts_ = new QCheckBox("Camera 2: look for screws / bolts / washers");
+  det_cam2_parts_ = new QCheckBox("Camera 2: look for bolts / nuts / washers");
   det_cam2_parts_->setToolTip("Off = camera 2 only looks for ArUco markers");
   det_cam2_rect_ = new QCheckBox("Camera 2: only inside the white rectangle");
   det_pale_ = new QCheckBox("Find pale washers (both cameras)");
@@ -672,7 +673,7 @@ QWidget * ControlPanel::buildDetectorTab()
   det_score_->setSingleStep(0.05);
   det_score_->setDecimals(2);
   det_score_->setToolTip(
-    "Hide detections scoring below this. Screws/bolts 0.6-1.0 (0.4 if no thread\n"
+    "Hide detections scoring below this. Bolts/nuts 0.6-1.0 (0.4 if no thread\n"
     "was seen), washers 0.5-1.0, top-view hex heads 0.5");
   det_smooth_ = new QSpinBox();
   det_smooth_->setRange(1, 30);

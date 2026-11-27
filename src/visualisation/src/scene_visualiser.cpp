@@ -515,6 +515,16 @@ private:
 
   static std::string bin_frame(int i) {return "bin_" + std::to_string(i);}
 
+  /// The text shown over a bin in RViz. The labels themselves keep the
+  /// detector's names: "hex_screw" is bolts, "hex_bolt" is nuts.
+  static std::string bin_text(const std::string & type)
+  {
+    if (type == "hex_screw") {return "Bolts";}
+    if (type == "hex_bolt") {return "Nuts";}
+    if (type == "washer") {return "Washers";}
+    return type;
+  }
+
   // bin_rack frame expressed in the OBJ (storage_bin_assembly) frame
   static tf2::Transform rack_in_obj()
   {
@@ -848,7 +858,7 @@ private:
         text.pose.orientation.w = 1.0;
         text.scale.z = 0.018;
         const bool used = !labels_[i].empty();
-        text.text = used ? labels_[i] : bin_frame(i);
+        text.text = used ? bin_text(labels_[i]) : bin_frame(i);
         text.color.r = from_tag_[i] ? 0.0 : (used ? 1.0 : 0.6);
         text.color.g = used ? (from_tag_[i] ? 0.8 : 1.0) : 0.6;
         text.color.b = from_tag_[i] ? 0.0 : (used ? 1.0 : 0.6);

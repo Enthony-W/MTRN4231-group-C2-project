@@ -15,6 +15,16 @@ namespace
 {
 const char * const FASTENER_TYPES[] = {"hex_screw", "hex_bolt", "washer"};
 
+/// What a type is called in log messages. The code, the events and the
+/// other nodes keep the detector's names: "hex_screw" is a bolt and
+/// "hex_bolt" is a nut. Any other type is shown as it is.
+std::string typeName(const std::string & type)
+{
+  if (type == "hex_screw") {return "bolt";}
+  if (type == "hex_bolt") {return "nut";}
+  return type;
+}
+
 /// Quaternion that points the tool straight down in the frame it is used in.
 geometry_msgs::msg::Quaternion toolDown()
 {
@@ -385,7 +395,7 @@ void TaskManager::transitionTo(State next)
     tray_located_ = false;
     RCLCPP_WARN(
       get_logger(), "After the workspace guard stop: going home%s to locate the tray and rack%s",
-      rescan_holding_ ? (" holding the " + target_.label).c_str() : "",
+      rescan_holding_ ? (" holding the " + typeName(target_.label)).c_str() : "",
       scan_pending_ ? " and read the bin markers again" : "");
     event(std::string("rescan after guard") + (rescan_holding_ ? " holding " + target_.label : ""));
     next = State::IDLE;
@@ -629,7 +639,7 @@ TaskManager::State TaskManager::handleScanningBins()
     const auto id = marker_of_.find(type);
     const auto bin = id == marker_of_.end() ? bin_of_marker.end() : bin_of_marker.find(id->second);
     if (bin == bin_of_marker.end()) {
-      missing += (missing.empty() ? "" : ", ") + type + " (marker " +
+      missing += (missing.empty() ? "" : ", ") + typeName(type) + " (" + type + ", marker " +
         (id == marker_of_.end() ? std::string("none set") : std::to_string(id->second)) + ")";
     } else {
       next[type] = bin->second;
@@ -645,7 +655,8 @@ TaskManager::State TaskManager::handleScanningBins()
   have_bin_labels_ = true;
   for (const std::string type : FASTENER_TYPES) {
     RCLCPP_INFO(
-      get_logger(), "  %s -> %s (marker %d)", type.c_str(), next[type].c_str(), marker_of_[type]);
+      get_logger(), "  %s (%s) -> %s (marker %d)", typeName(type).c_str(), type.c_str(),
+      next[type].c_str(), marker_of_[type]);
   }
   return finishScan(rescan_holding_ ? State::PLACING : State::MOVING_TO_TRAY);
 }
@@ -820,7 +831,7 @@ TaskManager::State TaskManager::handleDetecting()
   }
   event("target " + target_.label);
   RCLCPP_INFO(
-    get_logger(), "Picking %s at (%.3f, %.3f, %.3f)", target_.label.c_str(),
+    get_logger(), "Picking %s at (%.3f, %.3f, %.3f)", typeName(target_.label).c_str(),
     target_.pose.pose.position.x, target_.pose.pose.position.y, target_.pose.pose.position.z);
   return State::PICKING;
 }
@@ -850,13 +861,15 @@ TaskManager::State TaskManager::handlePicking()
         RCLCPP_ERROR(
           get_logger(), "The robot did not carry out the pick of %s at (%.3f, %.3f): not "
           "skipping it. Check the pendant program is running (Play), then Start",
-          target_.label.c_str(), target_.pose.pose.position.x, target_.pose.pose.position.y);
+          typeName(target_.label).c_str(), target_.pose.pose.position.x,
+          target_.pose.pose.position.y);
         return State::ERROR;
       }
       // Out of retries because it could not be planned: usually out of reach
       // or blocked. Leave this part and choose another from the observe pose
       RCLCPP_WARN(
-        get_logger(), "Cannot pick %s at (%.3f, %.3f), skipping it", target_.label.c_str(),
+        get_logger(), "Cannot pick %s at (%.3f, %.3f), skipping it",
+        typeName(target_.label).c_str(),
         target_.pose.pose.position.x, target_.pose.pose.position.y);
       skipped_.push_back(target_.pose.pose.position);
       event("skip " + target_.label);
@@ -923,13 +936,14 @@ TaskManager::State TaskManager::handlePuttingBack()
     case GoalStatus::IN_PROGRESS:
       return State::PLACING;
     case GoalStatus::SUCCEEDED:
-      RCLCPP_INFO(get_logger(), "Put the %s back on the tray (pick test)", target_.label.c_str());
+      RCLCPP_INFO(
+        get_logger(), "Put the %s back on the tray (pick test)", typeName(target_.label).c_str());
       return State::READY;
     case GoalStatus::FAILED:
       if (last_goal_error_.rfind("Linear retract failed", 0) == 0) {
         // Already released on the tray: don't place again, just get out
-        RCLCPP_WARN(get_logger(), "%s put back, but the retract failed: going home",
-          target_.label.c_str());
+        RCLCPP_WARN(get_logger(), "The %s is put back, but the retract failed: going home",
+          typeName(target_.label).c_str());
         const auto home = poseFromParams("home");
         if (home) {
           test_pose_ = *home;
@@ -958,7 +972,7 @@ TaskManager::State TaskManager::handlePlacing()
   if (have_bin_labels_ && tagged == bin_for_type_.end()) {
     RCLCPP_ERROR(
       get_logger(), "No bin for %s (its marker was not in the last bin scan) - "
-      "the part is still on the magnet", target_.label.c_str());
+      "the part is still on the magnet", typeName(target_.label).c_str());
     return State::ERROR;
   }
   if (bin && tagged != bin_for_type_.end()) {
@@ -974,7 +988,7 @@ TaskManager::State TaskManager::handlePlacing()
   }
   if (!goal_future_.valid() && !result_future_.valid()) {
     RCLCPP_INFO(
-      get_logger(), "Placing %s in %s", target_.label.c_str(),
+      get_logger(), "Placing %s in %s", typeName(target_.label).c_str(),
       tagged != bin_for_type_.end() ? tagged->second.c_str() :
       get_parameter("place_" + target_.label + "_frame").as_string().c_str());
     event("place " + target_.label + " in " + (tagged != bin_for_type_.end() ? tagged->second :
@@ -990,7 +1004,8 @@ TaskManager::State TaskManager::handlePlacing()
       event("sorted " + target_.label);
       publishSorted();
       if (one_cycle_) {
-        RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+        RCLCPP_INFO(
+          get_logger(), "Sorted one %s (sort_one test)", typeName(target_.label).c_str());
         return State::READY;
       }
       return State::MOVING_TO_TRAY;
@@ -1003,11 +1018,12 @@ TaskManager::State TaskManager::handlePlacing()
         event("sorted " + target_.label);
         publishSorted();
         RCLCPP_WARN(
-          get_logger(), "%s placed, but the retract failed: backing out via home",
-          target_.label.c_str());
+          get_logger(), "The %s is placed, but the retract failed: backing out via home",
+          typeName(target_.label).c_str());
         const auto home = poseFromParams("home");
         if (one_cycle_ && home) {
-          RCLCPP_INFO(get_logger(), "Sorted one %s (sort_one test)", target_.label.c_str());
+          RCLCPP_INFO(
+            get_logger(), "Sorted one %s (sort_one test)", typeName(target_.label).c_str());
           test_pose_ = *home;
           test_name_ = "home (after a failed retract)";
           return State::TESTING;
@@ -1236,7 +1252,7 @@ std::optional<geometry_msgs::msg::Quaternion> TaskManager::screwAlignedToolDown(
   q.z = 0.0;
   q.w = 0.0;
   RCLCPP_INFO(
-    get_logger(), "Screw at %.0f deg (base): wrist turned %.0f deg so the camera lies along it",
+    get_logger(), "Bolt at %.0f deg (base): wrist turned %.0f deg so the camera lies along it",
     screw_yaw * 180.0 / M_PI, turn * 180.0 / M_PI);
   return q;
 }
