@@ -82,10 +82,10 @@ fastener_localiser:
     # <= washer_max_mm -> washer, >= bolt_min_mm -> hex bolt, whatever the
     # colour classifier said; in between / no depth -> colour label kept.
     # Results on /fastener_localiser/thickness (JSON).
-    depth_source: "http://localhost:8082"   # Windows: fastenercam started
-                             # with --realsense (serves /depth). "topic" =
+    depth_source: ""         # off: depth camera not used (colour label only).
+                             # "http://localhost:8082" = Windows fastenercam
+                             # started with --realsense (serves /depth). "topic" =
                              # realsense2_camera (align_depth.enable:=true).
-                             # "" = off
     depth_topic: /camera/camera/aligned_depth_to_color/image_raw
     depth_info_topic: /camera/camera/aligned_depth_to_color/camera_info
     depth_scale_m: 0.001     # topic: metres per 16UC1 unit (driver: mm)
@@ -115,7 +115,7 @@ fastener_detector:
     # URL of the Windows stream started with --realsense; "" = off.
     # Thresholds: washer_max_mm, bolt_min_mm, ... (thickness.py defaults,
     # the same values as fastener_localiser above; set them here to change)
-    depth_source: "http://localhost:8082"
+    depth_source: ""         # off: depth camera not used; "http://localhost:8082" = on
     yolo_conf: 0.4
     yolo_device: ""          # "" = auto, "cpu", "0" for first GPU
     publish_debug_mask: false

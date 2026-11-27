@@ -34,7 +34,10 @@ STREAMS=("LifeCam:8081" "RGB Module RGB:8082")         # part of the camera's na
 # thickness check) when started with --realsense (needs pyrealsense2 in the
 # Windows Python). If that fails it falls back to DirectShow: colour only,
 # the thickness check is then skipped. REALSENSE_PORT= (empty) = never try.
-REALSENSE_PORT=${REALSENSE_PORT-8082}
+# Depth is not used (detector_params.yaml depth_source ""), so by default the
+# wrist camera starts as a colour camera straight away; REALSENSE_PORT=8082
+# bash scripts/start_detector.sh = try the RealSense with depth again
+REALSENSE_PORT=${REALSENSE_PORT-}
 WAIT_S=45                                              # opening a camera can take a while
 LOG_DIR=~/.ros/log
 PID_FILE=~/.ros/c2_camera_streams.pid                  # for Restart cameras (SIGUSR1)
