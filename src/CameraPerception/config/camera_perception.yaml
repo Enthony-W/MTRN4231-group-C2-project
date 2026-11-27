@@ -212,6 +212,11 @@ classifier:
   clip_model: "openai/clip-vit-base-patch32"  # or a local folder; ViT-L/14
                            # (openai/clip-vit-large-patch14) is more accurate
                            # but ~5x slower - use it with a GPU
+  clip_head: "clip_fastener_head.npz"  # trained screw / nut / washer
+                           # classifier (tools/train_clip_head.py), in this
+                           # config folder or a full path; "" = written
+                           # descriptions only. Not a fastener ('other') is
+                           # still decided by the descriptions.
   clip_device: ""          # "" = auto (cuda, mps, cpu), "cpu", "0" = 1st GPU
   clip_min_conf: 0.6       # CLIP's label replaces the classical one only when
                            # it is at least this sure (0-1)

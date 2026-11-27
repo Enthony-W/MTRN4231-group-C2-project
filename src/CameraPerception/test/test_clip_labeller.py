@@ -231,3 +231,105 @@ def test_env_switch_turns_clip_off(monkeypatch):
     monkeypatch.delenv(clip_labeller.DISABLE_ENV)
     assert FastenerClassifier(params(clip_enabled=True)).clip_active
     assert not FastenerClassifier(params(clip_enabled=False)).clip_active
+
+
+# ---------------------------------------------------------------------- #
+# Trained head (classifier.clip_head, tools/train_clip_head.py). A bare
+# ClipModel with a made-up 4-number "fingerprint" space, so no download:
+# text side: screw, nut, washer, other = the 4 axes.
+SCREW_AX, NUT_AX, WASHER_AX, OTHER_AX = np.eye(4)
+
+
+def bare_model(torch, look):
+    """ClipModel whose picture side gives every crop the fingerprint `look`."""
+    import threading
+    m = clip_labeller.ClipModel.__new__(clip_labeller.ClipModel)
+    m.torch, m.name, m.device, m.scale = torch, 'fake-clip', 'cpu', 100.0
+    m.labels, m.lock, m.head = list(LABELS), threading.Lock(), None
+    m.text = torch.tensor(np.eye(4), dtype=torch.float32)
+    feat = torch.tensor(look / np.linalg.norm(look), dtype=torch.float32)
+    m.proc = lambda images, return_tensors: {
+        'pixel_values': torch.zeros(len(images), 1)}
+
+    class Vision:
+        def get_image_features(self, pixel_values):
+            return feat.repeat(pixel_values.shape[0], 1)
+    m.model = Vision()
+    return m
+
+
+def save_head(path, W, labels=(HEX_SCREW, HEX_BOLT, WASHER),
+              clip_model='fake-clip'):
+    np.savez(path, W=np.asarray(W, np.float32),
+             b=np.zeros(len(W), np.float32), labels=np.array(labels),
+             scale=np.float32(30.0), clip_model=np.array(clip_model),
+             examples=np.array([1] * len(W)))
+    return str(path)
+
+
+# this head calls whatever the text side calls a washer a nut
+NUT_FOR_WASHER = [SCREW_AX, WASHER_AX, NUT_AX]
+
+
+def test_head_decides_the_type(tmp_path):
+    torch = pytest.importorskip('torch')
+    m = bare_model(torch, WASHER_AX + 0.3 * OTHER_AX)
+    text_only = m.probs([np.zeros((8, 8, 3), np.uint8)])[0]
+    assert LABELS[int(np.argmax(text_only))] == WASHER
+    m.head = m._load_head(save_head(tmp_path / 'h.npz', NUT_FOR_WASHER))
+    p = m.probs([np.zeros((8, 8, 3), np.uint8)] * 2)
+    assert p.shape == (2, 4)
+    assert [LABELS[i] for i in p.argmax(1)] == [HEX_BOLT, HEX_BOLT]
+    assert np.allclose(p.sum(1), 1.0, atol=1e-5)
+    # 'not a fastener' is still the written descriptions' answer
+    assert p[0, LABELS.index(OTHER)] == pytest.approx(
+        text_only[LABELS.index(OTHER)], abs=1e-6)
+
+
+def test_head_does_not_rescue_what_text_calls_other(tmp_path):
+    torch = pytest.importorskip('torch')
+    m = bare_model(torch, OTHER_AX + 0.2 * WASHER_AX)
+    m.head = m._load_head(save_head(tmp_path / 'h.npz', NUT_FOR_WASHER))
+    p = m.probs([np.zeros((8, 8, 3), np.uint8)])[0]
+    assert LABELS[int(np.argmax(p))] == OTHER
+    assert p[LABELS.index(OTHER)] > 0.99
+
+
+@pytest.mark.parametrize('kw, why', [
+    (dict(clip_model='openai/clip-vit-large-patch14'), 'trained for'),
+    (dict(W=np.eye(3, 5)), 'expected'),
+    (dict(W=np.eye(3, 4), labels=(HEX_SCREW, HEX_BOLT, OTHER)), 'not fastener'),
+])
+def test_unsuitable_head_is_refused(tmp_path, kw, why):
+    torch = pytest.importorskip('torch')
+    m = bare_model(torch, WASHER_AX)
+    W = kw.pop('W', np.eye(3, 4))
+    with pytest.raises(ValueError, match=why):
+        m._load_head(save_head(tmp_path / 'h.npz', W, **kw))
+
+
+def test_head_path_is_in_the_config_folder():
+    from fastener_detector import settings
+    assert clip_labeller.head_path('') == ''
+    assert clip_labeller.head_path('h.npz') == \
+        str(settings.config_path().parent / 'h.npz')
+    assert clip_labeller.head_path('/x/h.npz') == '/x/h.npz'
+    assert clip_labeller.head_path('~/h.npz') == os.path.expanduser('~/h.npz')
+
+
+def test_shipped_head_matches_the_config():
+    """classifier.clip_head points at a file the detector can use."""
+    p = params()
+    path = clip_labeller.head_path(p.clip_head)
+    assert os.path.isfile(path)
+    z = np.load(path, allow_pickle=False)
+    assert [str(t) for t in z['labels']] == [HEX_SCREW, HEX_BOLT, WASHER]
+    assert str(z['clip_model']) == p.clip_model
+    assert z['W'].shape[0] == 3 and z['b'].shape == (3,)
+
+
+def test_stand_in_is_used_whatever_the_head():
+    stand_in = FakeClip(always=(WASHER, 0.9))
+    clip_labeller.set_model('fake-any-head', '', stand_in)
+    assert clip_labeller.get_model('fake-any-head', '', '') is stand_in
+    assert clip_labeller.get_model('fake-any-head', '', 'h.npz') is stand_in
