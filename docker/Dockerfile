@@ -73,6 +73,24 @@ RUN pip3 install --no-cache-dir "numpy<2" "opencv-python<4.11" transforms3d \
         || echo "WARNING: pyrealsense2 wheel not available for $(dpkg --print-architecture) — skipped")
 
 # ---------------------------------------------------------------------------
+# CLIP second opinion on screw / nut / washer labels (fastener_detector/
+# clip_labeller.py). CPU-only torch keeps the image ~1 GB smaller than the
+# CUDA build. The model is downloaded here, so the lab PC needs no internet
+# at run time. Skip it all with: docker compose build --build-arg INSTALL_CLIP=0
+# (the detector then warns once and uses the classical labels).
+# ---------------------------------------------------------------------------
+ARG INSTALL_CLIP=1
+ARG CLIP_MODEL=openai/clip-vit-base-patch32
+ENV HF_HOME=/opt/hf_cache
+RUN if [ "$INSTALL_CLIP" = "1" ]; then \
+        pip3 install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu \
+        && pip3 install --no-cache-dir "numpy<2" "transformers>=4.40,<5" pillow \
+        && python3 -c "from transformers import CLIPModel, CLIPProcessor; \
+CLIPModel.from_pretrained('${CLIP_MODEL}'); CLIPProcessor.from_pretrained('${CLIP_MODEL}')" \
+        && chmod -R a+rwX /opt/hf_cache; \
+    else echo "CLIP skipped (INSTALL_CLIP=$INSTALL_CLIP)"; fi
+
+# ---------------------------------------------------------------------------
 # Current noVNC for the browser desktop (Ubuntu's 1.0 package crashes in
 # vnc.html: "Cannot read properties of null (reading 'type')").
 # ---------------------------------------------------------------------------
