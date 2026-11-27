@@ -176,7 +176,9 @@ private:
    * @return PICKING while in progress (and while retrying a failed goal),
    *         RETURNING once the motion finishes, or MOVING_TO_TRAY to choose
    *         another part once the retries run out: this one is added to
-   *         skipped_ (e.g. out of reach).
+   *         skipped_ (e.g. out of reach). ERROR instead if the pick was
+   *         planned but the robot did not move (lastGoalNotExecuted()): the
+   *         part is not skipped, and Start picks it again.
    */
   State handlePicking();
 
@@ -243,6 +245,15 @@ private:
    * @return @p current to retry, or ERROR.
    */
   State retryOrError(State current, const std::string & what);
+
+  /**
+   * @brief True if the last failed goal was planned but the robot did not
+   *        carry it out (last_goal_error_ says "failed to execute" or
+   *        "execution failed"): the pendant program stopped, a protective
+   *        stop, ... That says nothing about where the part lies, so
+   *        handlePicking() goes to ERROR instead of skipping the part.
+   */
+  bool lastGoalNotExecuted() const;
 
   /// Pick height (m above the tray surface) for fastener type @p label:
   /// pick_z_<label> if set (>= 0), otherwise pick_z_offset +
@@ -398,7 +409,8 @@ private:
   /// Failed picks in a row, reset once a pick works.
   int failed_picks_;
   /// Where picks could not be planned (base_frame), so DETECTING skips them
-  /// instead of choosing the same unreachable part again.
+  /// instead of choosing the same unreachable part again. Emptied at every
+  /// Start, so a new sort tries them again.
   std::vector<geometry_msgs::msg::Point> skipped_;
   /// Failed actuation goals in a row, reset when a goal succeeds.
   int goal_retries_{0};

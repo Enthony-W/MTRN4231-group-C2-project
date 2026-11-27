@@ -435,6 +435,17 @@ TaskManager::State TaskManager::retryOrError(State current, const std::string & 
   return State::ERROR;
 }
 
+bool TaskManager::lastGoalNotExecuted() const
+{
+  // The manipulator's messages when a plan was found but the arm did not
+  // follow it (manipulator.cpp): "MoveIt failed to execute the selected pose
+  // plan", "... failed to execute the configured home joint trajectory",
+  // "Cartesian trajectory execution failed". With the pendant program stopped
+  // the controller refuses every trajectory, so every move ends like this
+  return last_goal_error_.find("failed to execute") != std::string::npos ||
+         last_goal_error_.find("execution failed") != std::string::npos;
+}
+
 double TaskManager::pickZFor(const std::string & label) const
 {
   const std::string name = "pick_z_" + label;
@@ -832,8 +843,18 @@ TaskManager::State TaskManager::handlePicking()
       if (next != State::ERROR) {
         return next;
       }
-      // Out of retries: usually out of reach or blocked. Leave this part and
-      // choose another from the observe pose
+      // Out of retries, but the pick was planned: the robot did not move
+      // (pendant program stopped, ...), the part is not the problem. Stop
+      // without skipping it, so the next Start picks it
+      if (lastGoalNotExecuted()) {
+        RCLCPP_ERROR(
+          get_logger(), "The robot did not carry out the pick of %s at (%.3f, %.3f): not "
+          "skipping it. Check the pendant program is running (Play), then Start",
+          target_.label.c_str(), target_.pose.pose.position.x, target_.pose.pose.position.y);
+        return State::ERROR;
+      }
+      // Out of retries because it could not be planned: usually out of reach
+      // or blocked. Leave this part and choose another from the observe pose
       RCLCPP_WARN(
         get_logger(), "Cannot pick %s at (%.3f, %.3f), skipping it", target_.label.c_str(),
         target_.pose.pose.position.x, target_.pose.pose.position.y);
@@ -1069,6 +1090,9 @@ TaskManager::GoalStatus TaskManager::runGoal(
   goal.strength_percent = magnet_on ? static_cast<float>(strengthFor(target_.label)) : 0.0F;
   goal.target_pose = target;
   goal.target_pose.header.stamp = now();
+  // Forget the previous goal's error, so a failure without a result message
+  // (no answer, rejected) is not read as the earlier one (lastGoalNotExecuted)
+  last_goal_error_.clear();
   goal_future_ = actuation_client_->async_send_goal(goal);
   goal_sent_at_ = now();
   return GoalStatus::IN_PROGRESS;
@@ -1538,6 +1562,9 @@ void TaskManager::onCommand(
     return refuse("busy (" + toString(ur5e_state_) + ") - stop first");
   } else if (cmd == "start") {
     failed_picks_ = 0;
+    // A new sort tries every part again, also those skipped in the last one
+    // (which may have failed for a reason that is gone now)
+    skipped_.clear();
     scan_pending_ = true;
     event("start");
     transitionTo(State::IDLE);
