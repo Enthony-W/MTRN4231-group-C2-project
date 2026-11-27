@@ -32,6 +32,9 @@
    <xacro:arg name="trajectory_port" default="50003"/>
    <xacro:arg name="verify_robot_model" default="false" />
    <xacro:arg name="use_currents_as_efforts" default="true" />
+   <!-- the robot stops the program if no command arrives for keep_alive_count x 20 ms
+        (default 2 = 40 ms); 5 = 100 ms, so short PC stalls under WSL don't drop it -->
+   <xacro:arg name="keep_alive_count" default="5" />
    <!--   tool communication related parameters-->
    <xacro:arg name="use_tool_communication" default="false" />
    <xacro:arg name="tool_voltage" default="0" />
@@ -126,6 +129,7 @@
      trajectory_port="$(arg trajectory_port)"
      ur_type="$(arg ur_type)"
      verify_robot_model="$(arg verify_robot_model)"
+     keep_alive_count="$(arg keep_alive_count)"
      >
      <!-- use_currents_as_efforts is not passed: ur_description older than 2.14
           rejects it, and 2.14+ already defaults it to true -->
