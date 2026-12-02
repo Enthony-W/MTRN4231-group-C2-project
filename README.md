@@ -265,7 +265,7 @@ Wrist Camera: Intel RealSense D435
 
 WSL was used for this project. As it cannot open the cameras, `webcam_http_server.py` streams them from Windows and `video_source` publishes this into ROS.
 
-| Fastener Ccan (Wrist) | Overhead Ccan | Bin Ccan (Wrist) |
+| Fastener Scan (Wrist) | Overhead Scan | Bin Scan (Wrist) |
 |---|---|---|
 | ![Fastener scan](docs/images/FastenerScan.png) | ![Overhead scan](docs/images/OverheadScan.png) | ![Bin scan](docs/images/WristBinScan.png) |
 | Parts labelled with type and confidence| Displays tray markers and workspace guard zone| Bin tag (20–28) detected |
