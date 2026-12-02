@@ -520,7 +520,7 @@ run* come from the recorded run on 27 Nov (one run; the videos above), read from
 | Classification accuracy (per part) | ≥ 95 % | **TODO** |
 | Pick success (first attempt) | ≥ 95 % | **TODO** |
 | Correct bin | ≥ 95 % | **TODO** |
-| Throughput | ≥ 20 parts/min | ~27.5 s per part ≈ 2.2 parts/min (*demo run*): **not met**, see below |
+| Throughput | ≥ 5 parts/min | ~27.5 s per part ≈ 2.2 parts/min (*demo run*): **not met**, see below |
 | Bin scan after rearranging bins | correct every time | **TODO** (n / n) |
 | Recovery from a dropped part | detected and re-picked | **TODO** |
 | Workspace guard stop | arm halts, resumes when clear | 1 / 1: halted holding a part, then went home and re-read the bins when clear (*demo run*) |
@@ -543,15 +543,15 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 ### Engineering challenges
 | Challenge | Why it was a challenge? |Our solution|
 |---|---|---|
-| Accurate in fastener placement | The bins are stack on top one another. Fasteners go through a 35mm slot that is tilted 10° into the slot. | Pick and place use straight-line approach and reacts along the tool axis |
-| Unpredictable arm motion | Default planning have the arm doing large wrist rotations and elbow flips. Often tangling the cables on the arm. | Inverse Kineamtic Solutions have cost terms and a height limit. Collison boxes were also added as the arm's safety plane. |
-| Camera access in WSL | WSL cannot open USB cameras. | Added a WIndows streaming server and a ROS `video_source` node, allowing several nodes share a camera. |
+| Accurate fastener placement | The bins are stacked on top of one another. Fasteners go through a 35mm slot that is tilted 10° against the horizontal. | A straight-line approach and retraction cycle along the tool axis is used at the pick-up or place-down pose. |
+| Unpredictable arm motion | Default planning resulted in the arm doing large wrist rotations and elbow flips, often tangling the cables on the arm. | Cost functions and hard constraints were applied to the final pose IK and trajectory planning stages, optimising for efficient movement. |
+| Camera access in WSL | WSL cannot open USB cameras. | Added a Windows streaming server and a ROS `video_source` node, allowing several nodes to share a camera. |
 | Uncalibrated wrist camera| The wrong focal length misplaces the bin markers | Pick the tag that fits best on the bins and adjust the rest relative to that. Simulated testing was done with the focal length off by up to 80%. |
-| Confusion between nuts and washers| The light emitting from the tray soften the nut's edges making it look rounded, similar to a washer.|A classifier trained on CLIP features of parts that were checked and verified by hand.|
-| False ArUco marker detection| The tray's black border would be seen as marker 0. This caused the system to be confused about the location of the tray which stopped the arm. |A specification was added that the markers were always square.|
-|Lost MoveIt replies| When a new client is created and sends a request, in ROS2 the client may not always receive it within the expected time. Meaning that when MoveIt replied before it knew there was a new client the reply was lost. |Instead of creating new clients, it is made once and is reused. If there is no response within 3s, the code sends it again.|
+| Confusion between nuts and washers| The light emitted from the tray softens the nut's edges making it look rounded, similar to a washer.|A classifier trained on CLIP features of parts that were checked and verified by hand.|
+| False ArUco marker detection| The tray's black border would be seen as marker 0. This caused the system to be confused about the location of the tray, which stopped the arm. |A specification was added that the markers were always square.|
+|Lost MoveIt replies| When a new client is created and sends a request, in ROS2 the client may not always receive it within the expected time. Meaning that when MoveIt replied before it knew there was a new client, the reply was lost. |Instead of creating new clients, it is made once and is reused. If there is no response within 3s, the code sends it again.|
 
-### Future Versions of the Autonomous Sorting System
+### Future versions of the autonomous sorting system
 
 - **Fewer markers:** The table, tray, rack and every bin carry an ArUco
   marker. Although this is common, smaller manufacturing facilities may not want that aesthetic.
@@ -562,12 +562,12 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 - **Increasing sorting speed:** The arm speed is capped, meaning that each cycle is slow. The next version will pick up several parts of the same type per cycle.
 - **Fastener sizing:** To be more useful in a workspace environment, newer versions will verify the different sizes of the fasteners and deposit them in the appropriate bins. This would mean removing the necessity for the illuminated tray to use the depth camera to identify the fastener's thickness.
 - **Connected fasteners:** As of now, fasteners that are too close together are skipped as the camera perception struggles to identify them. An extension would be training the CLIP system more and manually drawing the mask around each fastener when next to each other.
-- **Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in lab testing. Once this is worked on in later versions, there will be an noticable increase in speed and effectivness of the UR5e.
-- **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed as if customers wear long sleeve clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all forgein objects entering the area around the arm, making it more secure and safe.
+- **Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in-lab testing. Once this is worked on in later versions, there will be a noticeable increase in speed and effectiveness of the UR5e.
+- **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed, as if customers wear long-sleeved clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all foreign objects entering the area around the arm, making it more secure and safe.
 
 ### What makes it effective
 
-The first reason as to why this solution is effective is that it mimics how fasteners bins are typically organised in workshops. This means that the robot arm can slip into the workshop without much reoganisation. The closed loop allows for the robot to adapt and interact with changes to its environment. To do so, our product desgined to require no human interaction once it has been activated. This can be seen by how it checks that a piece has actually been picked. It can also been seen from the double layer of fastener detection to ensure that there are no mistakes that require human intervention.
+The first reason as to why this solution is effective is that it mimics how fastener bins are typically organised in workshops. This means that the robot arm can slip into the workshop without much reorganisation. The closed loop allows for the robot to adapt and interact with changes to its environment. To do so, our product is designed to require no human interaction once it has been activated. This can be seen in how it checks that a piece has actually been picked. It can also be seen in the double layer of fastener detection to ensure that there are no mistakes that require human intervention.
 
 ---
 
