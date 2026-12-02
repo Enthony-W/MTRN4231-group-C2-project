@@ -1,5 +1,19 @@
 # The Screw Ups: Autonomous Fastener Sorter (MTRN4231 Group C2)
+## Table of Contents
 
+1. [Project Overview](#1-project-overview)
+2. [System Architecture](#2-system-architecture)
+3. [Technical Components](#3-technical-components)
+4. [Installation and Setup](#4-installation-and-setup)
+5. [Running the System](#5-running-the-system)
+6. [Results and Demonstration](#6-results-and-demonstration)
+7. [Discussion and Future Work](#7-discussion-and-future-work)
+8. [Contributors and Roles](#8-contributors-and-roles)
+9. [Repository Structure](#9-repository-structure)
+10. [References and Acknowledgements](#10-references-and-acknowledgements)
+
+---
+## 1. Project Overview
 **Problem:**
 Small manufactueres sort mixed fasteners by hand. A process which is slow, error and injury prone.
 
@@ -23,72 +37,6 @@ The UR5e arm then
 
 As a safety feature, if a hand enters a workspace, the robot will freeze. Once the workspace is clear, 
 the robot re-locates everything and continues sorting. The whole process is also visualised in RViz.
-
-## Table of Contents
-
-1. [Project Overview](#1-project-overview)
-2. [System Architecture](#2-system-architecture)
-3. [Technical Components](#3-technical-components)
-4. [Installation and Setup](#4-installation-and-setup)
-5. [Running the System](#5-running-the-system)
-6. [Results and Demonstration](#6-results-and-demonstration)
-7. [Discussion and Future Work](#7-discussion-and-future-work)
-8. [Contributors and Roles](#8-contributors-and-roles)
-9. [Repository Structure](#9-repository-structure)
-10. [References and Acknowledgements](#10-references-and-acknowledgements)
-
----
-
-## 1. Project Overview
-
-### Problem and customer
-
-Fasteners are everywhere: the global industrial fastener market was about
-US$93 billion in 2025 and is forecast to reach about US$137 billion by
-2034 [1]. Workshops that build or repair things collect tubs of mixed
-fasteners, and someone eventually has to sort them by hand, for stocktakes,
-kitting and order picking. That costs them in three ways:
-
-| Cost | Why it matters |
-|---|---|
-| **Injury** | Repetitive movements cause body-stressing injuries, the most common cause of serious workers' compensation claims in Australia: about 50,000 serious claims in 2023 [2]. |
-| **Errors** | People make mistakes: human-error estimates for routine manual tasks like this are about 0.7-4 % (HEART method) [3], and one wrong kit means a customer returning the order. |
-| **Time** | Skilled staff spend hours on unskilled work instead of what they were hired for. |
-
-**Problem statement.** Smaller manufacturing companies sort fasteners by
-hand. It is slow, error-prone, causes strain injuries and pulls staff away
-from the work they were hired for. Our customer is a small manufacturing
-workshop that needs a way to sort fasteners that is:
-
-- **Accurate**: every part sorted into the right bin by type;
-- **Safe**: the robot stops when a person reaches in;
-- **Hands-off**: tip the fasteners onto the tray, press **Start**, walk away,
-  and come back to sorted bins, even if the bins were moved.
-
-### What the robot does
-
-1. **Locates** the tray and the bin rack anywhere on the table with the
-   overhead camera (ArUco markers on the tray, the rack and the table).
-2. **Reads the bins**: the wrist camera looks at the front of the rack and
-   reads the ArUco marker on each bin. The operator has told the system which
-   marker each fastener type belongs to, so bins can be swapped freely.
-3. **Classifies** the parts on the tray with the wrist camera (classical
-   OpenCV [8] shape analysis finds and measures each part from its edges,
-   and OpenAI's CLIP, with a small classifier we trained on our own parts,
-   gives a second opinion on whether it is a bolt, nut or washer; optionally the RealSense depth checks each washer / nut's
-   thickness) and chooses the next one to pick: the one nearest the robot.
-4. **Picks** it with the electromagnet, returns above the tray and
-   **verifies** the part really left the tray (re-picks if it was dropped).
-5. **Places** it through the front slot of the bin for its type, then repeats
-   until the tray is empty.
-6. A **workspace guard** on the overhead camera pauses the arm whenever a
-   person's hand enters the work area. Once it is clear the robot goes home
-   (still holding a part if it has one), locates the tray and rack again and
-   re-reads the bin markers, in case the person moved something, then carries
-   on.
-
-Every moving element (arm, held part, tray, rack, bins and their contents) is
-shown live in RViz.
 
 ### Demonstration video
 
