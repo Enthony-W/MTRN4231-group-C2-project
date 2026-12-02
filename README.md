@@ -612,8 +612,8 @@ which made lab time far more productive.
 |---|---|---|
 | **Zack Edelman** | Custom end effector (CAD, spring-loaded magnet holder, electromagnet driver and firmware); C2 control panel (all tabs, device status, live tuning); system integration (MVP and branch merges) | Workspace guard method, pick heights per type, one-command start (`c2_bringup` launch files), demo videos |
 | **Anthony Wang** | Actuation: ROS 2 workspace set-up, `manipulator` node (MoveIt 2 planning with cost functions, posture constraints, safety planes, linear approach/retract), first `gripper_bridge` | Visualisation package: `scene_visualiser`, end effector in the URDF, live tray and rack as RViz models and collision objects |
-| **Madhav Diwan** | Task manager: the sorting state machine (closest part first, skips, verify, rescan after a guard stop); lab integration and testing on the real robot | Camera streaming from Windows, tray localiser updates, trained CLIP type classifier, `run_lab.sh` (built on the one-command start), `commands.md` |
-| **Tony Pham** | Computer vision: fastener detector (segmentation, shape classifier, CLIP labelling, part sizes) and its settings | Workspace guard set-up and logging, camera and marker configuration |
+| **Madhav Diwan** | Task manager: the sorting state machine (closest part first, skips, verify, rescan after a guard stop); lab integration and testing on the real robot | Camera streaming from Windows, tray localiser updates, `run_lab.sh` (built on the one-command start), `commands.md` |
+| **Tony Pham** | Computer vision: fastener detector (segmentation, shape classifier, CLIP labelling, trained CLIP type classifier, part sizes) and its settings | Workspace guard set-up and logging, camera and marker configuration |
 
 All four members wrote this README. Tony, Madhav and Anthony gave the final presentation.
 
