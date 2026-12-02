@@ -254,31 +254,23 @@ status lines (`/cell/bin_labels`, `/cell/bin_markers`, `/cell/bin_marker_types`,
 
 ### 3.1 Computer vision
 
-Two physical cameras do all the sensing:
+Two cameras are used.
+Overhead Camera: Microsoft LifeCam Studio
+Wrist Camera: Intel RealSense D435
 
-| Stage | Camera | Method | Output |
-|---|---|---|---|
-| Table frame | overhead | ArUco markers [7] 7-10 (DICT_4X4_50) at known positions in the robot base frame act as a ruler | pixel → base-frame mapping |
-| Tray + rack | overhead | Tray corner markers 0-3, rack markers 4, 5, 14, 15, fitted to the table markers with a 2D Kabsch fit [9]; re-located every 0.5 s. The picture is warped to a top-down view and the tray markers found again there; look-alikes that are not square or not the same size as the others are ignored (the tray's black border strip once read as marker 0 and moved the tray 57 mm) | `tray` and `bin_rack` TF frames |
-| Parts | wrist | Tray markers give a pixel → tray mapping; parts segmented against the tray floor (local brightness, line removal); contours classified by elongation (bolt), hexagonal outline (nut) and see-through centre (washer); a bolt's centre, direction and head come from its edges. CLIP [4] (ViT-B/32, run with Hugging Face Transformers [5] and PyTorch [6]) then checks each part's picture and overrides the label when it is at least 60 % sure, without moving any part. Its written descriptions decide whether a crop is a fastener at all; which type it is comes from a small classifier trained on CLIP's features of 146 checked wrist-camera parts (48 bolts, 74 nuts, 24 washers, each in 8 turns/flips; `tools/train_clip_head.py`, `config/clip_fastener_head.npz`), because written descriptions alone could not tell our nuts from our washers | `/fastener_detector/pieces` |
-| Thickness (optional, off by default) | wrist (depth) | The RealSense depth is aligned to the colour picture. A plane is fitted to the tray in a ring around each washer / nut and the part's height above it measured: ≤ 3 mm = washer, ≥ 5 mm = nut, otherwise the colour label stands (`thickness.py`) | label checked, `/fastener_detector/thickness` |
-| Bins | wrist | 25 mm bin markers (IDs 20-28) solved with `solvePnP`; each marker matched to the nearest bin slot in 3D. One depth scale is fitted per picture so an uncalibrated focal length doesn't matter | bin → marker table |
-| Safety | overhead | Skin-colour mask (YCrCb [10]) minus the bench's own skin-like colours (learned, saved, relearned if stale), changed from the learned background, not a shadow, inside the zone bounded by markers 7-10; debounced | `/workspace_guard/stop` |
+| Stage | Camera | Method |
+|---|---|---|
+| Table frame | Overhead | ArUco markers 7-10 at known positions allowing for pixel to base mapping.|
+| Tray + Rack | Overhead | Tray markers 0-3, rack markers 4, 5, 14, 15. These are updated every 0.5 s.|
+| Parts | Wrist | Determined whether something was the white surface of the tray or a fastener. Bolt as classified as an elongated bit. A nut was hexagonal. A washer was circular.|
+| Type Check | Wrist | Uses CLIP ViT-B/32 trained on 146 labelled parts. Overrides the label when mnore than 60% confident.|
+| Bins | Wrist | `solvePnP` used for 25 mm markers (IDs 20-28); markers are matched to the nearest bin slot.|
+| Safety | Overhead | Skin tone pixels that are different from the background is masked. |
 
-The lab PC runs ROS in WSL, which cannot open USB webcams, so a small Windows
-HTTP server (`src/CameraPerception/tools/webcam_http_server.py`) streams both
-cameras and `video_source` republishes them as ROS images.
-`scripts/start_detector.sh` starts the streams, restarts one that stops, and
-is run by `lab.launch.py`.
+WSL was used for this project. As it cannot open the cameras, `webcam_http_server.py` streams them from Windows and `video_source` publishes this into ROS.
 
-**Depth (thickness check) is off by default**: the wrist camera is streamed
-as a plain colour camera and `depth_source` is `""` in `detector_params.yaml`.
-To use it: start the streams with `REALSENSE_PORT=8082` (the wrist camera is
-then opened with `--realsense`, which adds its aligned depth on `/depth`;
-needs `pyrealsense2` in the Windows Python) and set `depth_source:
-"http://localhost:8082"` for `fastener_detector`. Settings live in
-`src/CameraPerception/config/` (`camera_perception.yaml`,
-`detector_params.yaml`).
+> **TODO:** example pictures: annotated wrist image with classified parts,
+> overhead image with tray/rack frames, bin-marker scan image.
 
 > **TODO:** example pictures: annotated wrist image with classified parts,
 > overhead image with tray/rack frames, bin-marker scan image.
