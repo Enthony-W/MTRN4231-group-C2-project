@@ -610,12 +610,12 @@ which made lab time far more productive.
 
 | Member | Primary responsibilities | Also |
 |---|---|---|
-| **Zack Edelman** | Custom end effector (CAD, spring-loaded magnet holder, electromagnet driver and firmware); C2 control panel (all tabs, device status, live tuning); system integration (MVP and branch merges) | Workspace guard method, depth (thickness) check, pick heights per type, RViz tray and safety walls; README, demo videos |
+| **Zack Edelman** | Custom end effector (CAD, spring-loaded magnet holder, electromagnet driver and firmware); C2 control panel (all tabs, device status, live tuning); system integration (MVP and branch merges) | Workspace guard method, pick heights per type, one-command start (`c2_bringup` launch files), demo videos |
 | **Anthony Wang** | Actuation: ROS 2 workspace set-up, `manipulator` node (MoveIt 2 planning with cost functions, posture constraints, safety planes, linear approach/retract), first `gripper_bridge` | Visualisation package: `scene_visualiser`, end effector in the URDF, live tray and rack as RViz models and collision objects |
-| **Madhav Diwan** | Task manager: the sorting state machine (closest part first, skips, verify, rescan after a guard stop); lab integration and testing on the real robot | Camera streaming from Windows, tray localiser updates, trained CLIP type classifier, `run_lab.sh`, `commands.md` |
+| **Madhav Diwan** | Task manager: the sorting state machine (closest part first, skips, verify, rescan after a guard stop); lab integration and testing on the real robot | Camera streaming from Windows, tray localiser updates, trained CLIP type classifier, `run_lab.sh` (built on the one-command start), `commands.md` |
 | **Tony Pham** | Computer vision: fastener detector (segmentation, shape classifier, CLIP labelling, part sizes) and its settings | Workspace guard set-up and logging, camera and marker configuration |
 
-Tony, Madhav and Anthony gave the final presentation.
+All four members wrote this README. Tony, Madhav and Anthony gave the final presentation.
 
 ---
 
