@@ -62,7 +62,7 @@ One full cycle on the real robot (26 s, 1.25x): the lab, RViz, both camera
 views and the control panel side by side, recorded in the same run and
 synchronised. Click for the MP4.
 
-[![One full cycle: locate, detect, pick, verify, place](docs/videos/one_cycle.gif)](docs/videos/one_cycle.mp4)
+<a href="docs/videos/one_cycle.mp4"><img src="docs/videos/one_cycle.gif" width="100%" alt="One full cycle: locate, detect, pick, verify, place"></a>
 
 Closed loop in the same run (23 s, 3x), [`docs/videos/closed_loop.mp4`](docs/videos/closed_loop.mp4):
 a person reaches in and moves a bin, the workspace guard stops the arm while
