@@ -738,13 +738,10 @@ Qt 5 and the RViz plugin API, [usbipd-win](https://github.com/dorssel/usbipd-win
 We used Anthropic's Claude (Claude Code and the Claude app) as a coding and
 writing assistant throughout the project. It was used to:
 
-- write and refactor code across the packages, in particular the control
-  panel, task manager changes, vision node updates, lab scripts, the Docker
-  set-up and the automated tests (commits made directly by the assistant are
+- write and refactor code (commits made directly by the assistant are
   authored `Claude <noreply@anthropic.com>` in the git history);
 - debug problems from logs and error messages found in the lab;
-- draft documentation: this README, `commands.md`, diagrams and a first
-  draft of the final presentation;
+- draft documentation: this README, `commands.md` and diagrams;
 - edit the demonstration videos (synchronising the lab footage with the
   screen recording and adding captions) and render the end effector figures
   from our CAD.
