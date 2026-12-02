@@ -541,31 +541,17 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 ## 7. Discussion and Future Work
 
 ### Engineering challenges
+| Challenge | Why it was a challenge? |Our solution|
+|---|---|---|
+| Accurate in fastener placement | The bins are stack on top one another. Fasteners go through a 35mm slot that is tilted 10° into the slot. | Pick and place use straight-line approach and reacts along the tool axis |
+| Unpredictable arm motion | Default planning have the arm doing large wrist rotations and elbow flips. Often tangling the cables on the arm. | Inverse Kineamtic Solutions have cost terms and a height limit. Collison boxes were also added as the arm's safety plane. |
+| Camera access in WSL | WSL cannot open USB cameras. | Added a WIndows streaming server and a ROS `video_source` node, allowing several nodes share a camera. |
+| Uncalibrated wrist camera| The wrong focal length misplaces the bin markers | Pick the tag that fits best on the bins and adjust the rest relative to that. Simulated testing was done with the focal length off by up to 80%. |
+| Confusion between nuts and washers| The light emitting from the tray soften the nut's edges making it look rounded, similar to a washer.|A classifier trained on CLIP features of parts that were checked and verified by hand.|
+| False ArUco marker detection| The tray's black border would be seen as marker 0. This caused the system to be confused about the location of the tray which stopped the arm. |A specification was added that the markers were always square.|
+|Lost MoveIt replies| When a new client is created and sends a request, in ROS2 the client may not always receive it within the expected time. Meaning that when MoveIt replied before it knew there was a new client the reply was lost. |Instead of creating new clients, it is made once and is reused. If there is no response within 3s, the code sends it again.|
 
-- **Placing through narrow front slots.** Bins are stacked, so parts go in
-  through a 35 mm slot. Each bin has a place frame tilted 10° into the slot,
-  and pick/place use straight-line approach and retract along the tool axis.
-- **Motion quality.** Default planning produced large wrist rotations and
-  elbow flips near the base; the manipulator scores IK solutions with cost
-  terms and a height limit, and safety planes are modelled as collision boxes.
-- **Cameras on the lab PC.** WSL cannot open USB webcams; a Windows streaming
-  server plus a ROS `video_source` node solved this and lets several nodes
-  share one camera.
-- **Uncalibrated wrist camera.** The bin scan fits one depth scale per image,
-  so it works with the camera's focal length unknown (simulated tests with the
-  focal length off by up to 80 %).
-- **Telling nuts from washers.** From above, our hex nuts and washers look
-  alike to both the shape classifier and CLIP's written descriptions. We
-  trained a small classifier on CLIP's features of checked parts from the
-  wrist camera, tested by holding out whole tray layouts, and kept the
-  written descriptions only for "is this a fastener at all".
-- **False tray markers.** The tray's black border sometimes decoded as ArUco
-  marker 0, moving the tray pose 57 mm and stopping the arm; only square
-  markers of the same size as the others are now used.
-- **Lost MoveIt replies.** A per-call planning-scene client occasionally hung
-  the manipulator at start-up; one long-lived client with retries fixed it.
-
-### Version 2.0
+### Future Versions of the Autonomous Sorting System
 
 - **Fewer markers.** Today the table, tray, rack and every bin carry an ArUco
   marker: simple and reliable, but a marker hidden by a cable can't be
