@@ -732,4 +732,24 @@ Qt 5 and the RViz plugin API, [usbipd-win](https://github.com/dorssel/usbipd-win
   help in the lab.
 - MTRN4231 course staff and course material.
 - The final presentation (Week 12): [`docs/presentation/Screwups.pptx`](docs/presentation/Screwups.pptx).
-- **TODO:** state use of AI assistance as required by the course.
+
+**Use of AI assistance**
+
+We used Anthropic's Claude (Claude Code and the Claude app) as a coding and
+writing assistant throughout the project. It was used to:
+
+- write and refactor code across the packages, in particular the control
+  panel, task manager changes, vision node updates, lab scripts, the Docker
+  set-up and the automated tests (commits made directly by the assistant are
+  authored `Claude <noreply@anthropic.com>` in the git history);
+- debug problems from logs and error messages found in the lab;
+- draft documentation: this README, `commands.md`, diagrams and a first
+  draft of the final presentation;
+- edit the demonstration videos (synchronising the lab footage with the
+  screen recording and adding captions) and render the end effector figures
+  from our CAD.
+
+The team set the requirements and design, made the engineering decisions,
+built and wired the hardware, and tested every change on the real robot
+before relying on it. All AI-generated code and text was reviewed by the team,
+and we take responsibility for the final content.
