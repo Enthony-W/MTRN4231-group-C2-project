@@ -1,5 +1,5 @@
 # The Screw Ups: Autonomous Fastener Sorter (MTRN4231 Group C2)
-(docs/images/Logo.png)
+![Logo](docs/images/Logo.png)
 ## Table of Contents
 
 1. [Project Overview](#1-project-overview)
