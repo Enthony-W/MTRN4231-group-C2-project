@@ -636,42 +636,50 @@ which made lab time far more productive.
 
 ## 8. Contributors and Roles
 
-> **TODO:** confirm names and roles.
+| Member | Primary responsibilities | Also |
+|---|---|---|
+| **Zack Edelman** | Custom end effector (CAD, spring-loaded magnet holder, electromagnet driver and firmware); C2 control panel (all tabs, device status, live tuning); system integration (MVP and branch merges) | Workspace guard method, depth (thickness) check, pick heights per type, RViz tray and safety walls; README, demo videos |
+| **Anthony Wang** | Actuation: ROS 2 workspace set-up, `manipulator` node (MoveIt 2 planning with cost functions, posture constraints, safety planes, linear approach/retract), first `gripper_bridge` | Visualisation package: `scene_visualiser`, end effector in the URDF, live tray and rack as RViz models and collision objects |
+| **Madhav Diwan** | Task manager: the sorting state machine (closest part first, skips, verify, rescan after a guard stop); lab integration and testing on the real robot | Camera streaming from Windows, tray localiser updates, trained CLIP type classifier, `run_lab.sh`, `commands.md` |
+| **Tony Pham** | Computer vision: fastener detector (segmentation, shape classifier, CLIP labelling, part sizes) and its settings | Workspace guard set-up and logging, camera and marker configuration |
 
-| Member | Primary responsibilities |
-|---|---|
-| Zack Edelman | End effector (electromagnet, firmware, CAD), visualisation, integration |
-| Anthony W | Actuation: MoveIt motion planning, manipulator node |
-| Madhav Diwan | Task manager, lab integration and testing, camera streaming |
-| Tony (To-To-22) | Computer vision: detector GUI, classifier, workspace guard |
+Tony, Madhav and Anthony gave the final presentation.
 
 ---
 
 ## 9. Repository Structure
 
+The repository is the colcon workspace: clone it, `colcon build`, and every
+package under `src/` is built.
+
 ```
 .
-├── src/
-│   ├── actuation/             manipulator + gripper_bridge, UR driver / MoveIt launch
-│   ├── task_manager/          sorting state machine (docs/: state machine diagram)
-│   ├── CameraPerception/      fastener_detector: all vision nodes, configs, markers,
-│   │                          tests, tools/webcam_http_server.py (Windows streams),
-│   │                          tools/train_clip_head.py (CLIP type classifier)
-│   ├── visualisation/         URDF + meshes of the end effector, tray, rack;
-│   │                          scene_visualiser, cell layout
-│   ├── bin_rack_description/  rack geometry and bin place poses
-│   ├── c2_control_panel/      RViz control panel plugin (control_panel.cpp,
-│   │                          extra_tabs.cpp: Tuning, Health, Stats, Planner)
-│   ├── c2_bringup/            one-command launch: lab.launch.py, sim.launch.py
-│   └── custom_interfaces/     Manipulate.action, SetMagnet, LocateTray, TaskCommand,
-│                              PickupStatus
-├── firmware/gripper_driver/   Arduino electromagnet firmware
-├── scripts/                   run_lab.sh (whole cell on the robot), start_magnet.sh,
+├── src/                       ROS 2 packages (built with colcon)
+│   ├── CameraPerception/      package fastener_detector: every vision node (part detector,
+│   │                          tray_localiser, bin_tag_detector, workspace_guard, video_source),
+│   │                          config/ (camera_perception.yaml, detector_params.yaml, trained
+│   │                          CLIP head), markers/ (printable ArUco PDFs), test/ (pytest),
+│   │                          tools/ (Windows webcam server, CLIP head training, guard replay)
+│   ├── task_manager/          sorting state machine node and its launch file
+│   ├── actuation/             manipulator + gripper_bridge nodes; UR driver and MoveIt launch
+│   ├── visualisation/         URDF + meshes (UR5e with our end effector, tray, rack, bins),
+│   │                          SRDF, scene_visualiser node, cell_layout.yaml (where everything sits)
+│   ├── bin_rack_description/  bin rack geometry and the place pose of each of the 9 bins
+│   ├── c2_control_panel/      RViz panel plugin: control_panel.cpp (main panel and tabs),
+│   │                          extra_tabs.cpp (Tuning, Health, Stats, Planner)
+│   ├── c2_bringup/            one-command launch: lab.launch.py (robot), sim.launch.py (simulated)
+│   └── custom_interfaces/     Manipulate.action, SetMagnet, LocateTray, TaskCommand, PickupStatus
+├── firmware/gripper_driver/   Arduino Uno electromagnet firmware (PWM, watchdog)
+├── scripts/                   lab helpers: run_lab.sh (whole cell on the robot), start_magnet.sh,
 │                              start_detector.sh (camera streams), lab_checks.sh, save_logs.sh
-├── tests/                     system and fault tests with simulated hardware
-├── tools/                     USB relay for running the gripper from a Mac host
-├── logs/                      debug logs written while running (planner.txt)
-└── docs/                      diagrams, images, videos (demo clips), presentation, lab trial plan
+├── tests/                     system and fault tests with simulated hardware (run_all_tests.sh)
+├── tools/                     gripper_usb_relay.py: run the gripper from a Mac host
+├── docker/                    the course 4231 container: Dockerfile, compose file, launchers
+├── docs/                      diagrams/, images/ (README figures), videos/ (demo clips),
+│                              presentation/ (final slides), LAB_TRIAL.md, integration notes
+├── logs/                      written while running: planner.txt (every arm move and task event)
+├── commands.md                command cheat sheet for the lab and simulation
+└── README.md
 ```
 
 ---
