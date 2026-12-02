@@ -11,8 +11,7 @@ Small manufactueres sort mixed fasteners by hand. A process which is slow, error
 Small workshop ownder who wants the fastners sorted accurately, safely and as hands-off as possible.
 
 **Solution:**
-
-Autoonomous sorting arm using a UR5e with an electromagnet end effector. It uses both an overhead and wrist camera, 
+Autonomous sorting arm using a UR5e with an electromagnet end effector. It uses both an overhead and wrist camera, 
 a tray that illuminates and a rack of bins tagged with ArUco markers.
 The customer can tip the fasteners onto the tray, press start and walk away.
 The UR5e arm then 
