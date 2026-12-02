@@ -20,6 +20,17 @@ from its edges as for any classical screw (FastenerClassifier._screw_head).
 No training is needed: CLIP compares each picture with a few written
 descriptions of each type ("zero-shot"). The text below can be edited.
 
+Trained head (optional, ``clip_head``): written descriptions can't tell
+this tray's hex nuts from its washers well, so a small classifier can be
+trained on CLIP's picture fingerprints of checked examples
+(tools/train_clip_head.py). With one loaded, the descriptions still say
+how likely a part is NOT a fastener ('other'), and the trained classifier
+shares the rest out between the types:
+    P(other) = descriptions' P(other)
+    P(type)  = (1 - P(other)) x trained classifier's P(type)
+``clip_head: ""`` = descriptions only. A head that can't be read, or was
+trained for another CLIP model, gives a warning and is not used.
+
 Needs:  pip install torch transformers pillow
 The model (~600 MB for ViT-B/32) is downloaded the first time it is used,
 into ~/.cache/huggingface. For a lab PC with no internet, copy that folder
@@ -99,7 +110,8 @@ class ClipModel:
     GUI runs one worker thread per camera and they share this."""
 
     def __init__(self, name: str, device: str = '',
-                 prompts: Optional[Dict[str, List[str]]] = None):
+                 prompts: Optional[Dict[str, List[str]]] = None,
+                 head: str = ''):
         import torch
         from transformers import CLIPModel, CLIPProcessor
         self.torch = torch
@@ -122,6 +134,40 @@ class ClipModel:
             self.text = torch.stack(embs)                 # (labels, dim)
         scale = getattr(self.model, 'logit_scale', None)
         self.scale = float(scale.exp().item()) if scale is not None else 100.0
+        self.head = None
+        if head:
+            try:
+                self.head = self._load_head(head)
+            except Exception as e:                       # noqa: BLE001
+                log.warning('CLIP trained head %s not used (%s: %s); using '
+                            'the written descriptions only.',
+                            head, type(e).__name__, e)
+
+    def _load_head(self, path: str):
+        """Read a head made by tools/train_clip_head.py. Returns (W, b,
+        scale, columns): W (types, dim) and b (types,) as tensors, and
+        columns = where each of its types is in self.labels."""
+        z = np.load(path, allow_pickle=False)
+        W, b = z['W'], z['b']
+        types = [str(t) for t in z['labels']]
+        made_for = str(z['clip_model']) if 'clip_model' in z else ''
+        if made_for and made_for != self.name:
+            raise ValueError(f'trained for {made_for}, not {self.name}: '
+                             'train it again with --model')
+        if W.shape != (len(types), self.text.shape[1]) or \
+                b.shape != (len(types),):
+            raise ValueError(f'W is {W.shape}, b is {b.shape}; expected '
+                             f'({len(types)}, {self.text.shape[1]})')
+        unknown = [t for t in types if t not in self.labels or t == 'other']
+        if unknown:
+            raise ValueError(f'labels {unknown} are not fastener types')
+        if 'examples' in z:
+            told = ', '.join(f'{t} {int(n)}' for t, n in zip(types, z['examples']))
+            print(f'[fastener_detector] CLIP trained head {path} ({told} '
+                  'examples)', file=sys.stderr, flush=True)
+        t = self.torch
+        return (t.tensor(W, device=self.device), t.tensor(b, device=self.device),
+                float(z['scale']), [self.labels.index(x) for x in types])
 
     @staticmethod
     def _features(out):
@@ -142,23 +188,48 @@ class ClipModel:
             img = self._features(self.model.get_image_features(**inp))
             img = img / img.norm(dim=-1, keepdim=True)
             logits = self.scale * img @ self.text.T
-            return logits.softmax(dim=-1).float().cpu().numpy()
+            p = logits.softmax(dim=-1)
+            if self.head is not None and 'other' in self.labels:
+                W, b, scale, cols = self.head
+                other = self.labels.index('other')
+                not_part = p[:, other]
+                types = (scale * img @ W.T.to(img.dtype) + b.to(img.dtype)) \
+                    .softmax(dim=-1)
+                p = torch.zeros_like(p)
+                p[:, cols] = (1.0 - not_part)[:, None] * types
+                p[:, other] = not_part
+            return p.float().cpu().numpy()
 
 
-# (model name, device) -> ClipModel, or the error it failed with (so a
-# missing model is reported once, not on every frame)
-_cache: Dict[Tuple[str, str], object] = {}
+def head_path(head: str) -> str:
+    """Where classifier.clip_head points: "" = none, a bare name or relative
+    path = in the config folder (next to camera_perception.yaml)."""
+    head = os.path.expanduser(str(head or '').strip())
+    if head and not os.path.isabs(head):
+        from . import settings
+        head = str(settings.config_path().parent / head)
+    return head
+
+
+# (model name, device, head) -> ClipModel, or the error it failed with (so
+# a missing model is reported once, not on every frame). set_model() puts
+# stand-ins under head ANY_HEAD: they answer whatever head is asked for.
+_cache: Dict[Tuple[str, str, str], object] = {}
 _cache_lock = threading.Lock()
+ANY_HEAD = '*'
 
 
-def get_model(name: str, device: str = '') -> Optional[ClipModel]:
-    key = (str(name), str(device))
+def get_model(name: str, device: str = '', head: str = '') -> Optional[ClipModel]:
+    key = (str(name), str(device), head_path(head))
     with _cache_lock:
+        stand_in = (str(name), str(device), ANY_HEAD)
+        if stand_in in _cache:
+            key = stand_in
         if key not in _cache:
             try:
                 print(f'[fastener_detector] loading CLIP model {name} ...',
                       file=sys.stderr, flush=True)
-                m = ClipModel(name, device)
+                m = ClipModel(name, device, head=key[2])
                 print(f'[fastener_detector] CLIP ready on {m.device}',
                       file=sys.stderr, flush=True)
                 _cache[key] = m
@@ -174,9 +245,10 @@ def get_model(name: str, device: str = '') -> Optional[ClipModel]:
 
 
 def set_model(name: str, device: str, model) -> None:
-    """Put a ready model (or a stand-in, in tests) into the cache."""
+    """Put a ready model (or a stand-in, in tests) into the cache. It is
+    used for this model name and device whatever clip_head says."""
     with _cache_lock:
-        _cache[(str(name), str(device))] = model
+        _cache[(str(name), str(device), ANY_HEAD)] = model
 
 
 def crop_part(bgr: np.ndarray, contour: np.ndarray, pad_frac: float = 0.2,
@@ -234,7 +306,7 @@ def relabel(dets: list, bgr: np.ndarray, params, classifier,
 
     p = params
     if model is None:
-        model = get_model(p.clip_model, p.clip_device)
+        model = get_model(p.clip_model, p.clip_device, p.clip_head)
     if model is None or not dets:
         return [d for d in dets if d.label != OTHER or p.show_other]
 

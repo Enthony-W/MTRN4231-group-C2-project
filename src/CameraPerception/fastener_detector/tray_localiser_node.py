@@ -22,6 +22,9 @@ How it works (locate_tray_in_photo)
      (px_per_m), +x right and +y up, like looking down on base_frame.
   3. The tray markers are detected again in the top-down image. Distances
      there are true to scale, so the mean of their centres is the tray centre.
+     Only square markers of the same size count (pick_tray_markers): the
+     tray's black border can read as marker 0, which is a black square with
+     one white bar.
   4. That pixel is converted back to metres in base_frame.
 
 Saved calibration (so accessories can cover reference markers)
@@ -303,6 +306,45 @@ def tray_marker_frame(corners, ids=(0, 1, 2, 3)):
     return {'origin': (float(o[0]), float(o[1])), 'yaw': yaw, 'y_ok': bool(y_ok)}
 
 
+def marker_sides(marker):
+    """Lengths of a detected marker's 4 sides, in pixels."""
+    c = np.reshape(marker.corners, (4, 2)).astype(float)
+    return [float(np.linalg.norm(c[k] - c[(k + 1) % 4])) for k in range(4)]
+
+
+def pick_tray_markers(markers, ids, max_side_ratio=1.3, max_size_diff=0.3):
+    """One marker per tray id, from the markers found in the top-down image.
+
+    In the top-down image every real tray marker is a square, and all are
+    the same size. Other things can still decode as a marker: marker 0 of the
+    original ArUco set is a black square with one white bar, and the tray's
+    black border strip next to the white sheet sometimes reads as it (seen
+    as a 57 x 192 mm "marker 0", which moved the tray 57 mm). So a marker
+    only counts if it is square (longest side at most max_side_ratio x the
+    shortest) and about as big as the others (side within max_size_diff of
+    their median). If an id is still found twice, the one closest to that
+    size is used. Returns {id: Marker}.
+    """
+    square = []
+    for m in markers:
+        if m.id not in ids:
+            continue
+        sides = marker_sides(m)
+        if min(sides) > 0.0 and max(sides) / min(sides) <= max_side_ratio:
+            square.append((m, float(np.mean(sides))))
+    if not square:
+        return {}
+    size = float(np.median([s for _, s in square]))
+    best = {}
+    for m, s in square:
+        off = abs(s - size)
+        if off > max_size_diff * size:
+            continue
+        if m.id not in best or off < best[m.id][1]:
+            best[m.id] = (m, off)
+    return {i: m for i, (m, _) in best.items()}
+
+
 def fit_rigid_2d(local_xy, table_xy):
     """Best-fit rotation + translation taking points in a local frame to the
     table (2D Kabsch). Returns (x, y, yaw) of the local frame on the table."""
@@ -366,8 +408,9 @@ def locate_tray_in_photo(photo, params, detectors, px_per_m=1000.0, margin=0.10,
     size = (int(round((x_max - x_min) * s)), int(round((y_max - y_min) * s)))
     topdown = cv2.warpPerspective(photo, table_to_px @ to_table, size)
 
-    # 3. Detect the tray markers again in the top-down image
-    seen = {m.id: m for m in tray_detector.detect(topdown) if m.id in params['tray_ids']}
+    # 3. Detect the tray markers again in the top-down image: one per id,
+    #    look-alikes that are not marker-shaped are ignored
+    seen = pick_tray_markers(tray_detector.detect(topdown), params['tray_ids'])
     missing = [i for i in params['tray_ids'] if i not in seen]
     if missing:
         raise ValueError(f'tray markers not found in the top-down image: {missing}')

@@ -47,7 +47,8 @@ namespace c2_control_panel
 namespace
 {
 const char * const X_TYPES[] = {"hex_screw", "hex_bolt", "washer"};
-const char * const X_TYPE_NAMES[] = {"Screws", "Bolts / nuts", "Washers"};
+// What people call them: the detector's "hex_screw" is a bolt, "hex_bolt" a nut
+const char * const X_TYPE_NAMES[] = {"Bolts", "Nuts", "Washers"};
 
 QString tuningFile()
 {

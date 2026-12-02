@@ -5,8 +5,10 @@ import math
 import cv2
 import numpy as np
 
+from fastener_detector.aruco import Marker
 from fastener_detector.tray_localiser_node import (
-    DEFAULTS, fit_rigid_2d, locate_tray_in_photo, make_detectors, tray_marker_frame)
+    DEFAULTS, fit_rigid_2d, locate_tray_in_photo, make_detectors, pick_tray_markers,
+    tray_marker_frame)
 
 
 def rot(yaw):
@@ -130,3 +132,36 @@ def test_rack_from_any_two_markers():
         assert rack is not None, hidden
         assert abs(rack['x'] + 0.57) < 0.006 and abs(rack['y'] + 0.03) < 0.006, (hidden, rack)
         assert abs(rack['yaw'] + 1.48) < math.radians(2.0), (hidden, rack)
+
+
+def box_marker(marker_id, cx, cy, w, h):
+    """A detected marker as a w x h pixel box centred on (cx, cy)."""
+    c = np.float32([[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2],
+                    [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]])
+    return Marker(marker_id, c, 'DICT_ARUCO_ORIGINAL')
+
+
+def test_border_strip_read_as_marker_0_is_ignored():
+    """The lab's overhead camera read the tray's black border as a second
+    marker 0 (57 x 192 mm next to the real 47 mm squares): the real one is used."""
+    real = [box_marker(0, 160, 456, 47, 47), box_marker(1, 95, 287, 47, 48),
+            box_marker(2, 350, 188, 47, 47), box_marker(3, 416, 358, 48, 47)]
+    strip = box_marker(0, 223, 235, 192, 57)
+    for found in (real + [strip], [strip] + real):      # either order
+        seen = pick_tray_markers(found, [0, 1, 2, 3])
+        assert sorted(seen) == [0, 1, 2, 3]
+        assert seen[0].center == (160.0, 456.0)
+
+
+def test_square_look_alike_of_the_wrong_size_is_ignored():
+    real = [box_marker(i, 100 + 200 * i, 100, 50, 50) for i in range(4)]
+    big = box_marker(0, 500, 400, 130, 130)
+    seen = pick_tray_markers(real + [big], [0, 1, 2, 3])
+    assert seen[0].center == (100.0, 100.0)
+
+
+def test_only_tray_ids_are_kept_and_missing_ones_stay_missing():
+    found = [box_marker(0, 100, 100, 50, 50), box_marker(7, 300, 100, 50, 50),
+             box_marker(2, 500, 100, 50, 50)]
+    assert sorted(pick_tray_markers(found, [0, 1, 2, 3])) == [0, 2]
+    assert pick_tray_markers([], [0, 1, 2, 3]) == {}

@@ -139,6 +139,7 @@ class ClassifierParams:
     # --- CLIP second opinion on the label (clip_labeller.py) ---
     clip_enabled: bool
     clip_model: str
+    clip_head: str
     clip_device: str
     clip_min_conf: float
     clip_rescue_other: bool
