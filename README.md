@@ -562,15 +562,12 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 - **Increasing sorting speed:** The arm speed is capped, meaning that each cycle is slow. The next version will pick up several parts of the same type per cycle.
 - **Fastener sizing:** To be more useful in a workspace environment, newer versions will verify the different sizes of the fasteners and deposit them in the appropriate bins. This would mean removing the necessity for the illuminated tray to use the depth camera to identify the fastener's thickness.
 - **Connected fasteners:** As of now, fasteners that are too close together are skipped as the camera perception struggles to identify them. An extension would be training the CLIP system more and manually drawing the mask around each fastener when next to each other.
-- ** Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in lab testing. Once this is worked on in later versions, there will be an noticable increase in speed and effectivness of the UR5e.
-- ** Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed as if customers wear long sleeve clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all forgein objects entering the area around the arm, making it more secure and safe.
+- **Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in lab testing. Once this is worked on in later versions, there will be an noticable increase in speed and effectivness of the UR5e.
+- **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed as if customers wear long sleeve clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all forgein objects entering the area around the arm, making it more secure and safe.
 
 ### What makes it effective
 
-Markers on everything the robot interacts with (table, tray, rack, bins)
-make the cell reconfigurable without re-teaching; every action is checked by
-a camera; and the control panel lets each subsystem be tested on its own,
-which made lab time far more productive.
+The first reason as to why this solution is effective is that it mimics how fasteners bins are typically organised in workshops. This means that the robot arm can slip into the workshop without much reoganisation. The closed loop allows for the robot to adapt and interact with changes to its environment. To do so, our product desgined to require no human interaction once it has been activated. This can be seen by how it checks that a piece has actually been picked. It can also been seen from the double layer of fastener detection to ensure that there are no mistakes that require human intervention.
 
 ---
 
