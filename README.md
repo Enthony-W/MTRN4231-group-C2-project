@@ -37,11 +37,27 @@ debugged from a custom RViz panel.
 
 ### Problem and customer
 
-Workshops and fastener distributors sort mixed bolts, nuts and washers by
-hand for stocktakes, kitting and order picking. The job is repetitive, slow
-and error-prone. Our customer is a small manufacturing workshop that wants a
-cell an operator can load with a tray of mixed ferrous fasteners, press
-**Start**, and come back to sorted bins.
+Fasteners are everywhere: the global industrial fastener market was about
+US$93 billion in 2025 and is forecast to reach about US$137 billion by
+2034 [1]. Workshops that build or repair things collect tubs of mixed
+fasteners, and someone eventually has to sort them by hand, for stocktakes,
+kitting and order picking. That costs them in three ways:
+
+| Cost | Why it matters |
+|---|---|
+| **Injury** | Repetitive movements cause body-stressing injuries, the most common cause of serious workers' compensation claims in Australia: about 50,000 serious claims in 2023 [2]. |
+| **Errors** | People make mistakes: human-error estimates for routine manual tasks like this are about 0.7-4 % (HEART method) [3], and one wrong kit means a customer returning the order. |
+| **Time** | Skilled staff spend hours on unskilled work instead of what they were hired for. |
+
+**Problem statement.** Smaller manufacturing companies sort fasteners by
+hand. It is slow, error-prone, causes strain injuries and pulls staff away
+from the work they were hired for. Our customer is a small manufacturing
+workshop that needs a way to sort fasteners that is:
+
+- **Accurate**: every part sorted into the right bin by type;
+- **Safe**: the robot stops when a person reaches in;
+- **Hands-off**: tip the fasteners onto the tray, press **Start**, walk away,
+  and come back to sorted bins, even if the bins were moved.
 
 ### What the robot does
 
@@ -51,7 +67,7 @@ cell an operator can load with a tray of mixed ferrous fasteners, press
    reads the ArUco marker on each bin. The operator has told the system which
    marker each fastener type belongs to, so bins can be swapped freely.
 3. **Classifies** the parts on the tray with the wrist camera (classical
-   OpenCV shape analysis finds and measures each part from its edges,
+   OpenCV [8] shape analysis finds and measures each part from its edges,
    and OpenAI's CLIP, with a small classifier we trained on our own parts,
    gives a second opinion on whether it is a bolt, nut or washer; optionally the RealSense depth checks each washer / nut's
    thickness) and chooses the next one to pick: the one nearest the robot.
@@ -186,7 +202,7 @@ flowchart TB
 | Package | Contents |
 |---|---|
 | `task_manager` | The sorting state machine; the only node that decides what happens next. |
-| `actuation` | `manipulator` (MoveIt 2 motion planning, `manipulate` action server, collision scene, safety stop) and `gripper_bridge` (ROS ↔ Arduino serial). Launches the UR driver and MoveIt. |
+| `actuation` | `manipulator` (MoveIt 2 [12] motion planning, `manipulate` action server, collision scene, safety stop) and `gripper_bridge` (ROS ↔ Arduino serial). Launches the UR driver and MoveIt. |
 | `fastener_detector` (`src/CameraPerception`) | All vision: part detector (wrist camera; runs headless, controlled from the panel's Detector tab, or with its own window via `detector_gui:=true`), tray + rack localiser (overhead), bin marker reader (wrist), workspace guard (overhead), camera stream sources. |
 | `visualisation` | URDF of the UR5e with our end effector (visual and collision meshes, wrist camera and `magnet_tip` frames); `scene_visualiser` (tray, rack, bins, the parts on the tray, the held part and bin labels in RViz; the bin TF frames the arm places into). |
 | `bin_rack_description` | Bin rack geometry and the slot/place pose of each of the 9 bins. |
@@ -270,12 +286,12 @@ Two physical cameras do all the sensing:
 
 | Stage | Camera | Method | Output |
 |---|---|---|---|
-| Table frame | overhead | ArUco markers 7-10 (DICT_4X4_50) at known positions in the robot base frame act as a ruler | pixel → base-frame mapping |
-| Tray + rack | overhead | Tray corner markers 0-3, rack markers 4, 5, 14, 15; re-located every 0.5 s. The picture is warped to a top-down view and the tray markers found again there; look-alikes that are not square or not the same size as the others are ignored (the tray's black border strip once read as marker 0 and moved the tray 57 mm) | `tray` and `bin_rack` TF frames |
-| Parts | wrist | Tray markers give a pixel → tray mapping; parts segmented against the tray floor (local brightness, line removal); contours classified by elongation (bolt), hexagonal outline (nut) and see-through centre (washer); a bolt's centre, direction and head come from its edges. CLIP (ViT-B/32) then checks each part's picture and overrides the label when it is at least 60 % sure, without moving any part. Its written descriptions decide whether a crop is a fastener at all; which type it is comes from a small classifier trained on CLIP's features of 146 checked wrist-camera parts (48 bolts, 74 nuts, 24 washers, each in 8 turns/flips; `tools/train_clip_head.py`, `config/clip_fastener_head.npz`), because written descriptions alone could not tell our nuts from our washers | `/fastener_detector/pieces` |
+| Table frame | overhead | ArUco markers [7] 7-10 (DICT_4X4_50) at known positions in the robot base frame act as a ruler | pixel → base-frame mapping |
+| Tray + rack | overhead | Tray corner markers 0-3, rack markers 4, 5, 14, 15, fitted to the table markers with a 2D Kabsch fit [9]; re-located every 0.5 s. The picture is warped to a top-down view and the tray markers found again there; look-alikes that are not square or not the same size as the others are ignored (the tray's black border strip once read as marker 0 and moved the tray 57 mm) | `tray` and `bin_rack` TF frames |
+| Parts | wrist | Tray markers give a pixel → tray mapping; parts segmented against the tray floor (local brightness, line removal); contours classified by elongation (bolt), hexagonal outline (nut) and see-through centre (washer); a bolt's centre, direction and head come from its edges. CLIP [4] (ViT-B/32, run with Hugging Face Transformers [5] and PyTorch [6]) then checks each part's picture and overrides the label when it is at least 60 % sure, without moving any part. Its written descriptions decide whether a crop is a fastener at all; which type it is comes from a small classifier trained on CLIP's features of 146 checked wrist-camera parts (48 bolts, 74 nuts, 24 washers, each in 8 turns/flips; `tools/train_clip_head.py`, `config/clip_fastener_head.npz`), because written descriptions alone could not tell our nuts from our washers | `/fastener_detector/pieces` |
 | Thickness (optional, off by default) | wrist (depth) | The RealSense depth is aligned to the colour picture. A plane is fitted to the tray in a ring around each washer / nut and the part's height above it measured: ≤ 3 mm = washer, ≥ 5 mm = nut, otherwise the colour label stands (`thickness.py`) | label checked, `/fastener_detector/thickness` |
 | Bins | wrist | 25 mm bin markers (IDs 20-28) solved with `solvePnP`; each marker matched to the nearest bin slot in 3D. One depth scale is fitted per picture so an uncalibrated focal length doesn't matter | bin → marker table |
-| Safety | overhead | Skin-colour mask (YCrCb) minus the bench's own skin-like colours (learned, saved, relearned if stale), changed from the learned background, not a shadow, inside the zone bounded by markers 7-10; debounced | `/workspace_guard/stop` |
+| Safety | overhead | Skin-colour mask (YCrCb [10]) minus the bench's own skin-like colours (learned, saved, relearned if stale), changed from the learned background, not a shadow, inside the zone bounded by markers 7-10; debounced | `/workspace_guard/stop` |
 
 The lab PC runs ROS in WSL, which cannot open USB webcams, so a small Windows
 HTTP server (`src/CameraPerception/tools/webcam_http_server.py`) streams both
@@ -592,6 +608,14 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 
 ### Version 2.0
 
+- **Fewer markers.** Today the table, tray, rack and every bin carry an ArUco
+  marker: simple and reliable, but a marker hidden by a cable can't be
+  tracked. The table markers could be replaced by a one-off calibration set
+  from the panel, and the bin markers by reading the bins' printed labels
+  (text detection), which people can read too.
+- **Several parts per trip**: picking a few of the same type at once to cut
+  the time per part, since the arm's speed is capped.
+
 - Fastener **size** classification (M2-M6) and the per-bin **quantity caps**
   from the original requirements.
 - Dispersing overlapping parts (a sweep move) instead of skipping them.
@@ -654,10 +678,78 @@ which made lab time far more productive.
 
 ## 10. References and Acknowledgements
 
-- [ROS 2 Humble](https://docs.ros.org/en/humble/), [MoveIt 2](https://moveit.picknik.ai/humble/),
-  [Universal Robots ROS 2 driver](https://github.com/UniversalRobots/Universal_Robots_ROS2_Driver)
-- [OpenCV](https://opencv.org/) (ArUco, contour analysis), [vision_msgs](https://github.com/ros-perception/vision_msgs),
-  Qt 5 / RViz plugin API
-- MTRN4231 course material and demonstrators. **TODO:** name demonstrators /
-  other groups who helped.
+[1] Fortune Business Insights 2026, *Industrial Fasteners Market Size,
+Share, Growth and Global Industry Analysis By Type & Application, Regional
+Insights and Forecast to 2026-2034*, via Giiresearch.com, viewed 30 November
+2026, <https://www.giiresearch.com/report/fbs2028214-industrial-fasteners-market-size-share-growth.html>.
+
+[2] Safe Work Australia 2025, *Behind the numbers: What's causing harm at
+work*, viewed 30 November 2026,
+<https://www.safeworkaustralia.gov.au/media-centre/evidence-matters/2025/behind-numbers-whats-causing-harm-work>.
+
+[3] Kazmi, D, Qasim, S, Harahap, ISH & Baharom, S 2017, 'A probabilistic
+study for the analysis of the risks of slope failure by applying HEART
+technique', *Geotechnical and Geological Engineering*, vol. 35, no. 6,
+pp. 2991-3003.
+
+[4] Radford, A, Kim, JW, Hallacy, C, Ramesh, A, Goh, G, Agarwal, S, Sastry, G,
+Askell, A, Mishkin, P, Clark, J, Krueger, G & Sutskever, I 2021, 'Learning
+transferable visual models from natural language supervision', *Proceedings
+of the 38th International Conference on Machine Learning (ICML)*, PMLR
+vol. 139, pp. 8748-8763. Model used: `openai/clip-vit-base-patch32`,
+<https://huggingface.co/openai/clip-vit-base-patch32>.
+
+[5] Wolf, T et al. 2020, 'Transformers: State-of-the-art natural language
+processing', *Proceedings of the 2020 Conference on Empirical Methods in
+Natural Language Processing: System Demonstrations*, pp. 38-45 (Hugging Face
+Transformers, used to run CLIP).
+
+[6] Paszke, A et al. 2019, 'PyTorch: An imperative style, high-performance
+deep learning library', *Advances in Neural Information Processing Systems
+32*, pp. 8024-8035.
+
+[7] Garrido-Jurado, S, Muñoz-Salinas, R, Madrid-Cuevas, FJ & Marín-Jiménez, MJ
+2014, 'Automatic generation and detection of highly reliable fiducial markers
+under occlusion', *Pattern Recognition*, vol. 47, no. 6, pp. 2280-2292
+(ArUco markers).
+
+[8] Bradski, G 2000, 'The OpenCV Library', *Dr. Dobb's Journal of Software
+Tools* (ArUco detection, `solvePnP`, contour analysis, perspective warps),
+<https://opencv.org/>.
+
+[9] Kabsch, W 1976, 'A solution for the best rotation to relate two sets of
+vectors', *Acta Crystallographica Section A*, vol. 32, no. 5, pp. 922-923
+(2D rigid fit of the tray and rack markers).
+
+[10] Chai, D & Ngan, KN 1999, 'Face segmentation using skin-color map in
+videophone applications', *IEEE Transactions on Circuits and Systems for
+Video Technology*, vol. 9, no. 4, pp. 551-564 (skin colour in YCrCb, used by
+the workspace guard).
+
+[11] Macenski, S, Foote, T, Gerkey, B, Lalancette, C & Woodall, W 2022,
+'Robot Operating System 2: Design, architecture, and uses in the wild',
+*Science Robotics*, vol. 7, no. 66, eabm6074. ROS 2 Humble:
+<https://docs.ros.org/en/humble/>.
+
+[12] Coleman, D, Sucan, IA, Chitta, S & Correll, N 2014, 'Reducing the
+barrier to entry of complex robotic software: a MoveIt! case study',
+*Journal of Software Engineering for Robotics*, vol. 5, no. 1, pp. 3-16.
+MoveIt 2: <https://moveit.picknik.ai/humble/>.
+
+[13] Universal Robots, *Universal Robots ROS 2 Driver*,
+<https://github.com/UniversalRobots/Universal_Robots_ROS2_Driver>.
+
+[14] Intel, *Intel RealSense SDK 2.0 (librealsense, pyrealsense2)*,
+<https://github.com/IntelRealSense/librealsense>.
+
+[15] Other software: [vision_msgs](https://github.com/ros-perception/vision_msgs),
+Qt 5 and the RViz plugin API, [usbipd-win](https://github.com/dorssel/usbipd-win)
+(USB Arduino into WSL), the [Arduino](https://www.arduino.cc/) toolchain.
+
+**Acknowledgements**
+
+- Our lab demonstrator, **Jade Gavin**, for feedback at both gateways and
+  help in the lab.
+- MTRN4231 course staff and course material.
+- The final presentation (Week 12): [`docs/presentation/Screwups.pptx`](docs/presentation/Screwups.pptx).
 - **TODO:** state use of AI assistance as required by the course.
