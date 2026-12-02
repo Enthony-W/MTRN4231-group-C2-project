@@ -1,22 +1,29 @@
 # The Screw Ups: Autonomous Fastener Sorter (MTRN4231 Group C2)
 
-> **DRAFT.** Lines starting with **TODO** need the team: video, photos, lab
-> results, roles. Everything else is taken from the code on the
-> `demonstration` branch, the code that ran in the videos below.
+**Problem:**
+Small manufactueres sort mixed fasteners by hand. A process which is slow, error and injury prone.
 
-A UR5e arm with a custom variable-strength electromagnet sorts a mixed tray of
-hex bolts, hex nuts and washers into a rack of storage bins. Two
-cameras close the loop: an overhead camera keeps track of the tray and the bin
-rack, and a wrist camera classifies the parts, checks every pick and reads an
-ArUco marker on each bin, so the bins can be rearranged and parts still go to
-the right place. The wrist camera is an Intel RealSense D435; its depth can also
-measure how thick each part is (a washer is thin, a nut is not), a check that
-is built in but switched off by default. The whole cell is run, tuned and
-debugged from a custom RViz panel.
+- **Injuries:** Body stressing injuries was the cause of 50000 serious worker compensation claims in Australia in 2023 [1]
+- **Errors:** Manual sorting is estimated to have a 0.7-4% error rate based on the HEART Framework [2]
+- **Time:** Staff spend time doing unskilled work they are not hired to do
 
-> **Names:** in the code and on the ROS topics the detector's labels are kept:
-> `hex_screw` = **bolt**, `hex_bolt` = **nut**, `washer`. The panel, RViz bin
-> labels and log messages show Bolts / Nuts / Washers.
+**Customer:**
+Small workshop ownder who wants the fastners sorted accurately, safely and as hands-off as possible.
+
+**Solution:**
+
+Autoonomous sorting arm using a UR5e with an electromagnet end effector. It uses both an overhead and wrist camera, 
+a tray that illuminates and a rack of bins tagged with ArUco markers.
+The customer can tip the fasteners onto the tray, press start and walk away.
+The UR5e arm then 
+1. Locates the tray and bin rack using the overhead camera and ArUco markers
+2. Reads the ArUco markers on the bins using the wrist camera
+3. Identifies the different fasteners as a bolt, nut or washer
+4. Picks the closest part to the arm, verfies that it has picked it up and attempts to re-pick it if there was a drop
+5. Inserts teh part into the corresponding bin until the tray is empty
+
+As a safety feature, if a hand enters a workspace, the robot will freeze. Once the workspace is clear, 
+the robot re-locates everything and continues sorting. The whole process is also visualised in RViz.
 
 ## Table of Contents
 
