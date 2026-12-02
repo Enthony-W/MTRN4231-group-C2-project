@@ -553,22 +553,17 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 
 ### Future Versions of the Autonomous Sorting System
 
-- **Fewer markers.** Today the table, tray, rack and every bin carry an ArUco
-  marker: simple and reliable, but a marker hidden by a cable can't be
-  tracked. The table markers could be replaced by a one-off calibration set
-  from the panel, and the bin markers by reading the bins' printed labels
-  (text detection), which people can read too.
-- **Several parts per trip**: picking a few of the same type at once to cut
-  the time per part, since the arm's speed is capped.
-
-- Fastener **size** classification (M2-M6) and the per-bin **quantity caps**
-  from the original requirements.
-- Dispersing overlapping parts (a sweep move) instead of skipping them.
-- Faster cycles: pre-planned paths between fixed waypoints, and verifying the
-  pick from the place approach instead of a separate stop.
-- Calibrated wrist camera and depth for 3D part poses.
-- A certified safety layer (light curtain / safety-rated scanner) in place of
-  the vision guard, which is a demonstration aid only.
+- **Fewer markers:** The table, tray, rack and every bin carry an ArUco
+  marker. Although this is common, smaller manufacturing facilities may not want that aesthetic.
+  Having more markers also made getting cables away from them more difficult. In future versions, 
+  the table markers will be replaced by a one-off calibration set
+  of the workspace. Using ArUco markers for the bins will also be iterated on by having our 
+  system run text detection. Allowing customers to use printed labels that people can read.
+- **Increasing sorting speed:** The arm speed is capped, meaning that each cycle is slow. The next version will pick up several parts of the same type per cycle.
+- **Fastener sizing:** To be more useful in a workspace environment, newer versions will verify the different sizes of the fasteners and deposit them in the appropriate bins. This would mean removing the necessity for the illuminated tray to use the depth camera to identify the fastener's thickness.
+- **Connected fasteners:** As of now, fasteners that are too close together are skipped as the camera perception struggles to identify them. An extension would be training the CLIP system more and manually drawing the mask around each fastener when next to each other.
+- ** Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in lab testing. Once this is worked on in later versions, there will be an noticable increase in speed and effectivness of the UR5e.
+- ** Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed as if customers wear long sleeve clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all forgein objects entering the area around the arm, making it more secure and safe.
 
 ### What makes it effective
 
