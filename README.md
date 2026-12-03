@@ -595,10 +595,10 @@ Print at 100 % from `src/CameraPerception/markers/`:
 
 | Markers | Dictionary | Where | File |
 |---|---|---|---|
-| 7-10 (70 mm) | `DICT_4X4_50` | Table, at the lab's measured positions in the robot base frame (`reference_xy` in `config/detector_params.yaml`); they also mark out the workspace guard's zone | `aruco_ids_7-9_70mm.pdf`, `aruco_id10_70mm.pdf` |
-| 0-3 (50 mm) | `DICT_ARUCO_ORIGINAL` (original 5×5) | Tray corners, centres 270 × 180 mm apart: 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above | `tray_markers_original5x5_ids_0-3_50mm.pdf` |
-| 4, 5 (50 mm), 14, 15 (25 mm) | `DICT_4X4_50` | Bin rack base plate (`rack_marker_placement.png`) | `rack_markers_ids_4-5-14-15.pdf` |
-| 20-28 (25 mm) | `DICT_4X4_50` | One card per bin, flap hooked over the bottom lip of the slot | `bin_markers_ids_20-28_25mm.pdf` |
+| 7-10 (70 mm) | `DICT_4X4_50` | Table, at the lab's measured positions in the robot base frame (`reference_xy` in `config/detector_params.yaml`); they also mark out the workspace guard's zone | [aruco_ids_7-9_70mm.pdf](src/CameraPerception/markers/aruco_ids_7-9_70mm.pdf), [aruco_id10_70mm.pdf](src/CameraPerception/markers/aruco_id10_70mm.pdf) |
+| 0-3 (50 mm) | `DICT_ARUCO_ORIGINAL` (original 5×5) | Tray corners, centres 270 × 180 mm apart: 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above | [tray_markers_original5x5_ids_0-3_50mm.pdf](src/CameraPerception/markers/tray_markers_original5x5_ids_0-3_50mm.pdf) |
+| 4, 5 (50 mm), 14, 15 (25 mm) | `DICT_4X4_50` | Bin rack base plate (`rack_marker_placement.png`) | [rack_markers_ids_4-5-14-15.pdf](src/CameraPerception/markers/rack_markers_ids_4-5-14-15.pdf) |
+| 20-28 (25 mm) | `DICT_4X4_50` | One card per bin, flap hooked over the bottom lip of the slot | [bin_markers_ids_20-28_25mm.pdf](src/CameraPerception/markers/bin_markers_ids_20-28_25mm.pdf) |
 
 ### 5.5 Configuration files and environment variables
 
