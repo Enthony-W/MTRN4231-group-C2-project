@@ -635,7 +635,9 @@ From testing, the system excels in the accuracy category, meeting all associated
 
 Ultimately, the central sorting functionality of the system is robust and adaptable. The test results show perfect operation of fastener classification and a near-perfect first-try fastener pick-up rate. If the gripper fails to pick up a fastener on the first go, it simply rescans the tray, adapts, and retries the pick-up with a 100% tested success rate. A 100% place-down success rate was also observed. This is an excellent result, given the precision required for insertion into the tightly clustered, angled bin openings, and the adaptability needed to orient the long axes of screws parallel to bin lips so as to avoid collision. Innovation and adaptability are evident in the system's ability to recover if the user swaps two bins during operation, showcasing the solution's applicability in real-world workspaces.
 
-[Watch the demonstration videos](#demonstration-video) for instances of each of the stated functionalities.
+[Watch the demonstration videos](#demonstration-video) for instances of each of the stated functionalities. These videos were edited to include accompanying visualisation.
+
+[Watch an unedited video](https://unsw-my.sharepoint.com/:v:/g/personal/z5482093_ad_unsw_edu_au/IQCb8E49n3pER5ca3am4v9hiAX8LwjhW8JwW8rnrKEAP7PA?e=1GwyXk) of a full sorting operation for 11 fasteners, taken during the testing process. This video also includes bin swapping and autonomous recovery from 2:09 to 3:15.
 
 ---
 
