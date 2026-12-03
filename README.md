@@ -38,7 +38,7 @@ effector. It uses an overhead and wrist camera, a backlit tray and a rack of
 bins tagged with ArUco markers. 
 
 It has been designed so that the customer can tips the fasteners onto the tray, press Start and walk away. 
-The UR5E arm then:
+The UR5e arm then:
 
 1. Locates the tray and bin rack with the overhead camera and ArUco markers.
 2. Reads the ArUco marker on each bin with the wrist camera.
@@ -342,9 +342,9 @@ The camera feeds display the live annotated wrist and overhead camera views. Ann
 
 ![Visualisation main window](docs/images/cp_main.png)
 
-**Tabs**
+**Additional Tabs**
 
-Additional tabs on the right side of the control panel allow the user to toggle out of the camera feeds and into specific debugging areas. These are summarised below.
+Additional tabs on the right side of the control panel allow the user to toggle out of the camera feeds and into specific debugging areas.
 
 | Tab | What it is for |
 |---|---|
@@ -546,29 +546,96 @@ Automated tests (no hardware): `bash tests/run_all_tests.sh` and
 
 ## 6. Results and Demonstration
 
-Design goals from Gateway 1 and measured performance. Figures marked *demo
-run* come from the recorded run on 27 Nov (one run; the videos above), read from the control panel's state and counts frame by frame.
+The design goals spanning speed, accuracy, robustness and repeatability were defined in Gateway 1. With the repository version dated 27 November, 5 full tests were conducted to assess performance against the goals. Each test involved a full sorting operation with 11 fasteners placed randomly on the backlit tray for a total of 55 fasteners sorted. The following fasteners were used, spanning a range of sizes, colours and shapes to demonstrate classification robustness.
 
-| Metric | Target | Result |
-|---|---|---|
-| Classification accuracy (per part) | ≥ 95 % | **TODO** |
-| Pick success (first attempt) | ≥ 95 % | **TODO** |
-| Correct bin | ≥ 95 % | **TODO** |
-| Throughput | ≥ 5 parts/min | ~27.5 s per part ≈ 2.2 parts/min (*demo run*): **not met**, see below |
-| Bin scan after rearranging bins | correct every time | **TODO** (n / n) |
-| Recovery from a dropped part | detected and re-picked | **TODO** |
-| Workspace guard stop | arm halts, resumes when clear | 1 / 1: halted holding a part, then went home and re-read the bins when clear (*demo run*) |
++ M8x40 zinc-coated Phillips head screw, QTY 2
++ M6x50 black oxide-coated socket head screw, QTY 1
++ M8 zinc-coated hex nut, QTY 3
++ M10 brass-plated hex nut, QTY 2
++ M10 brass-plated washer, QTY 1
++ M7 stainless steel nyloc hex nut, QTY 1
++ M6 uncoated washer, QTY 1
 
-Throughput is well below the Gateway 1 target: each part takes a move to the
-tray, a 2 s settle before the camera is trusted, the pick, a return and
-verify, and a slot insertion and retract, all at the UR5e's capped joint
-speeds (the bin scan at Start takes a further ~12 s). We kept the verify step
-and the straight-line slot insertion because they are what make the sort
-reliable; skipping the separate verify stop is the first Version 2.0 speed-up
-(Section 7).
+The design goals, metrics and results are shown below.
 
-> **TODO:** run the trial in `docs/LAB_TRIAL.md` (20 mixed parts × 3 runs,
-> bins rearranged between runs) and fill the remaining rows.
+<table width="100%">
+  <colgroup>
+    <col width="15%">
+    <col width="30%">
+    <col width="20%">
+    <col width="15%">
+    <col width="20%">
+  </colgroup>
+  <thead>
+    <tr>
+      <th align="center">Category</th>
+      <th align="center">Metric</th>
+      <th align="center">Design Goal</th>
+      <th align="center">Result</th>
+      <th align="center">Sample Size</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center"><strong>Speed</strong></td>
+      <td align="center">Sorting throughput</td>
+      <td align="center">≥ 5 parts/min</td>
+      <td align="center">1.5 parts/min</td>
+      <td align="center">55 fasteners</td>
+    </tr>
+    <tr>
+      <td align="center" rowspan="4"><strong>Accuracy</strong></td>
+      <td align="center">Classification success</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">100%</td>
+      <td align="center">55 fasteners</td>
+    </tr>
+    <tr>
+      <td align="center">First-attempt pick-up success</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">95.56%</td>
+      <td align="center">55 fasteners</td>
+    </tr>
+    <tr>
+      <td align="center">First-attempt place-down success</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">100%</td>
+      <td align="center">55 fasteners</td>
+    </tr>
+    <tr>
+      <td align="center">Workspace guard arm detection</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">100%</td>
+      <td align="center">20 trials, 4 people</td>
+    </tr>
+    <tr>
+      <td align="center" rowspan="2"><strong>Robustness</strong></td>
+      <td align="center">Recovery from failed pick-up</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">100%</td>
+      <td align="center">55 fasteners</td>
+    </tr>
+    <tr>
+      <td align="center">Recovery from bin swap</td>
+      <td align="center">≥ 95%</td>
+      <td align="center">60%</td>
+      <td align="center">5 trials</td>
+    </tr>
+    <tr>
+      <td align="center"><strong>Repeatability</strong></td>
+      <td align="center">All design goals met for 50+ fasteners sorted</td>
+      <td align="center">See above</td>
+      <td align="center">No</td>
+      <td align="center">See above</td>
+    </tr>
+  </tbody>
+</table>
+
+From testing, the system excels in the accuracy category, meeting all associated design goals across the classification, pick-up, place-down and safety functionalities. However, the system is 3.33 times slower than the target sorting throughput. Its recovery from a human reaching into the workspace and swapping two bins is another key area for improvement, with poor performance due to its susceptibility to erroring when met with edge cases such as an arm obstructed by the UR5e or multiple workspace incursions in quick succession. These issues will guide [future development](#72-future-versions-of-the-autonomous-sorting-system).
+
+Ultimately, the central sorting functionality of the system is robust and adaptable. The test results show perfect operation of fastener classification and a near-perfect first-try fastener pick-up rate. If the gripper fails to pick up a fastener on the first go, it simply rescans the tray, adapts, and retries the pick-up with a 100% tested success rate. A 100% place-down success rate was also observed. This is an excellent result, given the precision required for insertion into the tightly clustered, angled bin openings, and the adaptability needed to orient the long axes of screws parallel to bin lips so as to avoid collision. Innovation and adaptability are evident in the system's ability to recover if the user swaps two bins during operation, showcasing the solution's applicability in real-world workspaces.
+
+[Watch the demonstration videos](#demonstration-video) for instances of each of the stated functionalities.
 
 ---
 
@@ -597,6 +664,7 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 - **Fastener sizing:** To be more useful in a workspace environment, newer versions will verify the different sizes of the fasteners and deposit them in the appropriate bins. This would mean removing the necessity for the illuminated tray to use the depth camera to identify the fastener's thickness.
 - **Connected fasteners:** As of now, fasteners that are too close together are skipped as the camera perception struggles to identify them. An extension would be training the CLIP system more and manually drawing the mask around each fastener when next to each other.
 - **Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in-lab testing. Once this is worked on in later versions, there will be a noticeable increase in speed and effectiveness of the UR5e.
+- **Improving bin swap recovery robustness:** Edge cases such as multiple workspace incursions in quick succession tend to cause the system to crash and fail to recover from a bin swap. Future iterations will prioritise addressing this, both in the task manager node and as a multi-node integration approach.
 - **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed, as if customers wear long-sleeved clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all foreign objects entering the area around the arm, making it more secure and safe.
 
 ### 7.3 What makes it effective
