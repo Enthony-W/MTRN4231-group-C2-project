@@ -233,17 +233,21 @@ the action and service types (3.5) that these packages use.
 
 ### 3.3 Node functions
 
-| Node | Function |
-|---|---|
-| `task_manager` | Runs the state machine (3.4): chooses the part nearest the robot, sends `Manipulate` goals, checks every pick, handles operator commands and retries. Pick height per type (`pick_z` + `pick_z_change_<type>`, washers 8 mm lower by default, or `pick_z_<type>` outright) and magnet strength per type, all changeable live. After a workspace-guard stop it goes home and locates the tray, rack and bins again before carrying on. A part the arm cannot reach is skipped (the list is cleared at every Start), but a pick that was planned and never carried out (pendant program stopped, protective stop) is an `ERROR`, not a skip. Publishes the counts it actually picked from (`/task_manager/tray_count`, `/tray_pieces`, only updated in DETECTING / VERIFYING, so they don't flicker) and one event per step (`/task_manager/events`). |
-| `manipulator` | Turns a goal into motion: a fixed home joint configuration, IK solutions ranked and planned with MoveIt (the two best are compared and the lower-cost one is used: cost terms avoid big wrist rotations and elbows below the wrist; hard arm height limit; safety planes and the floor as collision boxes; tray and rack as live collision meshes), straight-line approach and retract for picks and places, switches the magnet, and halts at once on a workspace-guard stop or ABORT (magnet off). Reports every plan on `/manipulator/plan_status`, and when a straight move is blocked, which bodies collide. |
-| `gripper_bridge` | `/set_magnet` service → `M<0-100>` serial commands; 1 Hz heartbeat (`?` → `STATE M<n>`, `/gripper/state`); magnet off on exit or Arduino loss. |
-| `fastener_detector` | Wrist camera, headless (run from the panel's Detector tab) or with its own window: finds the tray markers, segments and classifies every part (shapes + CLIP with our trained head) and publishes the parts as `/fastener_detector/pieces` in the tray frame. Can run a second camera at the same time. |
-| `tray_localiser` | Overhead camera: tray pose (markers 0-3) and rack pose (markers 4, 5, 14, 15) relative to table markers 7-10; `/locate_tray` service and a live update every 0.5 s. Only square, same-size markers count, so the tray's black border can't be read as marker 0. |
-| `bin_tag_detector` | Wrist camera at the bin scan pose: which bin marker (IDs 20-28) is in which rack slot; `/bin_tags/scan`. |
-| `workspace_guard` | Overhead camera: skin-coloured, moving, non-background blobs inside the zone of table markers 7-10 (pushed 100 mm out over the front of the bin rack) → `/workspace_guard/stop`. Learns which skin-like colours the wooden bench has and ignores them; relearns them by itself if the light changed. Annotated debug picture for the panel's Guard tab. |
-| `scene_visualiser` | RViz markers and TF for tray, rack and bins; keeps the type → marker assignment and turns each bin scan into `/cell/bin_labels`. `place_pullback` (how deep parts go into a bin) can be changed live. |
-| `video_source` | Publishes a camera or HTTP stream (Windows webcam server) as an image topic; reopens a lost stream. |
+Interfaces: the topics each node publishes and subscribes to, the services it
+provides (**Service**) or calls (**Calls**), and its actions. Each node's
+`status` topic and annotated debug images are left out, as in 3.1.
+
+| Node | What it does | Interfaces |
+|---|---|---|
+| `task_manager` | The "brain". Runs the sorting state machine (3.4): chooses the next part (the one nearest the robot), tells the manipulator where to move, checks every pick with the wrist camera, and pauses or resumes for the workspace guard and the panel's buttons. | **Action client:** `manipulate` (Manipulate)<br>**Calls:** `/locate_tray` (LocateTray), `/bin_tags/scan` (Trigger), `/set_magnet` (SetMagnet, on Abort)<br>**Service:** `/task_manager/command` (TaskCommand)<br>**Subscribes:** `/fastener_detector/pieces`, `/tray_localiser/tray_pose`, `/workspace_guard/stop`, `/workspace_guard/active`, `/cell/bin_labels`, `/cell/bin_marker_types`<br>**Publishes:** `/tray_pose`, `/task_manager/{state, sorted, tray_count, events, tray_pieces, held}`, TF `tray` |
+| `manipulator` | Moves the arm. Plans each move with MoveIt around the tray, bin rack, table and safety planes, moves straight down and up to pick and place, switches the magnet, and stops at once on a guard stop or Abort. | **Action server:** `manipulate` (Manipulate)<br>**Action client (MoveIt):** `move_action`, `execute_trajectory`<br>**Calls:** `/set_magnet` (SetMagnet), `/apply_planning_scene`, `/check_state_validity`<br>**Subscribes:** `/tray_pose`, `/storage_bin_rack_pose`, `/workspace_guard/stop`, `/workspace_guard/enable`, `/gripper/state`<br>**Publishes:** `/workspace_guard/active`, `/manipulator/plan_status`, `/magnet_strength` |
+| `gripper_bridge` | Connects ROS to the Arduino over USB: switches the magnet when asked and reports the strength the Arduino confirms. Turns the magnet off when the node shuts down. | **Service:** `/set_magnet` (SetMagnet)<br>**Publishes:** `/gripper/state`<br>USB serial to the Arduino |
+| `fastener_detector` | Finds every part on the tray in the wrist camera image, works out its type (shape rules plus our trained CLIP classifier) and publishes where each one is, in the tray frame. | **Input:** wrist camera stream (HTTP :8082, not a ROS topic)<br>**Publishes:** `/fastener_detector/pieces` (Detection3DArray)<br>**Service:** `/fastener_detector/command` (TaskCommand, from the panel's Detector tab) |
+| `tray_localiser` | Finds the tray and the bin rack on the table from their ArUco markers in the overhead camera, and keeps their positions updated every 0.5 s. | **Subscribes:** `/overhead_camera/image_raw`<br>**Service:** `/locate_tray` (LocateTray)<br>**Publishes:** `/tray_localiser/tray_pose`, `/bin_rack_pose`, TF `tray_markers` |
+| `bin_tag_detector` | Reads the marker on each bin with the wrist camera, so each part type goes to the bin carrying its marker. | **Subscribes:** `/wrist/color/image_raw`<br>**Service:** `/bin_tags/scan` (Trigger)<br>**Publishes:** `/cell/bin_markers` |
+| `workspace_guard` | Watches the work area with the overhead camera and tells the robot to stop when a person's hand or arm reaches in. | **Subscribes:** `/overhead_camera/image_raw`<br>**Publishes:** `/workspace_guard/stop` (Bool, 10 Hz)<br>**Service:** `/workspace_guard/reset`, `/workspace_guard/reset_learn_now` (Trigger) |
+| `scene_visualiser` | Draws the tray, rack, bins and parts in RViz, keeps their positions up to date and matches each part type to its bin. | **Subscribes:** `/tray_pose`, `/bin_rack_pose`, `/task_manager/tray_pieces`, `/task_manager/held`, `/cell/bin_markers`, `/cell/set_bin_markers`, `/magnet_strength`<br>**Publishes:** `/storage_bin_rack_pose`, `/cell/bin_labels`, `/cell/bin_marker_types`, `/scene_visualiser/markers`, TF `bin_rack`, `bin_N`, `bin_N_place`<br>**Parameter:** `place_pullback` (changed live from the panel) |
+| `video_source` | Turns a camera stream from Windows into a ROS image topic and reconnects if the stream drops. Runs twice, as `overhead_video_source` and `wrist_video_source`. | **Input:** HTTP stream (:8081 overhead, :8082 wrist)<br>**Publishes:** `/overhead_camera/image_raw` or `/wrist/color/image_raw`<br>**Service:** `~/reopen` (Trigger) |
 
 ### 3.4 State machine (closed-loop behaviour)
 
@@ -646,10 +650,10 @@ Print at 100 % from `src/CameraPerception/markers/`:
 
 | Markers | Dictionary | Where | File |
 |---|---|---|---|
-| 7-10 (70 mm) | `DICT_4X4_50` | Table, at the lab's measured positions in the robot base frame (`reference_xy` in `config/detector_params.yaml`); they also mark out the workspace guard's zone | `aruco_ids_7-9_70mm.pdf`, `aruco_id10_70mm.pdf` |
-| 0-3 | `DICT_ARUCO_ORIGINAL` (original 5×5) | Tray corners, centres 270 × 180 mm apart: 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above | `tray_markers_original5x5_ids_0-3_70mm.pdf` (or `_30mm`) |
-| 4, 5 (50 mm), 14, 15 (25 mm) | `DICT_4X4_50` | Bin rack base plate (`rack_marker_placement.png`) | `rack_markers_ids_4-5-14-15.pdf` |
-| 20-28 (25 mm) | `DICT_4X4_50` | One card per bin, flap hooked over the bottom lip of the slot | `bin_markers_ids_20-28_25mm.pdf` |
+| 7-10 (70 mm) | `DICT_4X4_50` | Table, at the lab's measured positions in the robot base frame (`reference_xy` in `config/detector_params.yaml`); they also mark out the workspace guard's zone | [aruco_ids_7-9_70mm.pdf](src/CameraPerception/markers/aruco_ids_7-9_70mm.pdf), [aruco_id10_70mm.pdf](src/CameraPerception/markers/aruco_id10_70mm.pdf) |
+| 0-3 (50 mm) | `DICT_ARUCO_ORIGINAL` (original 5×5) | Tray corners, centres 270 × 180 mm apart: 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above | [tray_markers_original5x5_ids_0-3_50mm.pdf](src/CameraPerception/markers/tray_markers_original5x5_ids_0-3_50mm.pdf) |
+| 4, 5 (50 mm), 14, 15 (25 mm) | `DICT_4X4_50` | Bin rack base plate (`rack_marker_placement.png`) | [rack_markers_ids_4-5-14-15.pdf](src/CameraPerception/markers/rack_markers_ids_4-5-14-15.pdf) |
+| 20-28 (25 mm) | `DICT_4X4_50` | One card per bin, flap hooked over the bottom lip of the slot | [bin_markers_ids_20-28_25mm.pdf](src/CameraPerception/markers/bin_markers_ids_20-28_25mm.pdf) |
 
 ### 5.5 Configuration files and environment variables
 
@@ -815,7 +819,7 @@ log ends with `0 fasteners on tray` and `DETECTING -> DONE`.
 |---|---|
 | Robot never turns green | Robot IP / network, External Control program playing on the pendant |
 | `home request failed: MoveIt failed to execute ...` straight after Start | The External Control program is not playing yet: press Play and wait for `Robot connected to reverse interface` before Start |
-| `bin scan request failed: No IK solution for the pose`, then `Could not reach the bin scan pose` | The rack is too far from the robot for the scan pose (camera 0.3 m in front of the middle bin marker). Move it closer: the log's `rack at (x, y)` after LOCATING_TRAY; in our cell x ≈ -0.60 m worked, -0.68 m and further did not. Or try another `bin_scan_tilt_deg` / `bin_scan_distance` |
+| `bin scan request failed: No IK solution for the pose`, then `Could not reach the bin scan pose` | The scan pose (wrist camera 0.3 m in front of the middle bin marker, 45° down) is in reach, but every way to it hits something (tray, rack, safety boxes) or breaks the posture rules (elbow below wrist, 0.90 m ceiling). Usually the rack is too close to the tray: keep their centres ≥ 0.33 m apart (`tray centre` and `rack at` in the log after LOCATING_TRAY), the rack square to the robot and no further out than x ≈ -0.70 m. Or try another `bin_scan_tilt_deg` / `bin_scan_distance` |
 | Arm does not move on the real robot | Workspace guard row: `STOP` (clear the area, Reset) or `Not running`; or switch it off in the panel |
 | `Bin scan: no bin found for washer (marker 22)` | Card missing or hidden; Bins tab assignment; Cameras tab → *Wrist – bin markers* |
 | `no answer from the manipulator` | Wait for MoveIt to start; copy the logs with `bash scripts/save_logs.sh` (latest `~/.ros/log` run → `logs/`) |
