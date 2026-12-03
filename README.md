@@ -330,32 +330,66 @@ flowchart LR
 
 ### 3.3 System visualisation
 
-RViz (launched with the control panel) shows the robot model with the end
-effector, the tray and the parts the camera counted on it (updated only when
-the task manager reads the camera, so they don't flicker while the arm
-moves), the part on the magnet, the bin rack and the labelled bins (green
-labels = read from the bin markers), the TF frames and the safety boxes.
+**Main window**
 
-The **C2 control panel** (`src/c2_control_panel`, RViz plugin) runs the cell:
+RViz2 visualises the system in real time and provides a control panel interface for control, configuration and troubleshooting. The main window features three elements: system status, workspace overview and camera feeds.
 
-| Part / tab | What it is for |
+The system status, located in the top-left, provides a high-level overview of key information useful during runtime. This includes hardware connectivity, workspace guard activity, fastener counts, and a green box showing the system state, or a red box if the state is ERROR. The interface also allows the user to start, stop, abort or reset the system.
+
+The workspace overview visualises the real-time geometries of the UR5e robot, end-effector, tray and storage bin rack. It also displays the rear and right safety planes as red translucent planes; these are all reflective of collision objects within the motion planning space. Once the wrist camera has performed its first tray scan, fasteners will be displayed on the tablet, with orange, green and blue cylinders denoting nuts, washers and screws, respectively. The orientation of these cylinders is accurate to the real-life orientation of the fasteners. When the gripper is activated, it lights up yellow with a corresponding magnet-strength percentage annotation and shows a fastener attached if the closed-loop system has verified a fastener pick-up. Additionally, the storage bins are labelled with their fastener type assignments.
+
+The camera feeds display the live annotated wrist and overhead camera views. Annotations include fastener and ArUco marker detections, as well as human arm detections if a workspace incursion is detected by the guard.
+
+![Visualisation main window](docs/images/cp_main.png)
+
+**Tabs**
+
+Additional tabs on the right side of the control panel allow the user to toggle out of the camera feeds and into specific debugging areas. These are summarised below.
+
+| Tab | What it is for |
 |---|---|
-| Top | Device status (cameras, robot, end effector, workspace guard with Reset and on/off), task state, Start / Stop / **ABORT** (stop the move now, magnet off) / Reset, parts on the tray and sorted per type, magnet |
-| Cameras | Two camera panes with a view list (part detector, bin markers, overhead, workspace guard, detector camera 2) or any topic |
-| Test parts | Each subsystem on its own: magnet, locate, bin scan, home, above tray, bin approach, insert into a bin, pick and put back, sort one |
-| Bins | Which bin marker (20-28) each fastener type follows |
-| Tuning | Task manager settings, live: pick height (all types, per type), magnet strength, pick / place approach distance, settle time, retries, and the bin drop-off depth (`place_pullback`). **Save** writes `~/.ros/c2_tuning.yaml`, loaded at every launch |
-| Detector | The headless part detector on camera 1 and 2: start/stop, source, switches, tuning, status, **Restart cameras** |
-| Guard | The workspace guard's picture with its debug overlay (table colour, skin, arm pixels, blobs), every stage's share of the zone, Reset, Learn background now |
-| Health | Every node the launch should start: running / missing / running twice; camera streams; robot, gripper and guard messages arriving |
-| Stats | Per type: sorted, failed picks, skipped, cycle times; totals; Export CSV |
-| Planner | Every arm move: planning time, IK solutions, the two candidates' costs, which was used, and the error if it failed (also in `logs/planner.txt`) |
-| Log | `/rosout` from the C2 nodes |
+| Test parts | Each functionality can be independently operated: activate magnet, locate fasteners, scan bins, home, go above tray, go to bin approach, insert into a bin, perform one sorting cycle, etc. |
+| Bins | Allows allocation of storage bin markers to fastener types. |
+| Tuning | General settings such as magnet strength per fastener type and linear retraction distances are exposed to the user, allowing adjustments. |
+| Detector | Camera settings such as start/stop, source, switches, tuning and status are exposed to the user. |
+| Guard | The workspace guard's picture with its debug overlay, including table colour, skin, arm pixels and blobs. |
+| Health | Displays node health status on a node-by-node basis. |
+| Stats | Task manager event logging. |
+| Planner | Logging for every UR5e move: planning time, IK solutions, candidate costs and any errors. |
+| Log | Displays all logs, streamed from `/rosout`. |
 
-![RViz: parts on the tray](docs/images/rviz_fasteners_on_tray.png)
-![RViz: part on the magnet](docs/images/rviz_part_on_magnet.png)
-
-> **TODO:** screenshot of the whole RViz window with the control panel.
+<table>
+  <tr>
+    <td width="33.33%" align="center"><strong>Test Parts</strong></td>
+    <td width="33.33%" align="center"><strong>Bins</strong></td>
+    <td width="33.33%" align="center"><strong>Tuning</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/cp_test_parts.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_bins.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_tuning.png" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Detector</strong></td>
+    <td align="center"><strong>Guard</strong></td>
+    <td align="center"><strong>Health</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/cp_detector.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_guard.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_health.png" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Stats</strong></td>
+    <td align="center"><strong>Planner</strong></td>
+    <td align="center"><strong>Log</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/cp_stats.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_planner.png" width="100%"></td>
+    <td align="center"><img src="docs/images/cp_log.png" width="100%"></td>
+  </tr>
+</table>
 
 ### 3.4 Closed-loop operation
 
@@ -540,7 +574,7 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 
 ## 7. Discussion and Future Work
 
-### Engineering challenges
+### 7.1 Engineering challenges
 | Challenge | Why it was a challenge? |Our solution|
 |---|---|---|
 | Accurate fastener placement | The bins are stacked on top of one another. Fasteners go through a 35mm slot that is tilted 10° against the horizontal. | A straight-line approach and retraction cycle along the tool axis is used at the pick-up or place-down pose. |
@@ -551,7 +585,7 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 | False ArUco marker detection| The tray's black border would be seen as marker 0. This caused the system to be confused about the location of the tray, which stopped the arm. |A specification was added that the markers were always square.|
 |Lost MoveIt replies| When a new client is created and sends a request, in ROS2 the client may not always receive it within the expected time. Meaning that when MoveIt replied before it knew there was a new client, the reply was lost. |Instead of creating new clients, it is made once and is reused. If there is no response within 3s, the code sends it again.|
 
-### Future versions of the autonomous sorting system
+### 7.2 Future versions of the autonomous sorting system
 
 - **Fewer markers:** The table, tray, rack and every bin carry an ArUco
   marker. Although this is common, smaller manufacturing facilities may not want that aesthetic.
@@ -565,7 +599,7 @@ reliable; skipping the separate verify stop is the first Version 2.0 speed-up
 - **Smoothing out logic:** Some sections of logic are unintuitive. Some flaws were only identified by rigorous in-lab testing. Once this is worked on in later versions, there will be a noticeable increase in speed and effectiveness of the UR5e.
 - **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed, as if customers wear long-sleeved clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all foreign objects entering the area around the arm, making it more secure and safe.
 
-### What makes it effective
+### 7.3 What makes it effective
 
 The first reason as to why this solution is effective is that it mimics how fastener bins are typically organised in workshops. This means that the robot arm can slip into the workshop without much reorganisation. The closed loop allows for the robot to adapt and interact with changes to its environment. To do so, our product is designed to require no human interaction once it has been activated. This can be seen in how it checks that a piece has actually been picked. It can also be seen in the double layer of fastener detection to ensure that there are no mistakes that require human intervention.
 
