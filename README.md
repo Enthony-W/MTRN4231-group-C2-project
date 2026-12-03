@@ -71,6 +71,8 @@ camera, RViz, the wrist camera's part detection, the overhead camera's
 workspace guard and the control panel's state and counts, with captions for
 each step.
 
+Refer to [Results and Demonstration](#6-results-and-demonstration) for further details, and an unedited full sorting operation video (6 min 47 s, real time, with sound).
+
 ---
 
 ## 2. System Architecture
