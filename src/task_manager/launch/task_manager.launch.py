@@ -110,7 +110,7 @@ def generate_launch_description():
                                                value_type=float),
             'pick_retract_dist': 0.05,
             'place_retract_dist': 0.025,
-            'max_pick_attempts': 3,
+            'max_pick_attempts': 5,
             'magnet_strength': 100.0,       # % while picking, holding and placing
             # per type, overrides magnet_strength (-1 = use it). Tune on the robot
             'magnet_strength_hex_screw': -1.0,

@@ -1,20 +1,20 @@
 # The Screw Ups: Autonomous Fastener Sorter (MTRN4231 Group C2)
 ![Logo](docs/images/Logo.png)
-## Table of Contents
+## 1. Table of Contents
 
-1. [Project Overview](#1-project-overview)
-2. [System Architecture](#2-system-architecture)
-3. [Technical Components](#3-technical-components)
-4. [Installation and Setup](#4-installation-and-setup)
-5. [Running the System](#5-running-the-system)
-6. [Results and Demonstration](#6-results-and-demonstration)
-7. [Discussion and Future Work](#7-discussion-and-future-work)
-8. [Contributors and Roles](#8-contributors-and-roles)
-9. [Repository Structure](#9-repository-structure)
-10. [References and Acknowledgements](#10-references-and-acknowledgements)
+2. [Project Overview](#2-project-overview)
+3. [System Architecture](#3-system-architecture)
+4. [Technical Components](#4-technical-components)
+5. [Installation and Setup](#5-installation-and-setup)
+6. [Running the System](#6-running-the-system)
+7. [Results and Demonstration](#7-results-and-demonstration)
+8. [Discussion and Future Work](#8-discussion-and-future-work)
+9. [Contributors and Roles](#9-contributors-and-roles)
+10. [Repository Structure](#10-repository-structure)
+11. [References and Acknowledgements](#11-references-and-acknowledgements)
 
 ---
-## 1. Project Overview
+## 2. Project Overview
 
 **Problem:**
 Fasteners are everywhere: the global industrial fastener market was about
@@ -71,13 +71,13 @@ camera, RViz, the wrist camera's part detection, the overhead camera's
 workspace guard and the control panel's state and counts, with captions for
 each step.
 
-Refer to [Results and Demonstration](#6-results-and-demonstration) for further details, and an unedited full sorting operation video (6 min 47 s, real time, with sound).
+Refer to [Results and Demonstration](#7-results-and-demonstration) for further details, and an unedited full sorting operation video (6 min 47 s, real time, with sound).
 
 ---
 
-## 2. System Architecture
+## 3. System Architecture
 
-### 2.1 ROS 2 nodes, topics, services and actions
+### 3.1 ROS 2 nodes, topics, services and actions
 
 ```mermaid
 flowchart LR
@@ -92,6 +92,8 @@ flowchart LR
   ARD[(Arduino + magnet)]:::hw
   UR[(UR5e)]:::hw
 
+  OVS[overhead_video_source]:::cam
+  WVS[wrist_video_source]:::cam
   GUI["fastener_detector<br/>(part detector, headless)"]:::cam
   TL[tray_localiser]:::cam
   BT[bin_tag_detector]:::cam
@@ -103,71 +105,120 @@ flowchart LR
   MG[move_group]:::act
   DRV[ur_robot_driver]:::act
   SV[scene_visualiser]:::vis
+  RVIZ[RViz]:::vis
 
-  WR --> GUI
-  WR --> BT
-  OVH -- /overhead_camera/image_raw --> TL
-  OVH -- /overhead_camera/image_raw --> WG
+  %% cameras: HTTP streams from the Windows camera servers
+  OVH -- "HTTP :8081" --> OVS
+  WR -- "HTTP :8082" --> WVS
+  WR -- "HTTP :8082" --> GUI
+  OVS -- /overhead_camera/image_raw --> TL
+  OVS -- /overhead_camera/image_raw --> WG
+  WVS -- /wrist/color/image_raw --> BT
 
+  %% perception <-> task manager
   GUI -- "/fastener_detector/pieces<br/>(Detection3DArray)" --> TM
-  WR -. "depth (HTTP /depth, off by default)" .-> GUI
-  TL -- "/locate_tray (srv LocateTray)" --> TM
-  TL -- /bin_rack_pose --> SV
-  TM -- "/tray_pose" --> SV
-  TM -- "/tray_pose (collision object)" --> MAN
-  BT -- "/bin_tags/scan (srv Trigger)" --> TM
-  BT -- /cell/bin_markers --> SV
-  WG -- "/workspace_guard/stop (Bool, 10 Hz)" --> MAN
-  WG -- /workspace_guard/stop --> TM
+  TL -- "/tray_localiser/tray_pose<br/>(live, every 0.5 s)" --> TM
+  TM -. "/locate_tray<br/>(LocateTray)" .-> TL
+  TM -. "/bin_tags/scan<br/>(Trigger)" .-> BT
+  WG -- "/workspace_guard/stop<br/>(Bool, 10 Hz)" --> TM
+  WG -- /workspace_guard/stop --> MAN
 
-  PANEL -- "/task_manager/command (srv TaskCommand)" --> TM
+  %% scene: rack, bins, tray
+  TL -- /bin_rack_pose --> SV
+  BT -- /cell/bin_markers --> SV
+  SV -- "/cell/bin_labels,<br/>/cell/bin_marker_types" --> TM
+  TM -- "/tray_pose,<br/>/task_manager/tray_pieces, /held" --> SV
+  TM -- "/tray_pose (collision object)" --> MAN
+  SV -- "/storage_bin_rack_pose<br/>(collision object)" --> MAN
+  SV -- "/scene_visualiser/markers, TF" --> RVIZ
+
+  %% arm and magnet
+  TM == "manipulate<br/>(Manipulate)" ==> MAN
+  MAN -- /workspace_guard/active --> TM
+  MAN -. "/set_magnet<br/>(SetMagnet)" .-> GB
+  TM -. "/set_magnet<br/>(on Abort)" .-> GB
+  GB -- "USB serial" --> ARD
+  MAN == "move_action,<br/>execute_trajectory" ==> MG
+  MAN -. /apply_planning_scene .-> MG
+  MG == follow_joint_trajectory ==> DRV
+  DRV -- Ethernet --> UR
+
+  %% operator
+  PANEL -. "/task_manager/command<br/>(TaskCommand)" .-> TM
+  PANEL -. "/fastener_detector/command<br/>(TaskCommand)" .-> GUI
+  PANEL -. /set_magnet .-> GB
+  PANEL -. "set_parameters<br/>(Tuning tab)" .-> TM
+  PANEL -. "set_parameters<br/>(place_pullback)" .-> SV
   PANEL -- /cell/set_bin_markers --> SV
   PANEL -- /workspace_guard/enable --> MAN
-  SV -- "/cell/bin_labels, /cell/bin_marker_types" --> TM
-  TM -- "/task_manager/state, /sorted, /held,<br/>/tray_count, /events" --> PANEL
-  TM -- /task_manager/tray_pieces --> SV
-  MAN -- /manipulator/plan_status --> PANEL
-  PANEL -- "parameters (Tuning tab)" --> TM
-  PANEL -- "place_pullback (Tuning tab)" --> SV
-  TM -- "manipulate (action Manipulate)" --> MAN
-
-  MAN -- "/set_magnet (srv SetMagnet)" --> GB
-  GB -- "USB serial" --> ARD
-  MAN -- "MoveGroup / ApplyPlanningScene" --> MG
-  MG -- trajectories --> DRV --> UR
-  SV -- "/scene_visualiser/markers, TF" --> RVIZ[RViz]:::vis
+  TM -- "/task_manager/state, /sorted,<br/>/tray_count, /events" --> PANEL
+  MAN -- "/manipulator/plan_status,<br/>/workspace_guard/active" --> PANEL
 ```
 
-> **TODO:** add an `rqt_graph` screenshot from a running system
-> (`docs/images/rqt_graph.png`) as a check against this hand-drawn graph.
+**How to read it:** a solid arrow is a **topic** (publisher → subscriber), a
+dotted arrow is a **service** (caller → server) and a thick arrow is an
+**action** (client → server). Arrows to and from the grey hardware boxes are
+HTTP streams, USB serial or Ethernet, not ROS. Status and debug topics
+(`/rosout`, `/joint_states`, `/gripper/state`, each node's `status` topic and
+annotated images) are left out. TF frames are not drawn: `tray_localiser`
+broadcasts `tray_markers` (the frame the parts are reported in),
+`task_manager` broadcasts `tray`, and `scene_visualiser` broadcasts
+`bin_rack`, `bin_N` and `bin_N_place` (where the arm drops a part into bin N).
 
-### 2.2 Packages
+### 3.2 Packages
 
 ```mermaid
-flowchart TB
+flowchart LR
+  classDef cam fill:#e3f2fd,stroke:#1565c0,color:#000
+  classDef ctl fill:#fff3e0,stroke:#ef6c00,color:#000
+  classDef act fill:#e8f5e9,stroke:#2e7d32,color:#000
+  classDef vis fill:#f3e5f5,stroke:#6a1b9a,color:#000
+
   subgraph perception["fastener_detector (src/CameraPerception)"]
-    gui[part detector] --- tl[tray_localiser] --- bt[bin_tag_detector] --- wg[workspace_guard]
+    gui[part detector]:::cam
+    tl[tray_localiser]:::cam
+    bt[bin_tag_detector]:::cam
+    wg[workspace_guard]:::cam
   end
   subgraph control["task_manager"]
-    tm[task_manager state machine]
-  end
-  subgraph actuation["actuation"]
-    man[manipulator] --- gb[gripper_bridge]
-  end
-  subgraph viz["visualisation + bin_rack_description"]
-    sv[scene_visualiser] --- urdf[URDF: UR5e + end effector, rack, bins]
+    tm[task_manager]:::ctl
   end
   subgraph ui["c2_control_panel"]
-    panel[RViz panel]
+    panel[RViz panel]:::ctl
   end
-  ifc["custom_interfaces<br/>Manipulate.action, SetMagnet, LocateTray, TaskCommand"]
-  perception -->|parts, tray pose, bin markers, guard| control
-  ui -->|commands| control
-  control -->|Manipulate goals| actuation
-  perception -->|tray / rack poses| viz
-  viz -->|bin frames + labels| control
-  ifc -.-> control & actuation & perception & ui
+  subgraph actuation["actuation (+ UR driver, MoveIt)"]
+    man[manipulator]:::act
+    gb[gripper_bridge]:::act
+  end
+  subgraph viz["visualisation + bin_rack_description"]
+    sv[scene_visualiser]:::vis
+    urdf["URDF: UR5e + end effector,<br/>rack, bins"]:::vis
+  end
+
+  gui -- /fastener_detector/pieces --> tm
+  tl -- /tray_localiser/tray_pose --> tm
+  tm -. /locate_tray .-> tl
+  tm -. /bin_tags/scan .-> bt
+  wg -- /workspace_guard/stop --> tm
+  wg -- /workspace_guard/stop --> man
+  tl -- /bin_rack_pose --> sv
+  bt -- /cell/bin_markers --> sv
+  sv -- /cell/bin_labels --> tm
+  tm -- "/tray_pose,<br/>/task_manager/tray_pieces" --> sv
+  tm -- /tray_pose --> man
+  sv -- /storage_bin_rack_pose --> man
+  tm == manipulate ==> man
+  man -. /set_magnet .-> gb
+  panel -. /task_manager/command .-> tm
+  tm -- "/task_manager/state,<br/>counts" --> panel
+  panel -- /cell/set_bin_markers --> sv
 ```
+
+Each box is a package with its nodes, joined by the main sorting flow (3.1
+has every connection), drawn with the same arrows as 3.1: solid = topic,
+dotted = service, thick = action. Not drawn: `c2_bringup`, whose launch files
+start every node shown, and `custom_interfaces`, which has no nodes but holds
+the action and service types (3.5) that these packages use.
 
 | Package | Contents |
 |---|---|
@@ -176,41 +227,49 @@ flowchart TB
 | `fastener_detector` (`src/CameraPerception`) | All vision: part detector (wrist camera; runs headless, controlled from the panel's Detector tab, or with its own window via `detector_gui:=true`), tray + rack localiser (overhead), bin marker reader (wrist), workspace guard (overhead), camera stream sources. |
 | `visualisation` | URDF of the UR5e with our end effector (visual and collision meshes, wrist camera and `magnet_tip` frames); `scene_visualiser` (tray, rack, bins, the parts on the tray, the held part and bin labels in RViz; the bin TF frames the arm places into). |
 | `bin_rack_description` | Bin rack geometry and the slot/place pose of each of the 9 bins. |
-| `c2_control_panel` | RViz panel: start/stop/abort, live counts, device status, and tabs for camera views, per-part tests, bin marker assignment, live tuning (pick heights, magnet, approach distances, bin drop-off depth), the part detector, the workspace guard's view, system health, run stats and motion planning (see 3.3). |
+| `c2_control_panel` | RViz panel: start/stop/abort, live counts, device status, and tabs for camera views, per-part tests, bin marker assignment, live tuning (pick heights, magnet, approach distances, bin drop-off depth), the part detector, the workspace guard's view, system health, run stats and motion planning (see 4.3). |
 | `c2_bringup` | Launch files that start the whole cell in one command: `lab.launch.py` (real robot) and `sim.launch.py` (everything simulated). |
 | `custom_interfaces` | Our action and service definitions (below). |
 
-### 2.3 Node functions
+### 3.3 Node functions
 
 | Node | Function |
 |---|---|
-| `task_manager` | Runs the state machine (2.4): chooses the part nearest the robot, sends `Manipulate` goals, checks every pick, handles operator commands and retries. Pick height per type (`pick_z` + `pick_z_change_<type>`, washers 8 mm lower by default, or `pick_z_<type>` outright) and magnet strength per type, all changeable live. After a workspace-guard stop it goes home and locates the tray, rack and bins again before carrying on. A part the arm cannot reach is skipped (the list is cleared at every Start), but a pick that was planned and never carried out (pendant program stopped, protective stop) is an `ERROR`, not a skip. Publishes the counts it actually picked from (`/task_manager/tray_count`, `/tray_pieces`, only updated in DETECTING / VERIFYING, so they don't flicker) and one event per step (`/task_manager/events`). |
+| `task_manager` | Runs the state machine (3.4): chooses the part nearest the robot, sends `Manipulate` goals, checks every pick, handles operator commands and retries. Pick height per type (`pick_z` + `pick_z_change_<type>`, washers 8 mm lower by default, or `pick_z_<type>` outright) and magnet strength per type, all changeable live. After a workspace-guard stop it goes home and locates the tray, rack and bins again before carrying on. A part the arm cannot reach is skipped (the list is cleared at every Start), but a pick that was planned and never carried out (pendant program stopped, protective stop) is an `ERROR`, not a skip. Publishes the counts it actually picked from (`/task_manager/tray_count`, `/tray_pieces`, only updated in DETECTING / VERIFYING, so they don't flicker) and one event per step (`/task_manager/events`). |
 | `manipulator` | Turns a goal into motion: a fixed home joint configuration, IK solutions ranked and planned with MoveIt (the two best are compared and the lower-cost one is used: cost terms avoid big wrist rotations and elbows below the wrist; hard arm height limit; safety planes and the floor as collision boxes; tray and rack as live collision meshes), straight-line approach and retract for picks and places, switches the magnet, and halts at once on a workspace-guard stop or ABORT (magnet off). Reports every plan on `/manipulator/plan_status`, and when a straight move is blocked, which bodies collide. |
 | `gripper_bridge` | `/set_magnet` service → `M<0-100>` serial commands; 1 Hz heartbeat (`?` → `STATE M<n>`, `/gripper/state`); magnet off on exit or Arduino loss. |
-| `fastener_detector` | Wrist camera, headless (run from the panel's Detector tab) or with its own window: finds the tray markers, segments and classifies every part (shapes + CLIP with our trained head), optionally checks each washer / nut's thickness against the RealSense depth (≤ 3 mm washer, ≥ 5 mm nut; `depth_source`, off by default) and publishes the parts as `/fastener_detector/pieces` in the tray frame. Can run a second camera at the same time. |
+| `fastener_detector` | Wrist camera, headless (run from the panel's Detector tab) or with its own window: finds the tray markers, segments and classifies every part (shapes + CLIP with our trained head) and publishes the parts as `/fastener_detector/pieces` in the tray frame. Can run a second camera at the same time. |
 | `tray_localiser` | Overhead camera: tray pose (markers 0-3) and rack pose (markers 4, 5, 14, 15) relative to table markers 7-10; `/locate_tray` service and a live update every 0.5 s. Only square, same-size markers count, so the tray's black border can't be read as marker 0. |
 | `bin_tag_detector` | Wrist camera at the bin scan pose: which bin marker (IDs 20-28) is in which rack slot; `/bin_tags/scan`. |
 | `workspace_guard` | Overhead camera: skin-coloured, moving, non-background blobs inside the zone of table markers 7-10 (pushed 100 mm out over the front of the bin rack) → `/workspace_guard/stop`. Learns which skin-like colours the wooden bench has and ignores them; relearns them by itself if the light changed. Annotated debug picture for the panel's Guard tab. |
 | `scene_visualiser` | RViz markers and TF for tray, rack and bins; keeps the type → marker assignment and turns each bin scan into `/cell/bin_labels`. `place_pullback` (how deep parts go into a bin) can be changed live. |
 | `video_source` | Publishes a camera or HTTP stream (Windows webcam server) as an image topic; reopens a lost stream. |
 
-### 2.4 State machine (closed-loop behaviour)
+### 3.4 State machine (closed-loop behaviour)
 
 ```mermaid
 stateDiagram-v2
   [*] --> READY
   READY --> IDLE: Start
+  DONE --> IDLE: Start
+  ERROR --> IDLE: Start
   IDLE --> LOCATING_TRAY: at home
-  LOCATING_TRAY --> SCANNING_BINS: tray + rack found (Start only)
+  LOCATING_TRAY --> SCANNING_BINS: tray + rack found (after Start or a guard stop)
+  LOCATING_TRAY --> MOVING_TO_TRAY: tray found, bins not re-read (scan_bins false)
+  LOCATING_TRAY --> ERROR: tray not found within locate_timeout
   SCANNING_BINS --> MOVING_TO_TRAY: every type's marker found
-  SCANNING_BINS --> ERROR: marker missing
+  SCANNING_BINS --> PLACING: holding a part (after a guard stop)
+  SCANNING_BINS --> ERROR: marker missing or scan pose unreachable
   MOVING_TO_TRAY --> DETECTING
-  DETECTING --> PICKING: part chosen
+  DETECTING --> PICKING: part chosen (closest to the robot)
   DETECTING --> DONE: tray empty
-  PICKING --> RETURNING
+  PICKING --> RETURNING: picked
+  PICKING --> MOVING_TO_TRAY: part unreachable, skip it
+  PICKING --> ERROR: planned move never ran
   RETURNING --> VERIFYING
   VERIFYING --> PLACING: part left the tray
   VERIFYING --> DETECTING: dropped, re-detect and re-pick
+  VERIFYING --> ERROR: max_pick_attempts (5) failed picks
   PLACING --> MOVING_TO_TRAY: next part
   PLACING --> READY: Stop requested / one-part test
   DONE --> READY: reset
@@ -221,16 +280,23 @@ stateDiagram-v2
     Any state pauses while the workspace guard
     reports STOP. When clear: home (part held),
     locate tray + rack, read the bin markers,
-    then continue where it was.
+    then carry on (placing the held part first).
+  end note
+  note left of READY
+    ABORT from any state: cancel the move,
+    magnet off, then READY.
   end note
 ```
 
-Failed moves are retried (via home) up to `max_goal_retries` times before
-`ERROR`; a part that cannot be reached is skipped (skips are forgotten at
-every Start), but a move that never happened (pendant program stopped,
-protective stop) is an `ERROR`; picks up to `max_pick_attempts` (3).
+The closed loop is DETECTING → PICKING → RETURNING → VERIFYING: every pick
+is checked with the wrist camera before the part is placed, and a dropped
+part sends the arm back to DETECTING to choose again. Failed moves are
+retried (via home) up to `max_goal_retries` times before `ERROR`; a part
+that cannot be reached is skipped (skips are forgotten at every Start), but
+a move that never happened (pendant program stopped, protective stop) is an
+`ERROR`.
 
-### 2.5 Custom interfaces (`custom_interfaces`)
+### 3.5 Custom interfaces (`custom_interfaces`)
 
 | Interface | Request / goal | Response / result / feedback | Used for |
 |---|---|---|---|
@@ -243,14 +309,13 @@ protective stop) is an `ERROR`; picks up to `max_pick_attempts` (3).
 JSON over `std_msgs/String` is used for the small, human-readable tables and
 status lines (`/cell/bin_labels`, `/cell/bin_markers`, `/cell/bin_marker_types`,
 `/task_manager/tray_count`, `/manipulator/plan_status`,
-`/fastener_detector/status`, `/fastener_detector/thickness`,
-`/workspace_guard/status`).
+`/fastener_detector/status`, `/workspace_guard/status`).
 
 ---
 
-## 3. Technical Components
+## 4. Technical Components
 
-### 3.1 Computer vision
+### 4.1 Computer vision
 
 Two cameras are used.
 Overhead Camera: Microsoft LifeCam Studio
@@ -272,7 +337,7 @@ WSL was used for this project. As it cannot open the cameras, `webcam_http_serve
 | ![Fastener scan](docs/images/FastenerScan.png) | ![Overhead scan](docs/images/OverheadScan.png) | ![Bin scan](docs/images/WristBinScan.png) |
 | Parts labelled with type and confidence| Displays tray markers and workspace guard zone| Bin tag (20–28) detected |
 
-### 3.2 Custom end effector
+### 4.2 Custom end effector
 
 A DC electromagnet in a 3D-printed, spring-loaded (foam) holder on the UR5e
 tool flange, with the Intel RealSense D435 wrist camera mounted beside it.
@@ -330,7 +395,7 @@ flowchart LR
 > **TODO:** photos of the assembled tool, engineering drawing(s), bill of
 > materials, magnet holding force vs strength.
 
-### 3.3 System visualisation
+### 4.3 System visualisation
 
 **Main window**
 
@@ -393,105 +458,226 @@ Additional tabs on the right side of the control panel allow the user to toggle 
   </tr>
 </table>
 
-### 3.4 Closed-loop operation
+### 4.4 Closed-loop operation
 
-Feedback is used at five levels:
+The robot never works from a fixed list of positions. Every cycle starts from
+a fresh picture, and every pick is checked before the part is placed. The
+main loop is the sort cycle (the state machine in 3.4):
 
-1. **Every pick is verified.** After a pick the arm returns above the tray and
-   the wrist camera counts the parts again; if the part is still there it was
-   dropped, so the system re-detects (it may have moved) and picks again.
-2. **Labels can be checked with depth** (when switched on). A washer and a
-   nut can look alike from above; the RealSense measures their thickness and
-   corrects the label.
-3. **The tray and rack are tracked.** The overhead camera re-locates them every
-   0.5 s; moving the tray or rack between picks is followed automatically.
-4. **Bins are found by marker, not by position.** Each Start reads the bin
-   markers, so bins can be swapped between runs; a missing marker stops the
-   run with a clear error instead of sorting into the wrong bin.
-5. **People are detected.** The workspace guard halts the current motion
-   immediately. When the area is clear the robot goes home (keeping hold of
-   a part), locates the tray and rack and reads the bins again, then carries
-   on, rather than failing.
+```mermaid
+flowchart LR
+  S["<b>Sense</b><br/>wrist camera: type and<br/>position of every part"] --> D["<b>Decide</b><br/>the part nearest the robot;<br/>pick pose from its position<br/>(and angle, for a bolt)"]
+  D --> A["<b>Act</b><br/>pick, then lift back<br/>to the observe pose"]
+  A --> C{"<b>Check</b><br/>count went down?"}
+  C -- yes --> P["<b>Place</b><br/>in the bin carrying<br/>that type's marker"]
+  P --> S
+  C -- "no: dropped<br/>(5 in a row: ERROR)" --> S
+```
+
+Around that loop, five kinds of feedback change what the robot does while it
+runs:
+
+| Feedback | Measured by | How often | How the behaviour adapts |
+|---|---|---|---|
+| **Pick verification** | Wrist camera: parts on the tray | After every pick, once the arm has been still for 2 s | Count went down: the part is on the magnet, so it is placed. Same count: it was dropped, so the arm re-detects (the part may have moved) and picks again. After 5 failed picks in a row: `ERROR`. A part is never "placed" from an empty magnet. |
+| **Target choice** | Wrist camera: each part's type, position and (bolts) angle, measured from the tray markers in the same picture | Every cycle | The next target is whichever part is nearest the robot now, not a plan made at the start. For a bolt the wrist turns to its measured angle. A part the arm cannot reach is skipped and another chosen. The parts are only reported while the tray markers are seen, so a tray covered by a hand never reads as empty. |
+| **Tray and rack tracking** | Overhead camera: tray markers 0-3, rack markers 4, 5, 14, 15 | Every 0.5 s | A tray moved by more than 5 mm or 1° moves the tray frame, its RViz model and its collision object, so the next pick follows it (parts are measured relative to the tray). A moved rack moves the bin frames the arm places into and the rack's collision model. Pictures where the arm hides a marker are skipped. |
+| **Bin assignment** | Wrist camera: bin markers 20-28 | Every Start, and again after a guard stop | Each type goes to whichever bin carries its marker, wherever that bin is in the rack. A missing marker stops the run with an error instead of sorting into the wrong bin. |
+| **Workspace guard** | Overhead camera: a person's arm inside the marked zone | 10 Hz heartbeat | The manipulator halts the arm at once, also if the heartbeat stops for 0.5 s. The task manager pauses; when the area is clear the robot goes home (keeping hold of a part), locates the tray and rack, reads the bins again, then carries on. |
+
+Seen in the task manager's log on the real robot (30 Nov 2026):
+
+```text
+Pick verified, 8 fasteners left on tray
+Tray moved 7 mm, 0.8 deg: now at (-0.575, -0.110)
+place interrupted by the workspace guard; will retry: SAFETY STOP (workspace guard): human arm in the workspace (or guard not ready) ...
+After the workspace guard stop: going home holding the nut to locate the tray and rack and read the bin markers again
+```
+
+The magnet is checked at the hardware level too. The gripper bridge sends the
+Arduino a heartbeat every second and publishes the magnet strength the Arduino
+confirms (`/gripper/state`). If the Arduino hears nothing from the PC for 3 s
+while the magnet is on (a crashed node or a lost USB link), its own watchdog
+switches the magnet off.
 
 ---
 
-## 4. Installation and Setup
+## 5. Installation and Setup
 
-### 4.1 Software
+The demo ran on a Windows 11 laptop: ROS 2 Humble on Ubuntu 22.04 inside
+WSL2, the two USB cameras on Windows (streamed to WSL over HTTP) and the
+magnet's Arduino passed through to WSL. On a native Ubuntu 22.04 PC (not
+tested with the final system), plug the cameras in directly and use
+`camera_streams:=false overhead_source:=camera:N wrist_source:=camera:M`.
 
-Tested on Ubuntu 22.04 with ROS 2 Humble (native on the lab PCs, or the
-course `4231` Docker container).
+### 5.1 Software (Ubuntu 22.04 / WSL2)
 
 ```bash
-# 1. ROS 2 Humble + MoveIt 2 + UR driver (if not already installed)
-sudo apt install ros-humble-desktop ros-humble-moveit ros-humble-ur \
-                 ros-humble-vision-msgs python3-opencv python3-pyqt5 python3-yaml
+# 1. ROS 2 Humble desktop (https://docs.ros.org/en/humble/Installation.html), then:
+sudo apt install python3-colcon-common-extensions python3-rosdep python3-venv \
+                 ros-humble-rmw-cyclonedds-cpp
 
-# 2. Workspace: this repository is the colcon workspace
-git clone https://github.com/UNSW-MTRN4231/group-C2-project.git
-cd group-C2-project
+# 2. The workspace: this repository is the colcon workspace
+git clone https://github.com/UNSW-MTRN4231/group-C2-project.git ~/group-C2-project
+cd ~/group-C2-project
+
+# 3. Every package's dependencies, from its package.xml
+#    (MoveIt 2, UR driver, vision_msgs, OpenCV, PyQt5, ...)
 source /opt/ros/humble/setup.bash
+sudo rosdep init; rosdep update      # once per machine ("already initialized" is fine)
+rosdep install --from-paths src --ignore-src -y
+
+# 4. Build
 colcon build
 source install/setup.bash
+
+# 5. CLIP for the part classifier (optional: without it the part detector
+#    uses its shape rules only). In a venv, so pip never touches system Python
+python3 -m venv --system-site-packages ~/venvs/clip
+~/venvs/clip/bin/pip install torch transformers pillow
+# download the model once (~600 MB); after that it runs offline
+~/venvs/clip/bin/python -c "from transformers import CLIPModel, CLIPProcessor; \
+m = 'openai/clip-vit-base-patch32'; CLIPModel.from_pretrained(m); CLIPProcessor.from_pretrained(m)"
 ```
 
-> **TODO:** confirm the dependency list on a clean machine (`rosdep install
-> --from-paths src -y --ignore-src` should cover the ROS packages).
+Add to `~/.bashrc` (`scripts/run_lab.sh` sets the same itself, so this is
+for other terminals, e.g. `ros2 topic echo`):
 
-### 4.2 Hardware
+```bash
+source /opt/ros/humble/setup.bash
+source ~/group-C2-project/install/setup.bash
+export ROS_DOMAIN_ID=30                      # use a different one per bench
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+alias c2lab='bash ~/group-C2-project/scripts/run_lab.sh'
+```
+
+### 5.2 Windows side (only when running in WSL2)
+
+1. **Networking:** the robot's External Control program connects back to the
+   PC (ports 50001-50004), so WSL must share Windows' network. In
+   `%UserProfile%\.wslconfig`:
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+   then run `wsl --shutdown` in PowerShell and reopen Ubuntu.
+2. **Camera streams:** a Windows Python (we used Anaconda) with
+   `pip install opencv-python pygrabber`. Put its path in `WIN_PYTHON` at the top of
+   `scripts/start_detector.sh`. `lab.launch.py` runs that script, which serves
+   each camera with `src/CameraPerception/tools/webcam_http_server.py`,
+   choosing the cameras by name because Windows renumbers them whenever one
+   is plugged in or out.
+3. **Arduino passthrough:** install usbipd-win
+   (`winget install --exact dorssel.usbipd-win`), then once, in an admin
+   PowerShell: `usbipd bind --hardware-id 2341:0043`. `scripts/run_lab.sh`
+   attaches it to WSL at every start. Never attach the cameras to WSL: they
+   must stay on Windows to be streamed.
+4. **Firmware:** flash `firmware/gripper_driver/gripper_driver.ino` with the
+   Arduino IDE on Windows (`usbipd detach --hardware-id 2341:0043` first if it
+   is attached to WSL).
+
+### 5.3 Hardware
 
 | Item | Connection / setup |
 |---|---|
-| UR5e | Ethernet, robot IP `192.168.0.100` (default); External Control URCap program on the pendant |
-| Arduino Uno + magnet | USB; on the lab PC (WSL) `scripts/run_lab.sh` attaches it with `usbipd` (USB id `2341:0043`, shared once with `usbipd bind`) and finds its port; flash `firmware/gripper_driver/gripper_driver.ino`; 12 V supply to the MOSFET module |
-| Overhead camera | USB on the Windows host, streamed on `http://localhost:8081/video` (`scripts/start_detector.sh`) |
-| Wrist camera (Intel RealSense D435) | USB on the Windows host, streamed on `http://localhost:8082/video` (colour). With depth on (`REALSENSE_PORT=8082`, needs `pip install pyrealsense2` on Windows) it also serves the aligned depth on `/depth` |
+| UR5e | Ethernet from the laptop to the robot. Robot IP `192.168.0.100`; give the laptop a static IP on the same subnet (we used `192.168.0.77`) and check with `ping 192.168.0.100`. On the pendant: a program containing only the **External Control** URCap node, and under *Installation → URCaps → External Control* set **Host IP** to the laptop's IP (port 50002). |
+| Electromagnet + Arduino Uno | Arduino on USB (passed to WSL, 5.2); the magnet is switched by a MOSFET module from a 12 V supply (end effector: 4.2). |
+| Overhead camera (Microsoft LifeCam) | USB on Windows, fixed above the table where it sees table markers 7-10, the tray and the rack; streamed on `http://localhost:8081/video`. |
+| Wrist camera (Intel RealSense D435) | On the end effector next to the magnet (its pose is in the URDF), USB on Windows, colour streamed on `http://localhost:8082/video`. |
 
-### 4.3 Markers and calibration
+### 5.4 Markers
 
 Print at 100 % from `src/CameraPerception/markers/`:
 
-| Markers | Where |
-|---|---|
-| 7-10 (70 mm) | Table, at measured positions in the robot base frame (`detector_params.yaml`) |
-| 0-3 | Tray corners (0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above) |
-| 4, 5, 14, 15 | Bin rack (placement: `rack_marker_placement.png`) |
-| 20-28 (25 mm) | One card per bin, flap hooked over the bottom lip of the slot (`bin_markers_ids_20-28_25mm.pdf`) |
+| Markers | Dictionary | Where | File |
+|---|---|---|---|
+| 7-10 (70 mm) | `DICT_4X4_50` | Table, at the lab's measured positions in the robot base frame (`reference_xy` in `config/detector_params.yaml`); they also mark out the workspace guard's zone | `aruco_ids_7-9_70mm.pdf`, `aruco_id10_70mm.pdf` |
+| 0-3 | `DICT_ARUCO_ORIGINAL` (original 5×5) | Tray corners, centres 270 × 180 mm apart: 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right, seen from above | `tray_markers_original5x5_ids_0-3_70mm.pdf` (or `_30mm`) |
+| 4, 5 (50 mm), 14, 15 (25 mm) | `DICT_4X4_50` | Bin rack base plate (`rack_marker_placement.png`) | `rack_markers_ids_4-5-14-15.pdf` |
+| 20-28 (25 mm) | `DICT_4X4_50` | One card per bin, flap hooked over the bottom lip of the slot | `bin_markers_ids_20-28_25mm.pdf` |
 
-Measure `PICK_Z` (magnet height above the table when picking) on the robot.
-Hand-eye calibration of the wrist camera comes from the URDF mount; the bin
-scan does not need the camera's intrinsics.
+### 5.5 Configuration files and environment variables
+
+| File | What it sets |
+|---|---|
+| `src/c2_bringup/launch/lab.launch.py` | Launch arguments: robot IP, Arduino port, `pick_z`, camera sources, workspace guard on/off (`--show-args` lists them) |
+| `src/task_manager/launch/task_manager.launch.py` | Pick height and magnet strength per type, observe height, bin scan pose, retries |
+| `src/CameraPerception/config/detector_params.yaml` | Marker IDs, dictionaries and positions (table, tray, rack); part detector settings |
+| `src/CameraPerception/config/camera_perception.yaml` | CLIP (model, our trained head `clip_fastener_head.npz`) and the workspace guard |
+| `src/visualisation/config/cell_layout.yaml` | Starting rack pose and bin contents, until the overhead camera and the bin scan replace them |
+| `~/.ros/c2_tuning.yaml` | Values saved from the panel's Tuning tab; loaded last, so they win |
+| `~/.ros/overhead_calibration.yaml` | The overhead camera's table mapping, saved automatically (5.6) |
+
+| Environment variable | Use |
+|---|---|
+| `ROS_DOMAIN_ID` | 30 by default (`run_lab.sh`); give each bench its own |
+| `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp` | The DDS every node uses (`run_lab.sh` sets it if unset) |
+| `PYTHONPATH` (+ `~/venvs/clip/lib/python3.10/site-packages`), `USE_TF=0`, `HF_HUB_OFFLINE=1` | CLIP's packages from the venv, added last; no TensorFlow; the model from the local cache. `run_lab.sh` sets these when the venv exists |
+| `MAGNET_USB_ID` | The Arduino's USB id for `run_lab.sh` (default `2341:0043`) |
+| `FASTENER_DISABLE_CLIP=1` | Run the part detector without CLIP |
+
+### 5.6 Calibration
+
+- **Wrist camera (hand-eye):** its pose on the tool comes from the end
+  effector's URDF (`magnet_tip` → `wrist_camera_optical`). The task manager
+  uses it to put the camera, not the magnet, over the tray centre and to aim
+  it at the bins.
+- **No camera intrinsics needed:** the overhead camera maps the table with a
+  homography from markers 7-10 at their known base-frame positions; the part
+  detector measures each part in millimetres from the tray markers in the same
+  wrist picture; the bin scan fits its own scale to each picture.
+- **Overhead camera:** automatic. Whenever markers 7-10 are all in view the
+  mapping is refreshed and saved to `~/.ros/overhead_calibration.yaml`, so
+  they can be covered later. If the camera is moved (the visible markers shift
+  by more than 3 px), it waits until all four are visible again.
+- **Pick height:** tune `pick_z` (the magnet's height above the table at a
+  pick) on the robot: Test parts tab → pick and put back, adjust it in the
+  Tuning tab, then **Save**. Washers are picked 8 mm lower by default.
+- **Workspace guard:** learns the bench's colours and the empty background
+  when it starts, and reports STOP until then; keep the area clear.
+- **Robot kinematics:** the default UR5e kinematics are used, so the driver's
+  start-up message that the robot's calibration doesn't match them is
+  expected.
 
 ---
 
-## 5. Running the System
+## 6. Running the System
 
-### 5.1 One command
+### 6.1 One command
 
 ```bash
-colcon build && source install/setup.bash
-# Real robot (lab PC, WSL): attaches the magnet Arduino to WSL, finds its port,
-# then runs lab.launch.py (extra arguments are passed on). This is how the demo was run:
-bash scripts/run_lab.sh                      # (alias c2lab)
-# The same by hand; lab.launch.py also starts the Windows camera streams (scripts/start_detector.sh):
-ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0 pick_z:=0.015
-# Washers are picked 8 mm lower than pick_z (thinner than bolts / nuts:
-# pick_z_change_washer in task_manager.launch.py). A type's height outright:
-#   ... pick_z_washer:=0.008 pick_z_hex_bolt:=0.016 (m; -1 = the default)
+c2lab              # = bash scripts/run_lab.sh (also works without the alias)
+```
+
+That one command:
+
+1. attaches the magnet's Arduino to WSL (`usbipd`) and finds its serial port;
+2. runs `ros2 launch c2_bringup lab.launch.py gripper_port:=<that port>`,
+   which starts the Windows camera streams, the UR driver, MoveIt, the
+   manipulator and gripper bridge, the part detector, tray localiser, bin
+   marker reader, workspace guard, scene visualiser and task manager, and
+   RViz with the control panel. Nothing waits on anything else: the panel's
+   device table turns green as each part connects.
+
+The only step outside the PC: when the driver says it is waiting for the
+robot (about 20 s), press **Play** on the pendant, because the External
+Control program can only be started on the robot. Nothing moves until you
+press **Start** in the panel.
+
+```bash
+# The same launch file by hand (without the Arduino passthrough):
+ros2 launch c2_bringup lab.launch.py robot_ip:=192.168.0.100 gripper_port:=/dev/ttyACM0
 # Everything simulated (no robot, cameras or Arduino):
 ros2 launch c2_bringup sim.launch.py
 ```
 
-One launch file (`src/c2_bringup/launch/`) starts every part at once (UR driver
-+ MoveIt + manipulator + gripper bridge, cameras, bin marker reader, workspace
-guard, visualisation, task manager) with RViz and the control panel. Nothing
-waits on anything else; the panel's device table turns green as each part
-connects. On the real robot, press **Play** on the pendant when asked. Other
-arguments: `workspace_guard:=false`, `overhead_source:=`, `wrist_source:=`,
-`detector_gui:=true` (the part detector with its own window instead of the
-panel's Detector tab), `detector_source2:=camera:http://localhost:8081/video`
-(part detector on a second camera at the same time; also from the Detector
-tab), `camera_streams:=false` (streams started by hand)
+Other arguments: `pick_z:=0.015` (pick height, see 5.6),
+`workspace_guard:=false`, `overhead_source:=`,
+`wrist_source:=`, `detector_gui:=true` (the part detector with its own window
+instead of the panel's Detector tab),
+`detector_source2:=camera:http://localhost:8081/video` (part detector on a
+second camera at the same time; also from the Detector tab),
+`camera_streams:=false` (streams started by hand)
 (`ros2 launch c2_bringup lab.launch.py --show-args`).
 
 Settings saved from the panel's Tuning tab (`~/.ros/c2_tuning.yaml`) are
@@ -500,11 +686,13 @@ loaded after the launch files' own values, so they win, also over
 files. Logs the panel writes for debugging go to `logs/` in the workspace
 (`planner.txt`: every arm move and task event).
 
-### 5.2 Operating
+### 6.2 Operating
 
-1. **Bins tab**: choose the marker (20-28) for each fastener type (saved
+1. **Pendant**: press **Play** when asked; the terminal prints
+   `Robot connected to reverse interface. Ready to receive control commands.`
+2. **Bins tab**: choose the marker (20-28) for each fastener type (saved
    between runs).
-2. **Detector tab**: the part detector starts on the wrist stream by itself
+3. **Detector tab**: the part detector starts on the wrist stream by itself
    (it keeps retrying until the camera streams are up); check camera 1 says
    *Running* and counts the parts on the tray (picture: Cameras tab, *Camera 1
    - pieces*). Camera 2 can run at the same time (choose a camera, Start).
@@ -512,29 +700,73 @@ files. Logs the panel writes for debugging go to `logs/` in the workspace
    was unplugged or a picture froze. The streams also recover by themselves:
    a lost camera is reopened every 2 s, and a stream that stopped is started
    again.
-3. **Health tab**: every node running once, streams up.
-4. **Test parts tab** (optional): magnet, locate tray + rack, scan bins, a pick
+4. **Health tab**: every node running once, streams up.
+5. **Test parts tab** (optional): magnet, locate tray + rack, scan bins, a pick
    and put back. **Tuning tab**: adjust pick heights / magnet / bin depth
    live and **Save**.
-5. **Start**. Expected sequence in the log: `IDLE → LOCATING_TRAY →
-   SCANNING_BINS` (`bolt (hex_screw) -> bin_2 (marker 20)` ...) `→ MOVING_TO_TRAY →
-   DETECTING → PICKING → RETURNING → VERIFYING → PLACING`, repeated until
-   `DONE`. The sorted counts update per type.
-6. **Stop** finishes the current part; **Abort** cancels the current move and switches the magnet off (a held part drops).
-   Shut down with Ctrl+C in the launch terminal.
+6. **Start**. The sequence and log are in 6.3. The sorted counts update per
+   type.
+7. **Stop** finishes the current part; **Abort** cancels the current move and
+   switches the magnet off (a held part drops). Shut down with Ctrl+C in the
+   launch terminal.
 
-### 5.3 Troubleshooting
+### 6.3 Expected behaviour and example output
+
+After **Start** the arm goes home, the overhead camera finds the tray and the
+rack, and the arm turns to the rack to read the bin markers. Then it moves
+over the tray and sorts one part per cycle until the tray is empty: pick the
+part nearest the robot, lift it back to the observe pose, check with the wrist
+camera that it left the tray, and drop it into its bin. The panel's *On tray*
+and *Sorted* counts follow along, and RViz shows the tray, the parts on it,
+the part on the magnet and the bins.
+
+The task manager's log from a run on the real robot (30 Nov 2026; times
+converted from the log's timestamps):
+
+```text
+[INFO] 12:36:35 [task_manager]: READY -> IDLE
+[INFO] 12:36:35 [task_manager]: Operator: start -> sorting started
+[INFO] 12:36:36 [task_manager]: IDLE -> LOCATING_TRAY
+[INFO] 12:36:36 [task_manager]: Tray located: tray centre (-0.571, -0.108) m, yaw 179.8 deg; table calibration: live; rack at (-0.601, -0.531) m, yaw -6.4 deg (markers [14, 15])
+[INFO] 12:36:36 [task_manager]: Tray found, observing from (-0.524, -0.209, 0.300)
+[INFO] 12:36:36 [task_manager]: LOCATING_TRAY -> SCANNING_BINS
+[INFO] 12:36:37 [task_manager]: Bin scan pose: camera 0.300 m from the middle marker, 45 deg down; magnet at (-0.611, -0.198, 0.355)
+[INFO] 12:36:49 [task_manager]: bolt (hex_screw) -> bin_5 (marker 23)
+[INFO] 12:36:49 [task_manager]: nut (hex_bolt) -> bin_8 (marker 24)
+[INFO] 12:36:49 [task_manager]: washer (washer) -> bin_0 (marker 25)
+[INFO] 12:36:49 [task_manager]: SCANNING_BINS -> MOVING_TO_TRAY
+[INFO] 12:37:00 [task_manager]: MOVING_TO_TRAY -> DETECTING
+[INFO] 12:37:02 [task_manager]: 9 fasteners on tray
+[INFO] 12:37:02 [task_manager]: Picking nut at (-0.523, -0.150, 0.015)
+[INFO] 12:37:02 [task_manager]: DETECTING -> PICKING
+[INFO] 12:37:07 [task_manager]: PICKING -> RETURNING
+[INFO] 12:37:11 [task_manager]: RETURNING -> VERIFYING
+[INFO] 12:37:13 [task_manager]: Pick verified, 8 fasteners left on tray
+[INFO] 12:37:13 [task_manager]: VERIFYING -> PLACING
+[INFO] 12:37:13 [task_manager]: Placing nut in bin_8
+[INFO] 12:37:22 [task_manager]: PLACING -> MOVING_TO_TRAY
+[INFO] 12:37:29 [task_manager]: MOVING_TO_TRAY -> DETECTING
+[INFO] 12:37:31 [task_manager]: 8 fasteners on tray
+[INFO] 12:37:31 [task_manager]: Picking washer at (-0.533, -0.120, 0.007)
+```
+
+Start-up (locating the tray and reading the bins) took about 25 s, and each
+part about 30 s (DETECTING to the next DETECTING). When the tray is empty the
+log ends with `0 fasteners on tray` and `DETECTING -> DONE`.
+
+### 6.4 Troubleshooting
 
 | Symptom | Check |
 |---|---|
 | Robot never turns green | Robot IP / network, External Control program playing on the pendant |
+| `home request failed: MoveIt failed to execute ...` straight after Start | The External Control program is not playing yet: press Play and wait for `Robot connected to reverse interface` before Start |
+| `bin scan request failed: No IK solution for the pose`, then `Could not reach the bin scan pose` | The rack is too far from the robot for the scan pose (camera 0.3 m in front of the middle bin marker). Move it closer: the log's `rack at (x, y)` after LOCATING_TRAY; in our cell x ≈ -0.60 m worked, -0.68 m and further did not. Or try another `bin_scan_tilt_deg` / `bin_scan_distance` |
 | Arm does not move on the real robot | Workspace guard row: `STOP` (clear the area, Reset) or `Not running`; or switch it off in the panel |
 | `Bin scan: no bin found for washer (marker 22)` | Card missing or hidden; Bins tab assignment; Cameras tab → *Wrist – bin markers* |
 | `no answer from the manipulator` | Wait for MoveIt to start; copy the logs with `bash scripts/save_logs.sh` (latest `~/.ros/log` run → `logs/`) |
 | Tray not found | Overhead stream running (`scripts/start_detector.sh`), markers 0-3 and 7-10 visible |
 | Workspace guard says STOP with nobody there | Guard tab: red over the bench = table colours stale (new light); clear the area and **Learn background now** (it also relearns them by itself after 5 s) |
 | A move fails (`Cartesian path incomplete`, `execution failed`) | Planner tab / `logs/planner.txt`: which move, and which bodies collide |
-| Washers / nuts get no thickness | Depth is off by default (`depth_source ""`). With it on: stream started with `REALSENSE_PORT=8082`; `/fastener_detector/thickness` says why |
 | Pendant program drops with a `reverse_socket` timeout | `keep_alive_count` (default 5 = 100 ms the program waits for a command), passed to the UR driver by the robot description; raise it if the PC is slow to answer |
 | `ERROR` after a pick with the arm not moving | The pendant program stopped or a protective stop: clear it on the pendant, press Play, Reset, Start (the part is not skipped) |
 | `The Arduino could not be attached` (`run_lab.sh`) | Plugged in? Shared once from an admin PowerShell: `usbipd bind --hardware-id 2341:0043`. To flash it from Windows, detach it first. Bench test of the magnet alone: `bash scripts/start_magnet.sh bridge` |
@@ -546,7 +778,7 @@ Automated tests (no hardware): `bash tests/run_all_tests.sh` and
 
 ---
 
-## 6. Results and Demonstration
+## 7. Results and Demonstration
 
 The design goals spanning speed, accuracy, robustness and repeatability were defined in Gateway 1. With the repository version dated 27 November, 5 full tests were conducted to assess performance against the goals. Each test involved a full sorting operation with 11 fasteners placed randomly on the backlit tray for a total of 55 fasteners sorted. The following fasteners were used, spanning a range of sizes, colours and shapes to demonstrate classification robustness.
 
@@ -633,7 +865,7 @@ The design goals, metrics and results are shown below.
   </tbody>
 </table>
 
-From testing, the system excels in the accuracy category, meeting all associated design goals across the classification, pick-up, place-down and safety functionalities. However, the system is 3.33 times slower than the target sorting throughput. Its recovery from a human reaching into the workspace and swapping two bins is another key area for improvement, with poor performance due to its susceptibility to erroring when met with edge cases such as an arm obstructed by the UR5e or multiple workspace incursions in quick succession. These issues will guide [future development](#72-future-versions-of-the-autonomous-sorting-system).
+From testing, the system excels in the accuracy category, meeting all associated design goals across the classification, pick-up, place-down and safety functionalities. However, the system is 3.33 times slower than the target sorting throughput. Its recovery from a human reaching into the workspace and swapping two bins is another key area for improvement, with poor performance due to its susceptibility to erroring when met with edge cases such as an arm obstructed by the UR5e or multiple workspace incursions in quick succession. These issues will guide [future development](#82-future-versions-of-the-autonomous-sorting-system).
 
 Ultimately, the central sorting functionality of the system is robust and adaptable. The test results show perfect operation of fastener classification and a near-perfect first-try fastener pick-up rate. If the gripper fails to pick up a fastener on the first go, it simply rescans the tray, adapts, and retries the pick-up with a 100% tested success rate. A 100% place-down success rate was also observed. This is an excellent result, given the precision required for insertion into the tightly clustered, angled bin openings, and the adaptability needed to orient the long axes of screws parallel to bin lips so as to avoid collision. Innovation and adaptability are evident in the system's ability to recover if the user swaps two bins during operation, showcasing the solution's applicability in real-world workspaces.
 
@@ -643,9 +875,9 @@ Ultimately, the central sorting functionality of the system is robust and adapta
 
 ---
 
-## 7. Discussion and Future Work
+## 8. Discussion and Future Work
 
-### 7.1 Engineering challenges
+### 8.1 Engineering challenges
 | Challenge | Why it was a challenge? |Our solution|
 |---|---|---|
 | Accurate fastener placement | The bins are stacked on top of one another. Fasteners go through a 35mm slot that is tilted 10° against the horizontal. | A straight-line approach and retraction cycle along the tool axis is used at the pick-up or place-down pose. |
@@ -656,7 +888,7 @@ Ultimately, the central sorting functionality of the system is robust and adapta
 | False ArUco marker detection| The tray's black border would be seen as marker 0. This caused the system to be confused about the location of the tray, which stopped the arm. |A specification was added that the markers were always square.|
 |Lost MoveIt replies| When a new client is created and sends a request, in ROS2 the client may not always receive it within the expected time. Meaning that when MoveIt replied before it knew there was a new client, the reply was lost. |Instead of creating new clients, it is made once and is reused. If there is no response within 3s, the code sends it again.|
 
-### 7.2 Future versions of the autonomous sorting system
+### 8.2 Future versions of the autonomous sorting system
 
 - **Fewer markers:** The table, tray, rack and every bin carry an ArUco
   marker. Although this is common, smaller manufacturing facilities may not want that aesthetic.
@@ -671,13 +903,13 @@ Ultimately, the central sorting functionality of the system is robust and adapta
 - **Improving bin swap recovery robustness:** Edge cases such as multiple workspace incursions in quick succession tend to cause the system to crash and fail to recover from a bin swap. Future iterations will prioritise addressing this, both in the task manager node and as a multi-node integration approach.
 - **Light Curtains:** The current safety system identifies a hand/arm based on the skin tone. This is flawed, as if customers wear long-sleeved clothing or have any other part of their body enter the space, the system will not recognise it. A light curtain will identify all foreign objects entering the area around the arm, making it more secure and safe.
 
-### 7.3 What makes it effective
+### 8.3 What makes it effective
 
 The first reason as to why this solution is effective is that it mimics how fastener bins are typically organised in workshops. This means that the robot arm can slip into the workshop without much reorganisation. The closed loop allows for the robot to adapt and interact with changes to its environment. To do so, our product is designed to require no human interaction once it has been activated. This can be seen in how it checks that a piece has actually been picked. It can also be seen in the double layer of fastener detection to ensure that there are no mistakes that require human intervention.
 
 ---
 
-## 8. Contributors and Roles
+## 9. Contributors and Roles
 
 | Member | Primary responsibilities | Also |
 |---|---|---|
@@ -690,7 +922,7 @@ All four members wrote this README. Tony, Madhav and Anthony gave the final pres
 
 ---
 
-## 9. Repository Structure
+## 10. Repository Structure
 
 The repository is the colcon workspace: clone it, `colcon build`, and every
 package under `src/` is built.
@@ -727,7 +959,7 @@ package under `src/` is built.
 
 ---
 
-## 10. References and Acknowledgements
+## 11. References and Acknowledgements
 
 [1] Fortune Business Insights 2026, *Industrial Fasteners Market Size,
 Share, Growth and Global Industry Analysis By Type & Application, Regional

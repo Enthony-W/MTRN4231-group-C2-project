@@ -90,7 +90,7 @@ TaskManager::TaskManager()
   declare_parameter("camera_long_axis_offset_deg", 0.0);
   declare_parameter("pick_retract_dist", 0.05);
   declare_parameter("place_retract_dist", 0.05);
-  declare_parameter("max_pick_attempts", 3);   // failed picks in a row before giving up
+  declare_parameter("max_pick_attempts", 5);   // failed picks in a row before giving up
   declare_parameter("magnet_strength", 100.0);  // % while picking, holding and placing
   // Per type: overrides magnet_strength (too strong lifts several small parts,
   // too weak drops big ones). -1 = use magnet_strength
