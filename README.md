@@ -933,28 +933,33 @@ package under `src/` is built.
 
 ```
 .
-├── src/                       ROS 2 packages (colcon builds all of them)
-│   ├── CameraPerception/      vision nodes, package fastener_detector
-│   ├── task_manager/          task_manager node (the sorting state machine)
-│   ├── actuation/             manipulator and gripper_bridge
-│   ├── visualisation/         robot URDF, meshes, scene_visualiser
-│   ├── bin_rack_description/  bin rack model and bin positions
-│   ├── c2_control_panel/      RViz control panel plugin
-│   ├── c2_bringup/            one-command launch files
-│   └── custom_interfaces/     our action and service types
-├── firmware/gripper_driver/   Arduino magnet firmware
-├── scripts/                   lab helpers (run_lab.sh, start_detector.sh, ...)
-├── tests/                     system and fault tests with simulated hardware
-├── tools/                     gripper USB relay for a Mac host
-├── docker/                    Dockerfile and compose file for the course container
-├── docs/                      diagrams, images, videos, slides
-├── logs/                      logs written while running (planner.txt)
-├── commands.md                command cheat sheet
+├── src/                       ROS 2 packages (built with colcon)
+│   ├── CameraPerception/      package fastener_detector: every vision node (part detector,
+│   │                          tray_localiser, bin_tag_detector, workspace_guard, video_source),
+│   │                          config/ (camera_perception.yaml, detector_params.yaml, trained
+│   │                          CLIP head), markers/ (printable ArUco PDFs), test/ (pytest),
+│   │                          tools/ (Windows webcam server, CLIP head training, guard replay)
+│   ├── task_manager/          sorting state machine node and its launch file
+│   ├── actuation/             manipulator + gripper_bridge nodes; UR driver and MoveIt launch
+│   ├── visualisation/         URDF + meshes (UR5e with our end effector, tray, rack, bins),
+│   │                          SRDF, scene_visualiser node, cell_layout.yaml (where everything sits)
+│   ├── bin_rack_description/  bin rack geometry and the place pose of each of the 9 bins
+│   ├── c2_control_panel/      RViz panel plugin: control_panel.cpp (main panel and tabs),
+│   │                          extra_tabs.cpp (Tuning, Health, Stats, Planner)
+│   ├── c2_bringup/            one-command launch: lab.launch.py (robot), sim.launch.py (simulated)
+│   └── custom_interfaces/     Manipulate.action, SetMagnet, LocateTray, TaskCommand, PickupStatus
+├── firmware/gripper_driver/   Arduino Uno electromagnet firmware (PWM, watchdog)
+├── scripts/                   lab helpers: run_lab.sh (whole cell on the robot), start_magnet.sh,
+│                              start_detector.sh (camera streams), lab_checks.sh, save_logs.sh
+├── tests/                     system and fault tests with simulated hardware (run_all_tests.sh)
+├── tools/                     gripper_usb_relay.py: run the gripper from a Mac host
+├── docker/                    the course 4231 container: Dockerfile, compose file, launchers
+├── docs/                      diagrams/, images/ (README figures), videos/ (demo clips),
+│                              presentation/ (final slides), LAB_TRIAL.md, integration notes
+├── logs/                      written while running: planner.txt (every arm move and task event)
+├── commands.md                command cheat sheet for the lab and simulation
 └── README.md
 ```
-
-What each package contains is in 3.2, the configuration files in 5.5 and
-the printable markers (`src/CameraPerception/markers/`) in 5.4.
 
 ---
 
