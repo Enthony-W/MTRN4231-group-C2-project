@@ -344,11 +344,24 @@ tool flange, with the Intel RealSense D435 wrist camera mounted beside it.
 Strength is set in software (0-100 % PWM), so the magnet can grip firmly while
 moving and release cleanly into the bin.
 
+![The built end effector: housing, MOSFET board in its frame, magnet holder and tool connector](docs/images/end_effector_photo.jpg)
+
+*The built end effector, off the robot: the MOSFET driver board sits in its
+own frame on the housing, the magnet holder (face taped) slides in the
+housing, and the green plug-in terminal blocks disconnect the 12 V supply
+and the Arduino wiring.*
+
 ![End effector on the UR5e flange](docs/images/end_effector_tool.png)
 
 ![End effector: magnet assembly](docs/images/end_effector_cad.png)
 
 ![End effector: section through the magnet holder](docs/images/end_effector_section.png)
+
+**Engineering drawing** (dimensions in mm, from the assembly model
+`src/visualisation/meshes/tool_attachment.stl`, origin at the UR5e `tool0`
+flange):
+
+![End effector engineering drawing: front, side and bottom views with main dimensions](docs/images/end_effector_drawing.png)
 
 **Mechanical design**
 
@@ -360,6 +373,49 @@ moving and release cleanly into the bin.
 | Magnet holder | Carries the electromagnet and slides in the housing: when the magnet touches a part or the tray it can move up about 8 mm, squashing the foam, instead of the arm pressing the part into the tray. This makes picks tolerant of a few mm error in the pick height. The housing leaves clearance for the holder at full travel |
 | Electromagnet | 20 x 15 mm, 12 V DC holding magnet; its face is the tool centre point (`magnet_tip`, 130 mm from the flange) |
 | Wiring | The magnet lead leaves the holder on the side opposite the MOSFET board and crosses the open space to it, so it cannot catch on the holder as it moves |
+
+**Why an electromagnet**
+
+| Choice | Reason |
+|---|---|
+| Electromagnet, not fingers | The bins are filled through a 35 mm front slot; a magnet head is compact enough to go straight in, where open fingers would not fit. Parts are picked from above whichever way they lie, with no grasp planning |
+| Variable strength (PWM) | Full strength to hold a part while moving, off to drop it cleanly in the bin; per-type strength can be lowered so only one part is lifted from a cluster |
+| Spring-loaded (foam) holder | Up to ~8 mm of travel absorbs pick-height error and tray flatness, so the arm never drives a part into the tray |
+| Camera on the tool | The wrist camera sees the tray from directly above for detection and verification, and reads the bin markers, without a second fixed camera |
+| Masking tape on the magnet face | A thin layer of tape keeps a small gap between the magnet and the part. The washers are very light and stayed stuck to the bare magnet after it was switched off; with the tape they drop off cleanly into the bin |
+| Fail-safe firmware | The magnet switches off on a 3 s watchdog, at boot and on ABORT, so a crashed PC can't leave a part clamped |
+
+**Bill of materials**
+
+| Item | Qty | Notes |
+|---|---|---|
+| 3D-printed flange plate + camera mount, housing, side cover, magnet holder | 1 set | PLA, 3D printed |
+| 12 V DC holding electromagnet, 20 x 15 mm | 1 | Held in the magnet holder by an M4 screw into its threaded centre hole |
+| Keyes IRF520 MOSFET driver module (34 x 25 mm) | 1 | PWM switching of the 12 V magnet supply; M3 screws into the housing |
+| 1N4004 diode | 1 | Flyback diode across the magnet |
+| Foam block, 12 mm | 1 | Spring for the magnet holder |
+| Masking tape | - | One layer over the magnet face, so light washers release |
+| Arduino Uno | 1 | `firmware/gripper_driver/gripper_driver.ino`, USB to the lab PC |
+| Intel RealSense D435 | 1 | Wrist camera, on the camera mount |
+| Plug-in terminal blocks (green) | 2 | Quick disconnect for the 12 V supply and the Arduino signal wiring |
+| M3 and M4 screws, cable ties, hook-up wire | - | Assembly and cable management |
+
+**Assembly**
+
+1. Print the flange plate, housing, side cover and magnet holder.
+2. Screw the electromagnet into the magnet holder (M4) and lead its wires out
+   on the side away from the MOSFET board.
+3. Place the foam block in the housing and slide the magnet holder in below
+   it; check it travels freely about 8 mm.
+4. Screw the MOSFET board onto its standoffs in the frame on the housing,
+   fit the flyback diode across the magnet terminals, and wire the magnet,
+   12 V supply and the Arduino's D9 / GND to the board through the terminal
+   blocks.
+5. Slide the housing onto the flange plate's dovetail, fit the side cover,
+   bolt the flange plate to the UR5e tool flange and mount the RealSense.
+6. Bench-test the magnet before going on the robot:
+   `bash scripts/start_magnet.sh bridge`, then
+   `ros2 service call /set_magnet custom_interfaces/srv/SetMagnet "{strength_percent: 100.0}"`.
 
 **Electronics and firmware**
 
@@ -388,12 +444,11 @@ flowchart LR
   33 mm past the slot target with the current design).
 - `meshes/custom_attachment.stl` is the **visual** model of the magnet
   assembly in RViz, drawn yellow while the magnet is on.
-- Frames: `magnet_tip` (TCP, the manipulator uses the same offset,
-  `EE_OFFSET_Z = 0.13`) and `wrist_camera_optical` (`-47, -100, 30` mm from
-  `tool0`).
-
-> **TODO:** photos of the assembled tool, engineering drawing(s), bill of
-> materials, magnet holding force vs strength.
+- Tool centre point: the magnet face, 130 mm below the `tool0` flange in the
+  assembly model; the manipulator plans picks and places to it with
+  `EE_OFFSET_Z = 0.13` (`manipulator.cpp`). The URDF's `magnet_tip` frame is
+  at 100 mm. Wrist camera frame: `wrist_camera_optical` (`-47, -100, 30` mm
+  from `tool0`).
 
 ### 4.3 System visualisation
 
@@ -946,7 +1001,8 @@ package under `src/` is built.
 │   └── custom_interfaces/     Manipulate.action, SetMagnet, LocateTray, TaskCommand, PickupStatus
 ├── firmware/gripper_driver/   Arduino Uno electromagnet firmware (PWM, watchdog)
 ├── scripts/                   lab helpers: run_lab.sh (whole cell on the robot), start_magnet.sh,
-│                              start_detector.sh (camera streams), lab_checks.sh, save_logs.sh
+│                              start_detector.sh (camera streams), start_sorting.sh, lab_checks.sh,
+│                              save_logs.sh
 ├── tests/                     system and fault tests with simulated hardware (run_all_tests.sh)
 ├── tools/                     gripper_usb_relay.py: run the gripper from a Mac host
 ├── docker/                    the course 4231 container: Dockerfile, compose file, launchers
