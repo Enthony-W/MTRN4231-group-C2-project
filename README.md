@@ -764,7 +764,7 @@ log ends with `0 fasteners on tray` and `DETECTING -> DONE`.
 |---|---|
 | Robot never turns green | Robot IP / network, External Control program playing on the pendant |
 | `home request failed: MoveIt failed to execute ...` straight after Start | The External Control program is not playing yet: press Play and wait for `Robot connected to reverse interface` before Start |
-| `bin scan request failed: No IK solution for the pose`, then `Could not reach the bin scan pose` | The rack is too far from the robot for the scan pose (camera 0.3 m in front of the middle bin marker). Move it closer: the log's `rack at (x, y)` after LOCATING_TRAY; in our cell x ≈ -0.60 m worked, -0.68 m and further did not. Or try another `bin_scan_tilt_deg` / `bin_scan_distance` |
+| `bin scan request failed: No IK solution for the pose`, then `Could not reach the bin scan pose` | The scan pose (wrist camera 0.3 m in front of the middle bin marker, 45° down) is in reach, but every way to it hits something (tray, rack, safety boxes) or breaks the posture rules (elbow below wrist, 0.90 m ceiling). Usually the rack is too close to the tray: keep their centres ≥ 0.33 m apart (`tray centre` and `rack at` in the log after LOCATING_TRAY), the rack square to the robot and no further out than x ≈ -0.70 m. Or try another `bin_scan_tilt_deg` / `bin_scan_distance` |
 | Arm does not move on the real robot | Workspace guard row: `STOP` (clear the area, Reset) or `Not running`; or switch it off in the panel |
 | `Bin scan: no bin found for washer (marker 22)` | Card missing or hidden; Bins tab assignment; Cameras tab → *Wrist – bin markers* |
 | `no answer from the manipulator` | Wait for MoveIt to start; copy the logs with `bash scripts/save_logs.sh` (latest `~/.ros/log` run → `logs/`) |
